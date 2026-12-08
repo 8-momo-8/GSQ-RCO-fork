@@ -43,16 +43,25 @@ function Download-File {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
     }
     
-    # Use BITS (Background Intelligent Transfer Service) - faster and more reliable than curl/hf
-    # BITS runs in background, can resume, and works well with Windows
-    try {
-        Start-BitsTransfer -Source $url -Destination $Dest -DisplayName $Path -Description "Downloading $Path" -ErrorAction Stop
+    # Use aria2c with 16 parallel connections - much faster than curl/BITS
+    # aria2c supports resume, parallel downloads, and is very efficient
+    $ariaArgs = @(
+        "-x", "16",  # 16 connections per server
+        "-s", "16",  # 16 segments
+        "-k", "1M",  # 1MB minimum size for splitting
+        "-o", (Split-Path $Dest -Leaf),
+        "-d", $dir,
+        $url
+    )
+    
+    Write-Host "  Using aria2c with 16 parallel connections..."
+    & aria2c @ariaArgs
+    
+    if (Test-Path $Dest) {
         $size = [math]::Round((Get-Item $Dest).Length / 1GB, 1)
         Write-Host "  [OK] Downloaded $size GB"
-    } catch {
-        Write-Host "  [ERROR] BITS failed: $_"
-        Write-Host "  Falling back to Invoke-WebRequest..."
-        Invoke-WebRequest -Uri $url -OutFile $Dest -UseBasicParsing
+    } else {
+        Write-Host "  [ERROR] Download failed"
     }
 }
 
