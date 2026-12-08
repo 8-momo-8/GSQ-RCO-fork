@@ -1,6 +1,7 @@
 # Vendored llama.cpp quantized GEMM/GEMV tier shared by the qwen4exp models
 # (Qwen3.8-Flash-Next, Qwen4-35B-A3B). See VENDOR.md. HIP builds only.
 set(QWEN4EXP_MMQ_SOURCES
+  gsq_iq_dense.hip.cpp
   qwen4exp_ggml_stubs.hip.cpp
   qwen4exp_mmq.hip.cpp
   mmid.hip.cpp

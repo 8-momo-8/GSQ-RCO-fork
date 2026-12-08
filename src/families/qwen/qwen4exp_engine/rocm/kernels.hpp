@@ -428,6 +428,21 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const std::int32_t* rows_out, __half* out,
                         std::size_t m, std::size_t k, hipStream_t stream);
 
+/// Routed expert GEMM over IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S weights, which
+/// decode to F16 and multiply the F16 rows on the matrix cores. `type` is the
+/// ggml type id; `tiles` packs 64-slot tiles (expert | tile << 16) over the
+/// same `pad_bounds`/`rows_slot` layout RoutedF16Gemm reads. `x` holds F16
+/// rows indexed by `slot / x_div` (token rows for gate/up, slot rows for
+/// down); the results land at `slot * m + row` as F16. With `up` the pair is
+/// gate/up with SwiGLU (never materializing the gate). False for other types
+/// or K extents.
+bool RoutedIqF16Gemm(const void* gate, const void* up, int type,
+                     const __half* x, std::uint32_t x_div,
+                     const std::int32_t* tiles, std::uint32_t n_tiles,
+                     const std::int32_t* pad_bounds,
+                     const std::int32_t* rows_slot, __half* out, std::size_t m,
+                     std::size_t k, hipStream_t stream);
+
 /// F32/BF16/F16 projection in groups of up to eight token rows. Each token
 /// keeps the same accumulation order at every batch width.
 void SmallGemm(const void* w, WeightType type, const float* x, float* out,

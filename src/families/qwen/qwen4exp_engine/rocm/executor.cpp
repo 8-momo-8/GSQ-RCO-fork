@@ -850,12 +850,12 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     void* tiles = nullptr;
     if (!Check(e->host_allocations_.Allocate(
                    &tiles,
-                   3 * RoutedTileCapacity(slots, c) * sizeof(std::int32_t)),
+                   4 * RoutedTileCapacity(slots, c) * sizeof(std::int32_t)),
                "pinned routed tile map", error_msg)) {
       return nullptr;
     }
     e->tiles_host_ = static_cast<std::int32_t*>(tiles);
-    e->tiles_host_capacity_ = 3 * RoutedTileCapacity(slots, c);
+    e->tiles_host_capacity_ = 4 * RoutedTileCapacity(slots, c);
     e->control_host_ = static_cast<Session::Control*>(control);
     e->tokens_host_ = static_cast<std::int32_t*>(tokens);
     e->logits_host_ = static_cast<float*>(logits);
@@ -1143,7 +1143,7 @@ bool Executor::CarveRowScratch(
   const std::size_t compact = RoutedCompactRows(slots, c.num_experts);
   s.rows_token = i32(compact);
   s.rows_slot = i32(compact);
-  s.routed_tiles = i32(3 * RoutedTileCapacity(slots, c));
+  s.routed_tiles = i32(4 * RoutedTileCapacity(slots, c));
   s.weights = f32(slots);
   cursor = stage;
   s.gate_e = take(slots * c.expert_ff);

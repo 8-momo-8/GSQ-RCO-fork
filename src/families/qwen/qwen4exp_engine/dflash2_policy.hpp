@@ -25,6 +25,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 #include "src/families/qwen/qwen4exp_engine/dflash2.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
@@ -188,6 +189,13 @@ private:
       break;
     }
   }
+  // GUFO_D2_WIDTH: diagnostic override of the verification width; the token
+  // stream is unchanged (verification stays exact), only the speed differs.
+  if (const char* forced = std::getenv("GUFO_D2_WIDTH")) {
+    const int w = std::atoi(forced);
+    if (w >= 0)
+      return std::min(w, n);
+  }
   return best;
 }
 
@@ -259,6 +267,14 @@ inline void ChooseDflash2BatchWidths(int sessions, const float* const* p,
   }
   for (int r = sessions + fixed_rows; r < best_rows; ++r)
     ++w[order[r]];
+  // GUFO_D2_WIDTH: diagnostic override of the verification width; the token
+  // stream is unchanged (verification stays exact), only the speed differs.
+  if (const char* forced = std::getenv("GUFO_D2_WIDTH")) {
+    const int f = std::atoi(forced);
+    if (f >= 0)
+      for (int i = 0; i < sessions; ++i)
+        w[i] = std::min(f, n[i]);
+  }
 }
 
 /// Fits a DFlash2 block to a grammar (tool calls, JSON): the target only

@@ -217,7 +217,10 @@ struct Uploader {
       return CopyFormat(t, hint);
     // The dense kernels decode neither Q6_K nor Q5_K (the model file's MTP
     // block), and the routed ones do not decode BF16 (UD-Q8_K_XL's MTP
-    // block); re-encode those as Q8_0. Routed experts keep Q6_K.
+    // block); re-encode those as Q8_0. Dense Q4_K / IQ4_XS (GSQ-RCO's
+    // attention, SSM and shared-expert rows) are re-encoded too: dense Q4_K has
+    // only the draft-head path, and IQ4_XS has none. Routed experts keep their
+    // K-quants and IQ formats.
     if (t.type == core::GgmlType::kBF16 && t.experts > 1) {
       if (t.cols % 32 != 0) {
         Fail(std::string(t.name) + ": BF16 experts need whole 32-wide blocks");
@@ -225,8 +228,28 @@ struct Uploader {
       }
       return CopyAsQ8_0(t, /*bf16=*/true);
     }
-    if ((t.type == core::GgmlType::kQ6_K || t.type == core::GgmlType::kQ5_K) &&
-        t.experts == 1)
+    if (t.experts == 1 &&
+        (t.type == core::GgmlType::kQ6_K || t.type == core::GgmlType::kQ5_K ||
+         t.type == core::GgmlType::kQ4_K || t.type == core::GgmlType::kIQ4_XS)) {
+      // Dense Q4_K / IQ4_XS keep a native copy for the narrow-batch GEMVs,
+      // which decode either format: 4.5 bits per weight against the Q8_0
+      // copy's 8.5, on the rows every decode token reads. The wide pass keeps
+      // the Q8_0 copy its F16 / W8A8 routes take.
+      if (t.type == core::GgmlType::kQ4_K ||
+          t.type == core::GgmlType::kIQ4_XS) {
+        DeviceTensor native = Copy(t);
+        DeviceTensor wide = CopyAsQ8_0(t);
+        if (ok && wide.data != nullptr) {
+          wide.native = native.data;
+          wide.native_type = native.type;
+        }
+        return wide;
+      }
+      return CopyAsQ8_0(t);
+    }
+    // IQ1_M experts: the tiled IQ kernels have no IQ1_M tile loader, so the
+    // two tensors a GSQ-RCO artifact keeps in it are widened at load.
+    if (t.type == core::GgmlType::kIQ1_M && t.experts > 1)
       return CopyAsQ8_0(t);
     return Copy(t);
   }
@@ -277,8 +300,9 @@ struct Uploader {
     if (t.empty() || !ok || RejectFormat(t)) {
       return {};
     }
-    // The model file's MTP block: Q5_K rows dequantized on the host.
-    if (t.type == core::GgmlType::kQ5_K)
+    // The model file's MTP block: K-quant rows dequantized on the host.
+    if (t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ4_K ||
+        t.type == core::GgmlType::kIQ4_XS)
       return UploadWidened(t);
     switch (HcInjectUploadFor(t.type)) {
       case HcInjectUpload::kCopy:
@@ -356,6 +380,12 @@ struct Uploader {
         }
         if (t.type == core::GgmlType::kQ5_K) {
           quant::DequantizeQ5_K(in, values.data(), t.cols);
+        } else if (t.type == core::GgmlType::kQ4_K) {
+          quant::DequantizeQ4_K(in, values.data(), t.cols);
+        } else if (t.type == core::GgmlType::kIQ4_XS) {
+          quant::DequantizeIQ4_XS(in, values.data(), t.cols);
+        } else if (t.type == core::GgmlType::kIQ1_M) {
+          quant::DequantizeIQ1_M(in, values.data(), t.cols);
         } else if (t.type == core::GgmlType::kBF16) {
           WidenBF16(reinterpret_cast<const std::uint16_t*>(in), values.data(),
                     t.cols);
@@ -405,7 +435,8 @@ struct Uploader {
       return {};
     }
     if (t.type != core::GgmlType::kIQ4_NL && t.type != core::GgmlType::kQ6_K &&
-        t.type != core::GgmlType::kQ5_K &&
+        t.type != core::GgmlType::kQ5_K && t.type != core::GgmlType::kQ4_K &&
+        t.type != core::GgmlType::kIQ4_XS && t.type != core::GgmlType::kIQ1_M &&
         !(bf16 && t.type == core::GgmlType::kBF16 && t.cols % 32 == 0)) {
       return Copy(t);
     }
@@ -553,11 +584,20 @@ struct Uploader {
       for (std::size_t i = 0; i < count; ++i) {
         host[i] = static_cast<float>(half[i]);
       }
-    } else if (t.type == core::GgmlType::kQ5_K) {
+    } else if (t.type == core::GgmlType::kQ5_K ||
+               t.type == core::GgmlType::kQ4_K ||
+               t.type == core::GgmlType::kIQ4_XS) {
       const auto* src = static_cast<const std::uint8_t*>(t.data);
       for (std::size_t r = 0; r < t.rows * t.experts; ++r) {
-        quant::DequantizeQ5_K(src + r * t.RowBytes(), host.data() + r * t.cols,
-                              t.cols);
+        float* row = host.data() + r * t.cols;
+        const void* in = src + r * t.RowBytes();
+        if (t.type == core::GgmlType::kQ5_K) {
+          quant::DequantizeQ5_K(in, row, t.cols);
+        } else if (t.type == core::GgmlType::kQ4_K) {
+          quant::DequantizeQ4_K(in, row, t.cols);
+        } else {
+          quant::DequantizeIQ4_XS(in, row, t.cols);
+        }
       }
     } else {
       WidenBF16(static_cast<const std::uint16_t*>(t.data), host.data(), count);
@@ -766,12 +806,15 @@ struct Uploader {
   DeviceMixer Mixer(const HcMixer& m) {
     // The fast mixer paths read Q8_0: the single-launch decode mixer
     // (FusedMixer) and the wide prefill route (W8A8 down, fused HC
-    // projection). Q5_K / Q6_K (the model file's MTP block) and BF16
-    // (llama.cpp's Q8_0 conversion keeps the mixers at BF16) are re-encoded to
-    // it; otherwise they would run as separate kernels.
+    // projection). Q5_K / Q6_K (the model file's MTP block), Q4_K / IQ4_XS
+    // (GSQ-RCO) and BF16 (llama.cpp's Q8_0 conversion keeps the mixers at
+    // BF16) are re-encoded to it; otherwise they would run as separate
+    // kernels.
     const auto dense = [&](const TensorRef& t) {
       return t.type == core::GgmlType::kQ5_K ||
                      t.type == core::GgmlType::kQ6_K ||
+                     t.type == core::GgmlType::kQ4_K ||
+                     t.type == core::GgmlType::kIQ4_XS ||
                      t.type == core::GgmlType::kBF16
                  ? CopyAsQ8_0(t, /*bf16=*/true)
                  : Copy(t);
@@ -883,7 +926,9 @@ struct Uploader {
   Uploaded Model(const ModelWeights& w, const MtpWeights* mtp,
                  std::uint32_t trunk_shards, const MixerHeads& heads) {
     Uploaded u;
-    u.token_embd = CopyAsQ8_0(w.token_embd);
+    // DFlash2 reads the embedding tables directly and requires Q8_0 rows, so a
+    // BF16 embedding (GSQ-RCO ships one) is re-encoded at load like the head.
+    u.token_embd = CopyAsQ8_0(w.token_embd, /*bf16=*/true);
     const bool tied =
         w.output.format_state == nullptr && w.output.data == w.token_embd.data;
     u.output = tied                               ? u.token_embd

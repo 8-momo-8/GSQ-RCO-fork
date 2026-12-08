@@ -43,6 +43,7 @@ int qwen4exp_mmq_moe_vec(int weight_type, const void* W, const float* X_f32,
 int qwen4exp_mmq_q4_K_dense_vec_preq(const void* W, const void* X_q8, float* out,
                                 int M, int N, int K, hipStream_t stream);
 
+
 // A Q6_K output head kept in its GGUF format, 1–8 caller-quantized rows.
 int qwen4exp_mmq_q6_K_dense_vec_preq(const void* W, const void* X_q8, float* out,
                                 int M, int N, int K, hipStream_t stream);
@@ -123,6 +124,13 @@ int qwen4exp_mmq_q6_K_moe_raw(
 int qwen4exp_mmq_q5_K_moe_raw(
     const void * W, const float * X_f32, const int32_t * ids, float * out,
     int M, int K, int n_tokens, int n_experts, int n_expert_used,
+    hipStream_t stream);
+
+// Routed-expert MMQ for the IQ formats (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS /
+// IQ3_S). `weight_type` is the ggml_type of W; any other format is rejected.
+int qwen4exp_mmq_iq_moe_raw(
+    int weight_type, const void * W, const float * X_f32, const int32_t * ids,
+    float * out, int M, int K, int n_tokens, int n_experts, int n_expert_used,
     hipStream_t stream);
 
 }

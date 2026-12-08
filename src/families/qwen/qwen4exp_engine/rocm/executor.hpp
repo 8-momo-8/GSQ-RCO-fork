@@ -800,6 +800,10 @@ private:
              std::string* error_msg) const;
   bool Dense(const DeviceTensor& w, const float* x, float* out,
              std::uint32_t n_tokens, std::string* error_msg) const;
+  /// A dense Q4_K / IQ4_XS weight whose native rows DeviceTensor::native holds:
+  /// the narrow-batch GEMV of that format over caller-quantized rows.
+  bool DenseNative(const DeviceTensor& w, const void* q8, float* out,
+                   std::uint32_t n_tokens, std::string* error_msg) const;
   /// The output head over Q6_K rows (DeviceModel::output_q6k), eight rows
   /// per launch: every head row takes this one route at any batch width.
   bool HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
@@ -1373,6 +1377,10 @@ private:
   /// down projection takes only RoutedDownF16Kernel, so a row's value does
   /// not depend on the pass width.
   mutable std::uint32_t routed_down_tiles_{0};
+  /// The IQ experts' 64-slot tile map (RoutedIqF16Gemm): its offset after
+  /// the maps above and its tile count.
+  mutable std::uint32_t routed_iq_tiles_{0};
+  mutable std::uint32_t routed_iq_n_tiles_{0};
   mutable std::uint32_t routed_tile_rows_{48};  ///< token rows per tile
   mutable int routed_tile_cols_{0};
   float* logits_host_{nullptr};

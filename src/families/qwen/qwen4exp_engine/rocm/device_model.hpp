@@ -35,6 +35,12 @@ struct DeviceTensor {
   /// Uploader::HalfProjection): the dense F16 WMMA routes take it as they
   /// take Q8_0 weights, with F16 rows in place of the decoded codes.
   bool f16_projection{false};
+  /// Dense Q4_K / IQ4_XS weights are uploaded twice: `data` is the Q8_0 copy
+  /// the wide F16 / W8A8 routes read, and `native` holds the GGUF rows the
+  /// narrow-batch GEMVs decode (fewer bytes than the Q8_0 copy). `native_type`
+  /// is the encoding of both `native` and the model file.
+  void* native{nullptr};
+  core::GgmlType native_type{core::GgmlType::kF32};
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] const float* f32() const noexcept {

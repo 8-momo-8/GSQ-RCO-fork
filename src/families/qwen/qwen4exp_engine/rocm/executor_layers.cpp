@@ -1,13 +1,62 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
+#include "src/families/qwen/qwen4exp_mmq/gsq_iq_dense.h"
+
+#include <cstdlib>
 
 namespace gufo::models::qwen4exp::rocm {
 
 // Executor's per-layer operators: projections, expert routing, the
 // hyper-connection mixers, PLE, linear and full attention, and MoE.
 
+namespace {
+/// GUFO_DENSE_WIDENED=1 forces the Q8_0 copies of the dense Q4_K / IQ4_XS
+/// weights (the route every decode row took before DeviceTensor::native), so
+/// the two encodings can be compared on one binary.
+bool NativeDenseEnabled() {
+  static const bool on = [] {
+    const char* value = std::getenv("GUFO_DENSE_WIDENED");
+    return value == nullptr || std::atoi(value) == 0;
+  }();
+  return on;
+}
+}  // namespace
+
+bool Executor::DenseNative(const DeviceTensor& w, const void* q8, float* out,
+                           std::uint32_t n_tokens,
+                           std::string* error_msg) const {
+  const int rows = static_cast<int>(w.rows);
+  const int cols = static_cast<int>(w.cols);
+  const int tokens = static_cast<int>(n_tokens);
+  int rc = -1;
+  if (w.native_type == GgmlType::kQ4_K && cols % 256 == 0) {
+    rc = qwen4exp_mmq_q4_K_dense_vec_preq(w.native, q8, out, rows, tokens, cols,
+                                          stream_);
+  } else if (w.native_type == GgmlType::kIQ4_XS && cols % 256 == 0) {
+    rc = qwen4exp_mmq_iq4_xs_dense_vec_preq(w.native, q8, out, rows, tokens,
+                                            cols, stream_);
+  } else {
+    return false;
+  }
+  if (rc != 0) {
+    AssignError(error_msg, "native dense GEMV failed");
+    return false;
+  }
+  return true;
+}
+
 bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
                      std::string* error_msg) const {
+  // Dense Q4_K / IQ4_XS rows: the native copy carries 4.5 bits per weight
+  // against the Q8_0 copy's 8.5, and its own GEMV decodes it.
+  const bool native_rows =
+      NativeDenseEnabled() && w.native != nullptr && !MatrixRows(q.n) &&
+      w.cols == q.k &&
+      (w.native_type == GgmlType::kQ4_K ||
+       w.native_type == GgmlType::kIQ4_XS);
+  if (native_rows && q.data != nullptr) {
+    return DenseNative(w, q.data, out, q.n, error_msg);
+  }
   if (w.type == GgmlType::kQ8_0 && q.data != nullptr) {
     if (w.cols != q.k) {
       AssignError(error_msg, "quantized input width mismatch");
@@ -175,6 +224,17 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     }
     return true;
   }
+  if (NativeDenseEnabled() && w.native != nullptr && !MatrixRows(n_tokens) &&
+      w.cols % 256 == 0 &&
+      (w.native_type == GgmlType::kQ4_K ||
+       w.native_type == GgmlType::kIQ4_XS)) {
+    Q8Input q;
+    if (!Quantize(x, n_tokens, w.cols, &q, error_msg) || q.data == nullptr) {
+      AssignError(error_msg, "native dense GEMV input quantization failed");
+      return false;
+    }
+    return DenseNative(w, q.data, out, n_tokens, error_msg);
+  }
   if (w.f16_projection && DenseF16Route(w, n_tokens)) {
     // Wide batches of a BF16 projection uploaded as F16: the F16 WMMA
     // routes the Q8_0 projections take, in pieces of the staging rows.
@@ -305,6 +365,8 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   routed_n_tiles_ = 0;
   routed_wide_tiles_ = 0;
   routed_down_tiles_ = 0;
+  routed_iq_tiles_ = 0;
+  routed_iq_n_tiles_ = 0;
   if (!ExpertMatrixRows(n_tokens)) {
     return true;
   }
@@ -343,6 +405,8 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
     for (std::uint32_t e = 0; e < c.num_experts; ++e) {
       for (std::uint32_t j = 0;
            j < (counts_host_[e] + tile_rows - 1) / tile_rows; ++j) {
+        if (n_tiles == tiles_host_capacity_)
+          return;  // the caller reports the overflow below
         tiles_host_[n_tiles++] = static_cast<std::int32_t>(e | (j << 16));
       }
     }
@@ -360,6 +424,15 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   }
   routed_tile_cols_ = qwen4exp_mmq_routed_tile_cols_for_counts(
       counts_host_, static_cast<int>(c.num_experts));
+  // The IQ experts decode to F16 in 64-slot tiles (RoutedIqF16Gemm), their
+  // own map: the K-quant maps are 16, 48 or 128 rows tall.
+  routed_iq_tiles_ = n_tiles;
+  append(64);
+  routed_iq_n_tiles_ = n_tiles - routed_iq_tiles_;
+  if (n_tiles > tiles_host_capacity_) {
+    AssignError(error_msg, "routed tile map overflows its staging");
+    return false;
+  }
   return n_tiles == 0 || Check(hipMemcpyAsync(s_.routed_tiles, tiles_host_,
                                               n_tiles * sizeof(std::int32_t),
                                               hipMemcpyHostToDevice, stream_),
@@ -413,6 +486,15 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
         rc = qwen4exp_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U,
                                        stream_);
         break;
+      case GgmlType::kIQ2_XXS:
+      case GgmlType::kIQ2_XS:
+      case GgmlType::kIQ2_S:
+      case GgmlType::kIQ3_XXS:
+      case GgmlType::kIQ3_S:
+        // GSQ-RCO's IQ mixture: the same tiled GEMM with its IQ traits.
+        rc = qwen4exp_mmq_iq_moe_raw(static_cast<int>(w.type), w.data, x, ids,
+                                     out, M, K, T, E, U, stream_);
+        break;
       default:
         break;
     }
@@ -439,9 +521,12 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
   }
   const bool same_shape = a.type == b.type && a.rows == b.rows &&
                           a.cols == b.cols && a.experts == b.experts;
+  const bool iq = a.type == GgmlType::kIQ2_XXS || a.type == GgmlType::kIQ2_XS ||
+                  a.type == GgmlType::kIQ2_S || a.type == GgmlType::kIQ3_XXS ||
+                  a.type == GgmlType::kIQ3_S;
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
       (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
-       a.type == GgmlType::kQ8_0)) {
+       a.type == GgmlType::kQ8_0 || iq)) {
     // The shared expert quantized the same rows (or their producer did).
     const void* ready = ReadyQ8(x, n_tokens, a.cols);
     if ((ready != nullptr
@@ -1785,24 +1870,49 @@ bool Executor::JoinSide(std::string* error_msg) const {
   return Check(status, "side stream join wait", error_msg);
 }
 
+namespace {
+/// The expert weight formats RoutedIqF16Gemm decodes to F16 on the fly.
+bool RoutedIqType(GgmlType type) {
+  return type == GgmlType::kIQ2_XXS || type == GgmlType::kIQ2_XS ||
+         type == GgmlType::kIQ2_S || type == GgmlType::kIQ3_XXS ||
+         type == GgmlType::kIQ3_S;
+}
+/// GUFO_IQ_WMMA_SMALL=1 routes decode-width IQ experts through the 64-slot
+/// F16 tiles as well (weight bytes read once per expert, dequantized by the
+/// matrix-core kernels) instead of the MMQ vector path.
+bool IqSmallWidthTiles() {
+  static const bool on = [] {
+    const char* value = std::getenv("GUFO_IQ_WMMA_SMALL");
+    return value != nullptr && std::atoi(value) != 0;
+  }();
+  return on;
+}
+}  // namespace
+
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const Config& c = config();
+  const GgmlType gate = l.ffn_gate_exps.type;
+  const GgmlType up = l.ffn_up_exps.type;
+  const GgmlType down = l.ffn_down_exps.type;
   // Q8_0 gate/up (UD-Q8_K_XL, llama.cpp's Q8_0 conversion) pair only on
   // the 128-token tiles of wide prefill (RoutedPairQ8F16Kernel).
-  const bool q8_0 = WidePrefill(n_tokens) &&
-                    l.ffn_gate_exps.type == GgmlType::kQ8_0 &&
-                    l.ffn_up_exps.type == GgmlType::kQ8_0 &&
-                    l.ffn_down_exps.type == GgmlType::kQ8_0;
-  return ExpertMatrixRows(n_tokens) &&
-         (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
-          l.ffn_gate_exps.type == GgmlType::kQ5_K || q8_0) &&
-         l.ffn_up_exps.type == l.ffn_gate_exps.type &&
-         (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
-          l.ffn_down_exps.type == GgmlType::kQ5_K ||
-          l.ffn_down_exps.type == GgmlType::kQ6_K ||
-          l.ffn_down_exps.type == GgmlType::kQ8_0) &&
+  const bool q8_0 = WidePrefill(n_tokens) && gate == GgmlType::kQ8_0 &&
+                    up == GgmlType::kQ8_0;
+  // IQ weights decode to F16 inside the routed kernels (RoutedIqF16Gemm), so
+  // the GSQ-RCO builds keep their expert tensors and their prefill tiles.
+  const bool iq_gate = up == gate && RoutedIqType(gate);
+  const bool rows_ok =
+      ExpertMatrixRows(n_tokens) ||
+      (iq_gate && n_tokens > 0 && IqSmallWidthTiles());
+  return rows_ok &&
+         (gate == GgmlType::kQ4_K || gate == GgmlType::kQ5_K || q8_0 ||
+          iq_gate) &&
+         up == gate &&
+         (down == GgmlType::kQ5_1 || down == GgmlType::kQ5_K ||
+          down == GgmlType::kQ6_K || down == GgmlType::kQ8_0 ||
+          RoutedIqType(down)) &&
          c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0 &&
-         (l.ffn_down_exps.type != GgmlType::kQ6_K || c.expert_ff % 256 == 0);
+         (down != GgmlType::kQ6_K || c.expert_ff % 256 == 0);
 }
 
 bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
@@ -1848,7 +1958,14 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
         : l.ffn_gate_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
                                                   : WeightType::kQ4_K;
     const bool gated_ok =
-        routed_wide_tiles_ != 0
+        RoutedIqType(l.ffn_gate_exps.type)
+            ? RoutedIqF16Gemm(
+                  l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                  static_cast<int>(l.ffn_gate_exps.type), x_half, used,
+                  s_.routed_tiles + routed_iq_tiles_, routed_iq_n_tiles_,
+                  s_.routed_bounds, s_.rows_slot, up_half, c.expert_ff,
+                  c.hidden_size, stream_)
+        : routed_wide_tiles_ != 0
             ? RoutedGatedF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
                                  gate_type, x_half, s_.routed_tiles,
                                  routed_wide_tiles_, s_.routed_bounds,
@@ -1880,16 +1997,27 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const bool q6k_down = !wide_down && down_type == WeightType::kQ6_K;
     // The down projection's rows are F16 too: the epilogue reads half the
     // bytes of the largest routed intermediate.
-    if (!RoutedF16Gemm(
-            l.ffn_down_exps.data, down_type, up_half,
-            q6k_down ? s_.routed_tiles + routed_n_tiles_ : s_.routed_tiles,
-            wide_down  ? routed_wide_tiles_
-            : q6k_down ? routed_down_tiles_
-                       : routed_n_tiles_,
-            wide_down || q6k_down ? 128 : routed_tile_rows_, s_.routed_bounds,
-            s_.rows_slot, s_.rows_slot, nullptr, nullptr,
-            reinterpret_cast<__half*>(s_.down_e), c.hidden_size, c.expert_ff,
-            stream_)) {
+    const bool down_ok =
+        RoutedIqType(l.ffn_down_exps.type)
+            ? RoutedIqF16Gemm(
+                  l.ffn_down_exps.data, nullptr,
+                  static_cast<int>(l.ffn_down_exps.type), up_half, 1,
+                  s_.routed_tiles + routed_iq_tiles_, routed_iq_n_tiles_,
+                  s_.routed_bounds, s_.rows_slot,
+                  reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
+                  c.expert_ff, stream_)
+            : RoutedF16Gemm(
+                  l.ffn_down_exps.data, down_type, up_half,
+                  q6k_down ? s_.routed_tiles + routed_n_tiles_
+                           : s_.routed_tiles,
+                  wide_down  ? routed_wide_tiles_
+                  : q6k_down ? routed_down_tiles_
+                             : routed_n_tiles_,
+                  wide_down || q6k_down ? 128 : routed_tile_rows_,
+                  s_.routed_bounds, s_.rows_slot, s_.rows_slot, nullptr, nullptr,
+                  reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
+                  c.expert_ff, stream_);
+    if (!down_ok) {
       AssignError(error_msg, "routed F16 down GEMM failed");
       return false;
     }
