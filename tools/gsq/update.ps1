@@ -50,8 +50,8 @@ foreach ($file in $ours) {
   $changed = (Git diff --name-only $base $tip -- $file) -join ''
   if ($changed) { $drift += $file }
 }
-$newFiles = $ours | Where-Object { $_ -match 'gsq_' }
-$hooks = $ours | Where-Object { $_ -notmatch 'gsq_' }
+$newFiles = $ours | Where-Object { $_ -match 'gsq_|^tools/gsq/' }
+$hooks = $ours | Where-Object { $_ -notmatch 'gsq_|^tools/gsq/' }
 Write-Host ''
 Write-Host "GSQ-RCO files (own, never conflict): $($newFiles.Count)"
 $newFiles | ForEach-Object { Write-Host "  + $_" }
