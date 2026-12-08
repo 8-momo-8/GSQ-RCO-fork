@@ -1,6 +1,82 @@
 {
   "schema": 1,
   "models": {
+    "qwen4-35b-a3b-gsq-uncensored": {
+      "weights": {
+        "source": {
+          "hf": "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF",
+          "revision": "59f77ab10d7e4ff89294806b0c9d2ca3ab705487"
+        },
+        "include": [
+          "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+          "ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+            "size": 15500000000,
+            "sha256": "pending"
+          },
+          {
+            "path": "ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
+            "size": 11520000000,
+            "sha256": "pending"
+          }
+        ]
+      },
+      "dflash2": {
+        "source": {
+          "hf": "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF",
+          "revision": "59f77ab10d7e4ff89294806b0c9d2ca3ab705487"
+        },
+        "include": [
+          "dflash2-q4_0-sel4.pack"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "dflash2-q4_0-sel4.pack",
+            "size": 200000000,
+            "sha256": "pending"
+          }
+        ]
+      },
+      "mmproj": {
+        "source": {
+          "hf": "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF",
+          "revision": "59f77ab10d7e4ff89294806b0c9d2ca3ab705487"
+        },
+        "include": [
+          "mmproj-F16.gguf"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "mmproj-F16.gguf",
+            "size": 900000000,
+            "sha256": "pending"
+          }
+        ]
+      },
+      "control_vector": {
+        "source": {
+          "hf": "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF",
+          "revision": "59f77ab10d7e4ff89294806b0c9d2ca3ab705487"
+        },
+        "include": [
+          "qwen4-35b-a3b-cvec-nht.gguf"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "qwen4-35b-a3b-cvec-nht.gguf",
+            "size": 10000000,
+            "sha256": "pending"
+          }
+        ]
+      }
+    },
     "qwen4-35b-a3b-q4": {
       "weights": {
         "source": {
