@@ -15,6 +15,14 @@ namespace qwen4exp_mmq {
 #include "common.hpp"
 #include "vecdotq.hpp"
 
+// IQ4_XS only, so this file carries its own constants instead of the tier's
+// format tables: 256 weights per block, 32 per lane group, four columns per
+// dot, and the two-block dot of vecdotq.hpp.
+constexpr int kQk = QK_K;
+constexpr int kQi = QI4_XS;
+constexpr int kVdr = VDR_IQ4_XS_Q8_1_MMVQ;
+constexpr int kBlocksPerIter = kVdr * 32 / kQi;
+
 template<int ncols_dst>
 __launch_bounds__(32, 1) static __global__
     void mul_mat_vec_iq4xs_dense(const void* __restrict__ weights,
@@ -22,25 +30,20 @@ __launch_bounds__(32, 1) static __global__
                                  float* __restrict__ output,
                                  const uint32_t ncols_x, const uint32_t nrows_x,
                                  const uint32_t stride_col_y) {
-  constexpr ggml_type type = GGML_TYPE_IQ4_XS;
-  constexpr int qk = ggml_hip_type_traits<type>::qk;
-  constexpr int qi = ggml_hip_type_traits<type>::qi;
-  constexpr int vdr = get_vdr_mmvq(type);
-  constexpr int blocks_per_iter = vdr * 32 / qi;
-  constexpr vec_dot_q_hip_t dot = get_vec_dot_q_hip(type);
   const int lane = threadIdx.x;
   const int row = blockIdx.x;
-  const int blocks_per_row = ncols_x / qk;
+  const int blocks_per_row = ncols_x / kQk;
   const int row_offset = row * blocks_per_row;
-  const int kqs = vdr * (lane % (qi / vdr));
+  const int kqs = kVdr * (lane % (kQi / kVdr));
   float sum[ncols_dst] = {};
-  for (int kbx = lane / (qi / vdr); kbx < blocks_per_row;
-       kbx += blocks_per_iter) {
-    const int kby = kbx * (qk / QK8_1);
+  for (int kbx = lane / (kQi / kVdr); kbx < blocks_per_row;
+       kbx += kBlocksPerIter) {
+    const int kby = kbx * (kQk / QK8_1);
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j)
-      sum[j] += dot(weights, input + j * stride_col_y + kby, row_offset + kbx,
-                    kqs);
+      sum[j] += vec_dot_iq4_xs_q8_1(weights,
+                                    input + j * stride_col_y + kby,
+                                    row_offset + kbx, kqs);
   }
 #pragma unroll
   for (int j = 0; j < ncols_dst; ++j) {

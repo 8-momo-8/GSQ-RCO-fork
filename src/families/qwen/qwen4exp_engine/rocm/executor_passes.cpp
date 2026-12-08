@@ -1,15 +1,35 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
 namespace gufo::models::qwen4exp::rocm {
 
 // Executor's passes: running and capturing a forward pass, rollback,
 // snapshots and the MTP verification passes.
 
+namespace {
+// GUFO_STAGE_TIMES=1 serializes the decode pass and reports where its time
+// goes. Diagnostics only: it disables graph capture and cross-stream overlap,
+// so its totals are larger than a production pass while the split between
+// regions still shows what to optimize.
+bool StageTimesEnabled() {
+  static const bool on = [] {
+    const char* value = std::getenv("GUFO_STAGE_TIMES");
+    return value != nullptr && std::atoi(value) != 0;
+  }();
+  return on;
+}
+}  // namespace
+
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& pass, std::string* error_msg,
                    bool synchronize) const {
   if (!allow_decode_graphs_)
+    graph = false;
+  if (StageTimesEnabled())
     graph = false;
   // Every pass (and so every capture) ends with its weight prefetches joined.
   const auto body = [&] {
@@ -629,6 +649,27 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   const bool res16_pass = options_.bf16_prefill_residual && s_.res16 &&
                           prefill_phase && WidePrefill(n) && wide_mixer_ &&
                           !prompt_layer_hook_ && !reduce_output_hook_;
+  // GUFO_STAGE_TIMES: three region clocks over a pass's layer loop. GSQ-RCO:
+  // prefill passes report too, one line per pass, so a prompt's time can be
+  // split the same way a decode step's is. Region 2 is split further: the FFN
+  // combine and mixer (2), the MoE (3) and the next layer's combine (4).
+  const bool stage_times = StageTimesEnabled();
+  double stage_ms[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  std::chrono::steady_clock::time_point stage_mark;
+  const auto begin_stage = [&] {
+    if (!stage_times)
+      return;
+    (void)hipStreamSynchronize(stream_);
+    stage_mark = std::chrono::steady_clock::now();
+  };
+  const auto end_stage = [&](int region) {
+    if (!stage_times)
+      return;
+    (void)hipStreamSynchronize(stream_);
+    stage_ms[region] += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - stage_mark)
+                            .count();
+  };
   for (std::uint32_t il = first_layer; il < end_layer; ++il) {
     if (!session.CheckCancellation(error_msg))
       return false;
@@ -654,8 +695,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         DenseF16Route(l.ssm_in, n) && l.ssm_alpha_beta.type == GgmlType::kF16 &&
         l.ssm_alpha_beta.cols == l.ssm_in.cols;
     mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
+    begin_stage();
     const bool mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject,
                                 n, error_msg, half_only);
+    end_stage(0);
     mix_next_ = nullptr;
     if (!mixed_ok)
       return false;
@@ -668,6 +711,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
                                 il + 1 == c.num_layers && n_logits == 1 &&
                                 checkpoints.empty();
+    begin_stage();
     if (l.linear) {
       GdnCheckpoint capture;
       for (const auto* checkpoint : checkpoints) {
@@ -680,6 +724,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            speculative, error_msg, false, true, capture)) {
         return false;
       }
+      // GSQ-RCO: region 5 is the linear-attention layers' share of region 1.
+      end_stage(5);
     } else if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
                           &session.control_->position,
                           &session.control_->blocks, start_pos, pool_grid,
@@ -687,6 +733,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                           last_attention, false, true, pass_rows)) {
       return false;
     }
+    if (!l.linear)
+      end_stage(1);
 
     const float* next_norm =
         il + 1 < c.num_layers
@@ -704,6 +752,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                              ? (n - needed) / 128 * 128
                              : 0U;
     const auto finish = [&](std::uint32_t rows) {
+      begin_stage();
       defer_residual_ =
           stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
       // The wide FFN reads the mix only through its F16 rows (router, routed
@@ -719,6 +768,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       const bool mixed_ok = HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject,
                                   rows, error_msg, false, no_f32);
       mix_next_ = nullptr;
+      end_stage(2);
+      begin_stage();
       // A decode pass's MoE epilogue runs in the next layer's fused mixer
       // when the combine below joins it.
       moe_defer_ok_ = !prefill_phase && next_norm != nullptr &&
@@ -727,6 +778,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       const bool moe_ok =
           mixed_ok && Moe(l, s_.mixed, s_.block_out, rows, error_msg);
       moe_defer_ok_ = false;
+      end_stage(3);
+      begin_stage();
       if (!moe_ok) {
         moe_vec_pending_ = false;
         return false;
@@ -738,6 +791,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // next_norm is null before a PLE layer).
       Combine(s_.res, next_norm, rows, next_inject,
               il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
+      end_stage(4);
       return true;
     };
     if (skipped != 0) {
@@ -790,6 +844,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         return false;
     }
   }
+  if (stage_times)
+    std::fprintf(stderr,
+                 "STAGE rows=%u mix=%.3f attn=%.3f ffmix=%.3f moe=%.3f "
+                 "ffcomb=%.3f attnlin=%.3f ms\n",
+                 n, stage_ms[0], stage_ms[1], stage_ms[2], stage_ms[3],
+                 stage_ms[4], stage_ms[5]);
   res16_ok_ = false;
   EnsureRes32(n);
   if (end_layer < c.num_layers) {
@@ -834,6 +894,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     return false;
   }
   if (n_logits > 0) {
+    // GSQ-RCO: GUFO_STAGE_TIMES also reports the head's normalization and
+    // projection, which run outside the layer loop and so are not in STAGE.
+    const bool head_timed = StageTimesEnabled() && !prefill_phase;
+    std::chrono::steady_clock::time_point head_mark;
+    if (head_timed) {
+      (void)hipStreamSynchronize(stream_);
+      head_mark = std::chrono::steady_clock::now();
+    }
     PrefillPhase head_phase(false);
     // Only the requested tail needs the head's normalization.
     const std::size_t skip = static_cast<std::size_t>(n - n_logits);
@@ -842,6 +910,13 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                n_logits, error_msg) ||
         !Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg)) {
       return false;
+    }
+    if (head_timed) {
+      (void)hipStreamSynchronize(stream_);
+      const double head_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - head_mark)
+                                 .count();
+      std::fprintf(stderr, "HEAD %.3f ms\n", head_ms);
     }
     if (download_logits &&
         !Check(hipMemcpyAsync(logits_host_, s_.logits,

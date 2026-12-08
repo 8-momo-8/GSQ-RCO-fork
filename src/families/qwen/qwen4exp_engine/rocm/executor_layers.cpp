@@ -2,6 +2,8 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 #include "src/families/qwen/qwen4exp_mmq/gsq_iq_dense.h"
 
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 
 namespace gufo::models::qwen4exp::rocm {
@@ -10,6 +12,17 @@ namespace gufo::models::qwen4exp::rocm {
 // hyper-connection mixers, PLE, linear and full attention, and MoE.
 
 namespace {
+/// GSQ-RCO: GUFO_STAGE_TIMES splits a wide pass's MoE region into its route
+/// prologue and its two routed GEMMs, and a full-attention layer into its four
+/// launches, so a region's time can be attributed to one launch. Serializing
+/// like the region clock does.
+bool OperatorTimesEnabled() {
+  static const bool on = [] {
+    const char* value = std::getenv("GUFO_STAGE_TIMES");
+    return value != nullptr && std::atoi(value) != 0;
+  }();
+  return on;
+}
 /// GUFO_DENSE_WIDENED=1 forces the Q8_0 copies of the dense Q4_K / IQ4_XS
 /// weights (the route every decode row took before DeviceTensor::native), so
 /// the two encodings can be compared on one binary.
@@ -1128,6 +1141,30 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   const Config& c = config();
   const MixerHeads& heads = l.heads;
   const std::uint32_t channels = heads.SsmConvChannels();
+  // GSQ-RCO: ssm_in projection and convolution (0), alpha/beta (1), the
+  // gated-delta recurrence and epilogue (2), the output projection (3).
+  const bool gdn_timed = OperatorTimesEnabled();
+  double gdn_ms[4] = {0.0, 0.0, 0.0, 0.0};
+  std::chrono::steady_clock::time_point gdn_mark;
+  const auto gdn_lap = [&](int region) {
+    if (!gdn_timed)
+      return;
+    (void)hipStreamSynchronize(stream_);
+    const auto now = std::chrono::steady_clock::now();
+    gdn_ms[region] +=
+        std::chrono::duration<double, std::milli>(now - gdn_mark).count();
+    gdn_mark = now;
+  };
+  const auto gdn_report = [&] {
+    if (gdn_timed)
+      std::fprintf(stderr,
+                   "GDN rows=%u proj=%.3f ab=%.3f scan=%.3f out=%.3f ms\n",
+                   n_tokens, gdn_ms[0], gdn_ms[1], gdn_ms[2], gdn_ms[3]);
+  };
+  if (gdn_timed) {
+    (void)hipStreamSynchronize(stream_);
+    gdn_mark = std::chrono::steady_clock::now();
+  }
   const float* qkv = s_.qkv;
   const float* z = s_.z;
   std::uint32_t qkv_stride = channels;
@@ -1201,6 +1238,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       }
     }
   }
+  gdn_lap(0);
   if (project_output)
     Prefetch(n_tokens, &l.hc_ffn.down, kPrefetchMixerBytes, &l.ssm_out,
              kPrefetchOutputBytes);
@@ -1218,6 +1256,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       return false;
     }
   }
+  gdn_lap(1);
   // Keep the same activation precision across prefill chunk boundaries.
   // The F16 epilogue reuses the F32 output allocation. Switching this
   // projection to Q8 for a short tail changes every subsequent layer.
@@ -1259,7 +1298,9 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
     return false;
   }
   z_join.event = nullptr;  // GatedDeltaNet waited for the Z rows
+  gdn_lap(2);
   if (!project_output) {
+    gdn_report();
     return true;
   }
   if (half_output) {
@@ -1269,6 +1310,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       AssignError(error_msg, "SSM output F16 GEMM failed");
       return false;
     }
+    gdn_lap(3);
+    gdn_report();
     return true;
   }
   if (tiled) {
@@ -1278,14 +1321,21 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       AssignError(error_msg, "W8A8 GEMM failed");
       return false;
     }
+    gdn_lap(3);
+    gdn_report();
     return true;
   }
+  bool ok;
   if (out_q8_1) {
-    return Dense(l.ssm_out,
-                 Q8Input{s_.gdn_out, s_.gdn_q8_1, n_tokens, value_dim}, out,
-                 error_msg);
+    ok = Dense(l.ssm_out,
+               Q8Input{s_.gdn_out, s_.gdn_q8_1, n_tokens, value_dim}, out,
+               error_msg);
+  } else {
+    ok = Dense(l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
   }
-  return Dense(l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
+  gdn_lap(3);
+  gdn_report();
+  return ok;
 }
 
 bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
@@ -1328,6 +1378,30 @@ bool Executor::DefaultAttention(
     bool project_output, PassCheckpoints checkpoints) const {
   const Config& c = config();
   const MixerHeads& heads = l.heads;
+  // GSQ-RCO: projection (0), indexer and selection (1), causal tiles (2),
+  // output projection (3).
+  const bool attn_timed = OperatorTimesEnabled();
+  double attn_ms[4] = {0.0, 0.0, 0.0, 0.0};
+  std::chrono::steady_clock::time_point attn_mark;
+  const auto attn_lap = [&](int region) {
+    if (!attn_timed)
+      return;
+    (void)hipStreamSynchronize(stream_);
+    const auto now = std::chrono::steady_clock::now();
+    attn_ms[region] +=
+        std::chrono::duration<double, std::milli>(now - attn_mark).count();
+    attn_mark = now;
+  };
+  const auto attn_report = [&] {
+    if (attn_timed)
+      std::fprintf(stderr,
+                   "ATTN rows=%u proj=%.3f idx=%.3f tiles=%.3f out=%.3f ms\n",
+                   n_tokens, attn_ms[0], attn_ms[1], attn_ms[2], attn_ms[3]);
+  };
+  if (attn_timed) {
+    (void)hipStreamSynchronize(stream_);
+    attn_mark = std::chrono::steady_clock::now();
+  }
   const std::uint32_t kv_row = heads.AttentionKvDim();
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
@@ -1389,6 +1463,7 @@ bool Executor::DefaultAttention(
     UnpackQGate(s_.qg, 2 * heads.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
                 nullptr, n_tokens, heads.attn, heads.attn_dim, 0, stream_);
   }
+  attn_lap(0);
   if (project_output && !sparse)
     Prefetch(n_tokens, &l.hc_ffn.down, kPrefetchMixerBytes, &l.attn_out,
              kPrefetchOutputBytes);
@@ -1505,6 +1580,7 @@ bool Executor::DefaultAttention(
     }
     mask = s_.mask;
   }
+  attn_lap(1);
   // Wide batches run the fused WMMA kernel (never inside a graph: the kv
   // extent is a host value), output gate included, skipping the key tiles
   // no query of a block selected; the per-token kernel covers the rest.
@@ -1559,12 +1635,22 @@ bool Executor::DefaultAttention(
       }
       first = std::max(first, end);
     }
-    return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    attn_lap(2);
+    const bool out_ok =
+        !project_output ||
+        Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    attn_lap(3);
+    attn_report();
+    return out_ok;
   }
   if (MatrixRows(n_tokens) && attend(0, n_tokens, last_only)) {
-    return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    attn_lap(2);
+    const bool out_ok =
+        !project_output ||
+        Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    attn_lap(3);
+    attn_report();
+    return out_ok;
   }
   // Narrow batches split each row's key tiles over kAttnSplits blocks so a
   // decode step at depth fills the device.
@@ -1577,16 +1663,25 @@ bool Executor::DefaultAttention(
                   c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
                   c.indexer_top_k);
   const std::uint32_t q_dim = heads.AttentionQDim();
+  attn_lap(2);
   const std::size_t ctx_count = static_cast<std::size_t>(n_tokens) * q_dim;
   // A decode batch's output projection reads the gate's Q8_1 rows.
   if (project_output && split && l.attn_out.type == GgmlType::kQ8_0 &&
       l.attn_out.cols == q_dim && UnpaddedQ8(q_dim) &&
       SigmoidMulQ8_1(s_.ctx, s_.attn_gate, ctx_count, s_.ctx_q8_1, stream_)) {
-    return Dense(l.attn_out, Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out,
-                 error_msg);
+    const bool out_ok = Dense(l.attn_out,
+                              Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out,
+                              error_msg);
+    attn_lap(3);
+    attn_report();
+    return out_ok;
   }
   SigmoidMul(s_.ctx, s_.attn_gate, ctx_count, stream_);
-  return !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+  const bool out_ok =
+      !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+  attn_lap(3);
+  attn_report();
+  return out_ok;
 }
 
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
@@ -1921,6 +2016,23 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
+  // GSQ-RCO: route prologue (0), paired gate/up (1), down (2).
+  const bool moe_timed = OperatorTimesEnabled();
+  double moe_ms[3] = {0.0, 0.0, 0.0};
+  std::chrono::steady_clock::time_point moe_mark;
+  const auto moe_lap = [&](int region) {
+    if (!moe_timed)
+      return;
+    (void)hipStreamSynchronize(stream_);
+    const auto now = std::chrono::steady_clock::now();
+    moe_ms[region] +=
+        std::chrono::duration<double, std::milli>(now - moe_mark).count();
+    moe_mark = now;
+  };
+  if (moe_timed) {
+    (void)hipStreamSynchronize(stream_);
+    moe_mark = std::chrono::steady_clock::now();
+  }
   if (!RouteHints(n_tokens, error_msg)) {
     const auto index = LayerHandle(l).index();
     if (error_msg)
@@ -1950,6 +2062,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       half_bf16_ = false;
     }
     const auto* x_half = static_cast<const __half*>(s_.x_half);
+    moe_lap(0);
     // Prefill pairs the gate/up projections and applies SwiGLU without
     // materializing the gate; decode-time batches keep separate projections.
     auto* up_half = reinterpret_cast<__half*>(s_.up_e);
@@ -1985,6 +2098,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       AssignError(error_msg, "routed F16 gate/up GEMM failed");
       return false;
     }
+    moe_lap(1);
     const WeightType down_type =
         l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
         : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
@@ -2021,6 +2135,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       AssignError(error_msg, "routed F16 down GEMM failed");
       return false;
     }
+    moe_lap(2);
+    if (moe_timed)
+      std::fprintf(stderr, "MOE rows=%u route=%.3f gated=%.3f down=%.3f ms\n",
+                   n_tokens, moe_ms[0], moe_ms[1], moe_ms[2]);
   } else if (const void* ready = ReadyQ8(x, n_tokens, c.hidden_size);
              n_tokens == 1 && ready != nullptr && FusedDownInput(l)) {
     // One token: the gated launch also quantizes the down input.

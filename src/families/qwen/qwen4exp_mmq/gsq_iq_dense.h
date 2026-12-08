@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 // Dense IQ4_XS projection of 1-8 caller-quantized rows: out = W . X.
-int qwen4exp_mmq_iq4_xs_dense_vec_preq(const void* W, const void* X_q8,
-                                       float* out, int M, int N, int K,
-                                       hipStream_t stream);
+extern "C" int qwen4exp_mmq_iq4_xs_dense_vec_preq(const void* W,
+                                                  const void* X_q8, float* out,
+                                                  int M, int N, int K,
+                                                  hipStream_t stream);
