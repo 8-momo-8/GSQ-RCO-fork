@@ -25,7 +25,8 @@ Set-Location $repo
 # drops below these has regressed, whatever the update claimed to improve.
 $baseline = @{ pp2048 = 3000.0; tg128 = 60.0 }
 
-function Git { param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Args) & git @Args }
+$GitExe = (Get-Command git.exe -ErrorAction Stop).Source
+function Git { param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Args) & $GitExe @Args }
 function Fail($msg) { Write-Host "FAIL: $msg" -ForegroundColor Red; exit 1 }
 
 $branch = Git rev-parse --abbrev-ref HEAD
