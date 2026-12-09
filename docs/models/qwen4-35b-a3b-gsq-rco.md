@@ -20,18 +20,17 @@ Strix Halo machine; every number on this page was measured on that device.
 Catalogue id: `qwen4-35b-a3b-gsq-uncensored`
 (`alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`, pinned revision).
 
-## Files and setup
+## Use
 
-Download and run with the fork's scripts:
+Download the GSQ-RCO model you want — any IQ3_XXS GGUF of this architecture
+works (the catalogue also ships a curated uncensored variant,
+`qwen4-35b-a3b-gsq-uncensored`: IQ3_XXS weights, IQ4_NL n-gram table,
+mmproj-F16, control vector, DFlash2 drafter pack, 40x256 expert profile).
+Serve it with gufo:
 
 ```powershell
-.\scripts\setup-uncensored.ps1   # downloads weights, n-gram table, mmproj, DFlash2 pack (aria2c, parallel)
-.\scripts\run-uncensored.ps1     # serves the model (gufo serve llm ...)
+gufo serve llm -m <model.gguf> --speculative dflash2 --dflash-model <drafter>
 ```
-
-Weights: IQ3_XXS shard 1 (15.5 GB, sibling shard found by name) + IQ4_NL
-n-gram table (11.52 GB) + mmproj-F16 (0.9 GB) + control vector + DFlash2
-pack (0.2 GB) + expert profile.
 
 ## Kernels added by this fork
 
