@@ -31,7 +31,11 @@ UD1 = '/home/mo/ai/Qwen4-UD-Q4_K_XL-uncensored/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_
 UD2 = '/home/mo/ai/Qwen4-UD-Q4_K_XL-uncensored/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf'
 CIRU = '/home/mo/ai/ciru-uncensored/parameter/winner-v5e-core-00001-of-00002.gguf'
 PLE = '/home/mo/ai/ciru-uncensored/parameter/ple-00002-of-00002.gguf'
-OUT = '/home/mo/ai/ciru-masterclass-gguf/Qwen4-35B-A3B-Ciru-MASTERCLASS.gguf'
+import os as _os
+F16_MODE = _os.environ.get('CONV_F16') == '1'
+OUT = ('/home/mo/ai/ciru-masterclass-gguf/Qwen4-35B-A3B-Ciru-MASTERCLASS-F16.gguf'
+       if F16_MODE else
+       '/home/mo/ai/ciru-masterclass-gguf/Qwen4-35B-A3B-Ciru-MASTERCLASS.gguf')
 
 DROP_KEYS = {'split.no', 'split.count', 'split.tensors.count',
              'qwen4exp.nextn_predict_layers'}
@@ -165,7 +169,7 @@ def main():
             rows = 1
             for d in une[1:]:
                 rows *= d
-            tensors.append((name, une, 8, ('g4', CIRU, abs_off, rows, cols)))
+            tensors.append((name, une, 1 if F16_MODE else 8, ('g4', CIRU, abs_off, rows, cols)))
         else:
             tensors.append((name, ne, t['type'], ('raw', CIRU, abs_off, nbytes)))
     for t in ple_info['tensors']:
@@ -227,7 +231,7 @@ def main():
             sizes.append(src[3])
         else:
             rows, cols = src[3], src[4]
-            sizes.append(rows * (cols // 32) * 34)
+            sizes.append(rows * cols * 2 if F16_MODE else rows * (cols // 32) * 34)
     offsets = []
     acc = 0
     for s in sizes:
@@ -284,7 +288,10 @@ def main():
                     vals = decode_g4_chunk(pack, r0, n, cols)
                     vals = vals.reshape(n, cols // 256, 256)
                     had_inv_inplace(vals)
-                    fout.write(quantize_q8_0(vals.reshape(n, cols)))
+                    if F16_MODE:
+                        fout.write(vals.reshape(n, cols).astype('<f2').tobytes())
+                    else:
+                        fout.write(quantize_q8_0(vals.reshape(n, cols)))
             print(f'{name}: wrote {size} bytes ({time.time()-t_start:.0f}s)', flush=True)
 
     print(f'DONE {OUT} tensors={len(tensors)} size={os.path.getsize(OUT)} elapsed={time.time()-t_start:.0f}s')

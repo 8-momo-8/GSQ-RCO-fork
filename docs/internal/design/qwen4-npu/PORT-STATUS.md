@@ -8,22 +8,37 @@ Reference implementation: `~/ai/gufolab/gufo-npu-ref` (Flash-Next engine).
 
 | Model | GPU-only | Slice (z+shexp) | Whole 1-bank | Two-bank |
 |---|---|---|---|---|
-| UD-Q4_K_XL (GGUF) pp8192 | 3476 | 3582 | 3564 | **3860** |
+| UD-Q4_K_XL (GGUF) pp8192 | 3476 | 3582 | 3564 | **3783** |
 | UD pp16384 | 3432 | 3437 | — | **3773** |
 | GSQ-RCO IQ3 pp8192 | 3054 | 3239 | 3319 | gated off* |
-| Ciru MASTERCLASS (converted GGUF) pp8192 | 3431 | **3549** | 3534 | 3798‡ |
+| Ciru MASTERCLASS (converted GGUF) pp8192 | 3431 | 3549 | 3534 | **3753** |
 | Ciru MASTERCLASS (converted GGUF) pp16384 | 3441 | 3411 | — | — |
-| Ciru MASTERCLASS (Loom program) | live on :8089 | — | — | provider ready, kernels blocker† |
+| Ciru MASTERCLASS (Loom program, GPU) | 4072 pp / 252 tg | — | — | provider ready, kernels blocker† |
 
 \* GSQ two-bank is numerically wrong (bf8 weight-tile requantization of its
 IQ3-derived parts diverges over 40 layers) and is gated off in
 `CanForwardPair` via `DeviceModel::stacked_parts()`. Slice/whole are correct.
-‡ Two-bank fails `--validate-prefill` at 8192 tokens on *every* model tested
-(UD cosine 0.675081, converted Ciru 0.675129; slice/whole/GPU all ≈0.994).
-Serve never engages two-bank (prefill is chunked below the 8192-token bank
-assembly), so earlier "serve-verified" two-bank results do not exercise it.
-Treat two-bank pp numbers as throughput-only until `ForwardPair` logits are
-debugged; slice and whole are the verified-correct NPU modes.
+
+Two-bank is fixed and now passes `--validate-prefill 8192` (UD cosine
+0.9869, converted Ciru 0.9876, both rank 1) at the speeds in the table.
+Three bugs were found and fixed in `executor_passes.cpp`/`executor.hpp`
+(uncommitted in this fork's working tree, on top of the earlier WIP):
+1. Logits race: `ForwardPair` queued bank B's final logits download
+   asynchronously and `Forward()` copied `logits_host_` unsynchronized,
+   usually reading the previous layer's intermediate logits. It also
+   downloaded at every layer. Now only the last layer downloads and
+   `ForwardPair` synchronizes before returning.
+2. Streams z offset: the prepared streams path decoded Z rows to
+   `dst + channels` while also passing absolute `col0 = i*n`, shifting Z
+   a full slice-group late and corrupting following rows.
+3. Bank A buffer sharing: bank A prefetches used the shared
+   `npu_a_`/`npu_c_` buffers, which the shared-expert NPU path reuses
+   between bank A's prefetch submit and its consumption wait — a race
+   the worker-thread XRT queue usually lost. Bank A now has private
+   buffers (`npu_pair_*`), like bank B already had.
+Serve still never engages two-bank (prefill is chunked below the
+8192-token bank assembly), so bench `--validate-prefill` is the
+two-bank correctness evidence.
 † Ciru: XDNA provider + device plumbing built and verified in the release
 `.so`; its 30+ GPU wave-32 kernels do not lower to AIE2P yet (see below).
 
@@ -150,13 +165,34 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   `~/ai/ciru-masterclass-gguf/Qwen4-35B-A3B-Ciru-MASTERCLASS.gguf`
   (882 tensors, 59 GB, ~10 min to convert). Decode validated against UD
   references at corr 0.992–0.996 per row (residual is GPTQ-4bit vs Q8_0
-  quantization). GPU serve outputs match the Loom Ciru service closely
+  quantization). Requantization loss measured directly (exact pack values
+  vs Q8_0 dequantized, 4096-row samples): relative RMS error 0.56–0.68%
+  across attn_qkv_gate/ssm_out/experts/output — negligible next to the
+  packs' own 4-bit error (~10% RMS vs the BF16 originals). No perplexity
+  run taken; greedy outputs are the quality evidence. GPU serve outputs
+  match the Loom Ciru service closely
   (haiku line 1 identical; small wording drift from Q8_0 requant + UD chat
   template). NPU slice serve outputs are byte-identical to GPU serve.
   `--validate-prefill 8192`: GPU cosine 0.9949, slice 0.9946, whole 0.9939.
   Measured with the :8089 service running (contention ±2–3%): pp8192 GPU
-  3431 · slice 3549 · whole 3534 t/s; pp16384 GPU 3441 · slice 3411 t/s.
-  tg32 ≈ 53 t/s in all modes (NPU offload is prefill-only).
+  3431 · slice 3549 · whole 3534 · two-bank 3753 t/s (validate cosine
+  0.9876); pp16384 GPU 3441 · slice 3411 t/s. tg32 ≈ 53 t/s in all modes
+  (NPU offload is prefill-only). For scale, the native Loom GPU program
+  measures pp8192 4072 t/s and tg32 252 t/s (dflash2 speculative) with no
+  other service running — the converted route matches it on prefill
+  only after two-bank offload and remains far slower at decode, so the
+  :8089 Loom service is still the right daily driver for Masterclass.
+- Lossless variant (same date): `CONV_F16=1` writes the same packs as F16
+  (`...-F16.gguf`, 91 GB; storage rounding only, ~0.02% RMS vs exact pack
+  values). The engine gained a type-gated F16 routed-expert path
+  (binder + probe accept kF16 experts; `MoeExpertsHalf` runs grouped
+  F16 gate/up+down kernels over RoutedCompact tiles), validated at
+  pp512 (cosine 0.99). It is currently slow (pp8192 1077 t/s, tg32
+  ~10 t/s) because the grouped kernels are plain FMA tiles, not WMMA;
+  adding F16 tile loaders to the existing routed WMMA kernels is the
+  remaining step to reach Q8_0-file speed with F16 storage. GSQ/UD
+  paths are untouched (dispatch is kF16-gated; GSQ two-bank remains
+  gated off by stacked_parts).
 
 ## Bench record (interleaved, this machine)
 
@@ -178,9 +214,9 @@ Machine noise is ±2–3% when the :8089 Ciru service is active.
 3. Ciru Loom-program kernel rewrites for AIE2P (optional now that the
    converted-GGUF route runs Masterclass on the NPU; the Loom route remains
    blocked on pipeline-strand rewrites, see the Ciru section above).
-4. Two-bank logits: debug why `ForwardPair` batched logits diverge from the
-   sequential reference at ≥8192 tokens (all models); until then keep
-   `GUFO_TWO_BANK` opt-in and unadvertised.
+4. ~~Two-bank logits~~ Done (see the three fixes above). GSQ two-bank
+   remains gated off for the bf8/IQ3 reason; retest its validator cosine
+   before ever ungating.
 4. GSQ two-bank: needs bf8-tolerant path — e.g. per-part exact F16 tiles
    are already exact; the loss is in the *weights'* bf8 tiles vs GPU
    dequantized IQ3 values. Investigate per-layer KL before re-enabling.
