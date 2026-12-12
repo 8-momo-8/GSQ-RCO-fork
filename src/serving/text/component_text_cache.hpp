@@ -17,6 +17,8 @@
 #include "src/runtime/mem/account.hpp"
 #include "src/serving/text/component_cache_metrics.hpp"
 #include "src/serving/text/continuation_types.hpp"
+#include "src/serving/text/device_identity.hpp"
+#include "src/serving/text/text_lora.hpp"
 #include "src/serving/text/text_publication_wait.hpp"
 
 namespace gufo::server {
@@ -43,11 +45,14 @@ public:
     ~Lease();
     Lease(const Lease&) = delete;
     [[nodiscard]] ContinuationState& state() const;
-    [[nodiscard]] bool cache_hit() const noexcept;
+    [[nodiscard]] bool cache_hit() const noexcept {
+      return cached_tokens() != 0;
+    }
     [[nodiscard]] std::size_t cached_tokens() const noexcept;
     [[nodiscard]] std::size_t restored_snapshot_bytes() const noexcept;
     [[nodiscard]] double restore_ms() const noexcept;
     [[nodiscard]] bool restored_from_disk() const noexcept;
+    [[nodiscard]] bool capturing() const noexcept;
     [[nodiscard]] ContinuationLookup lookup() const noexcept;
     [[nodiscard]] bool HasSnapshotFor(std::span<const ContinuationToken>) const;
     [[nodiscard]] bool TryReserveSnapshot(
@@ -71,8 +76,15 @@ public:
     [[nodiscard]] std::unique_ptr<ContinuationSnapshot> Capture();
     void PreparePrefill(std::size_t tokens);
     [[nodiscard]] ComponentCacheMetrics Metrics() const;
-    [[nodiscard]] std::vector<std::size_t> PlannedCaptures(
-        std::size_t stable) const;
+    /// An optional checkpoint prefill captures on the way. `branch` marks a
+    /// point other prompts are expected to share, from `branch_points`.
+    struct PlannedCapture {
+      std::size_t boundary{0};
+      bool branch{false};
+    };
+    [[nodiscard]] std::vector<PlannedCapture> PlannedCaptures(
+        std::size_t stable,
+        std::span<const std::size_t> branch_points = {}) const;
     /// Also persists one of the `planned` grid captures: the deepest far
     /// enough below the prompt checkpoint at `boundary` to serve another
     /// question about the same prefix after RAM has lost it.
@@ -163,7 +175,8 @@ public:
       bool persist = true, std::size_t state_tokens = 0,
       mem::StateReservation* reservation = nullptr,
       const RestoreRunner& run_copies = {}, std::uint64_t waited_checkpoint = 0,
-      std::shared_ptr<void>* pinned_slot = nullptr);
+      std::shared_ptr<void>* pinned_slot = nullptr, bool capture = true,
+      RequestLora lora = {});
   // Whether sessions share their demand-mapped state (#715).
   [[nodiscard]] bool shared_state() const noexcept;
   // Whether restores copy where decode work cannot hold them up, and so may
@@ -173,13 +186,16 @@ public:
   // without shared state.
   [[nodiscard]] std::size_t StateBytesFor(std::size_t tokens) const;
   // Reserves `bytes` for `prompt`, crediting and pinning the idle live
-  // frontier `prompt` continues when `reuse` is set, and reclaiming other
-  // sessions' state when short.
+  // frontier `prompt` continues in the context's adapter selection when `reuse`
+  // is set, and reclaiming other sessions' state when short. A read-only
+  // request (`capture` false) keeps that frontier pinned while it first tries
+  // to fit beside it, reclaiming only state no disk write reads, and is
+  // credited with it otherwise.
   [[nodiscard]] std::optional<StateClaim> ReserveState(
       std::size_t bytes, std::span<const ContinuationToken> prompt,
       const TextPromptContext* context,
       std::chrono::milliseconds write_wait = {}, bool reuse = true,
-      std::size_t stable = static_cast<std::size_t>(-1));
+      std::size_t stable = static_cast<std::size_t>(-1), bool capture = true);
   // Frees state pages of sessions until `bytes` can be charged to the
   // shared budget: first pages mapped past each session's need (no state
   // lost), then the live frontiers of idle sessions, the cheapest to lose
@@ -190,12 +206,13 @@ public:
   // A frontier that a disk write still reads in place goes last, and stays
   // while the write is younger than `write_wait`: dropping it would fail
   // the write. Admission waits for such writes (kStateWriteWait); a running
-  // request's decode does not wait.
+  // request's decode does not wait. `lossless` skips such frontiers
+  // whatever their age, so no write is waited for or dropped.
   [[nodiscard]] bool ReclaimState(
       std::size_t bytes, std::span<const ContinuationToken> prompt,
       const TextPromptContext* context,
       std::chrono::milliseconds write_wait = {}, bool reuse = true,
-      std::size_t stable = static_cast<std::size_t>(-1));
+      std::size_t stable = static_cast<std::size_t>(-1), bool lossless = false);
   // How long admission keeps an idle frontier for a disk write that reads
   // it, from the write's capture. Writes queue one after another and share
   // the disk with restores: three queued 1.9 GB Flash-Next frontiers beside
@@ -225,6 +242,8 @@ public:
   // restorable boundary; admission may wait for it instead of prefilling.
   // A nonzero checkpoint ID follows that one job, even if another deeper job
   // is submitted later. Its current gain may shrink as usable cache improves.
+  // Only jobs of the context's adapter selection (SelectionOf) count, also
+  // once its tree is gone; their digests are compared before their inputs.
   [[nodiscard]] std::optional<TextPendingPublication> PendingPublication(
       std::span<const ContinuationToken> prompt,
       const TextPromptContext* context, std::uint64_t checkpoint_id = 0) const;
@@ -252,12 +271,15 @@ public:
   // continues with the rest of that token. `stable` follows the rewrite, and
   // the prompt stays below `max_tokens`. A `context` that is not
   // tokenization independent is replaced by its Realigned copy, and the
-  // rewrite needs one whose inputs match the frontier's (#1539). Returns
-  // whether the prompt changed.
+  // rewrite needs one whose inputs match the frontier's (#1539). Only
+  // frontiers that ran `selection` (RequestLora::Selection, empty for stock)
+  // qualify, and a non-empty one stands for an independent context's inputs.
+  // Returns whether the prompt changed.
   bool AlignToLiveFrontier(std::vector<ContinuationToken>& prompt,
                            std::shared_ptr<const TextPromptContext>& context,
                            std::size_t& stable, std::size_t max_tokens,
-                           bool trimmed) const;
+                           bool trimmed,
+                           const cache::Identity& selection = {}) const;
   [[nodiscard]] std::size_t capacity() const noexcept;
   // RAM the cache may retain after host limits; zero with the RAM cache off.
   [[nodiscard]] std::size_t ram_budget() const noexcept;

@@ -22,6 +22,7 @@
 #include "src/runtime/mem/account.hpp"
 #include "src/serving/text/continuation_types.hpp"
 #include "src/serving/text/text_generation_backend.hpp"
+#include "src/serving/text/text_lora.hpp"
 #include "src/serving/text/text_publication_wait.hpp"
 
 namespace gufo::server {
@@ -134,6 +135,9 @@ public:
     [[nodiscard]] TextDecodeSelection SelectNext();
     void Advance();
     [[nodiscard]] TextDecodeStep DecodeStep(std::size_t max_tokens);
+    /// The sampler has a constraint and draws no random numbers
+    /// (TextRunnerCapabilities::constrained_multi_token_decode).
+    [[nodiscard]] bool greedy_constrained() const noexcept;
     /// The text the runner's pieces hold back (TextModelRunner::HeldText),
     /// counting a selected token not advanced yet.
     [[nodiscard]] std::string HeldText() const;
@@ -225,6 +229,8 @@ public:
   /// wait for the disk write `waited_checkpoint`
   /// (TextPendingPublication::checkpoint_id): pass it only when the caller
   /// already waited for that write as long as it is worth, or 0.
+  /// `shared_prefix_tokens` ends the prefix new prompts are expected to
+  /// repeat, such as a leading system message (TextPreparedPrompt), or 0.
   [[nodiscard]] Request Acquire(
       std::vector<TextRunnerToken> prompt,
       const sampling::SamplingConfig& sampling,
@@ -233,7 +239,8 @@ public:
       bool reuse_prompt = true, std::size_t cache_prefix_tokens = 0,
       bool stop_at_eos = true, bool persist = true,
       StateTicket* state = nullptr, const RestoreCopyRunner& run_copies = {},
-      std::uint64_t waited_checkpoint = 0);
+      std::uint64_t waited_checkpoint = 0, bool capture = true,
+      RequestLora lora = {}, std::size_t shared_prefix_tokens = 0);
 
   /// Whether sessions share their demand-mapped state (#715): more sessions
   /// are configured at full context than fit at once. Each request then
@@ -262,7 +269,8 @@ public:
   [[nodiscard]] std::optional<StateTicket> ReserveState(
       std::size_t tokens, std::span<const TextRunnerToken> prompt,
       const TextPromptContext* context, bool reuse_prompt = true,
-      std::size_t cache_prefix_tokens = static_cast<std::size_t>(-1));
+      std::size_t cache_prefix_tokens = static_cast<std::size_t>(-1),
+      bool capture = true);
   /// Raises a running request's claim to `tokens`, reclaiming idle
   /// sessions' state when short. False when it does not fit now.
   [[nodiscard]] bool ExtendState(Request& request, std::size_t tokens);
@@ -292,9 +300,11 @@ public:
   /// the frontier (#1154). Moves `cache_prefix_tokens` with the rewrite, and
   /// image positions through `TextPromptContext::Realigned` (#1539).
   /// `chat_template` allows whitespace the template trimmed from the edges of
-  /// a reply.
+  /// a reply. A non-empty `selection`, an adapter selection's input identity,
+  /// selects frontiers that ran it.
   bool AlignToLiveFrontier(std::vector<TextRunnerToken>& prompt,
                            std::shared_ptr<const TextPromptContext>& context,
+                           const std::vector<std::uint8_t>& selection,
                            std::size_t& cache_prefix_tokens,
                            bool chat_template) const;
 

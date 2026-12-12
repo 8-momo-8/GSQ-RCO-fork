@@ -1493,6 +1493,11 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
                                            rows, tokens, experts_used,
                                            input_stride, stream);
         break;
+      case GGML_TYPE_Q6_K:
+        launch_moe_grouped<GGML_TYPE_Q6_K>(gate, up, input, groups, output, k,
+                                           rows, tokens, experts_used,
+                                           input_stride, stream);
+        break;
       // GSQ-RCO's IQ experts: the grouped kernel takes each format's traits,
       // so gate and up share one Q8_1 read of the batch's activations.
       case GGML_TYPE_IQ2_XXS:
@@ -1538,6 +1543,11 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
       break;
     case GGML_TYPE_Q5_K:
       launch_moe_gated_one<GGML_TYPE_Q5_K>(gate, up, input, ids, output, k,
+                                           rows, input_stride, experts_used,
+                                           stream, down_q8);
+      break;
+    case GGML_TYPE_Q6_K:
+      launch_moe_gated_one<GGML_TYPE_Q6_K>(gate, up, input, ids, output, k,
                                            rows, input_stride, experts_used,
                                            stream, down_q8);
       break;

@@ -37,6 +37,7 @@ typedef enum GufoChatApi {
   GUFO_CHAT_FRAGMENT_RESPONSE_ITEM = 4,
   /* ParseAnthropicToolControls on the request in GufoChatDefaults. */
   GUFO_CHAT_FRAGMENT_ANTHROPIC_TOOLS = 5,
+  GUFO_CHAT_FRAGMENT_LORA = 6,
 } GufoChatApi;
 
 /* Values of an optional field: unset, false or true. */
@@ -96,6 +97,7 @@ typedef struct GufoChatDefaults {
   const GufoChatBytes* tool_names;
   size_t tool_name_count;
   int32_t tool_choice;
+  size_t lora_count;
 } GufoChatDefaults;
 
 /* A rejection, valid during the reject callback only. status is 400 or 404;
@@ -134,6 +136,8 @@ typedef enum GufoChatOp {
   /* tool_namespaces[key] = value. */
   GUFO_CHAT_OP_NAMESPACE_KEY = 22,   /* [text] */
   GUFO_CHAT_OP_NAMESPACE_VALUE = 23, /* [text] */
+  /* ChatRequest::cache_capture. */
+  GUFO_CHAT_OP_CACHE_CAPTURE = 25, /* [int] */
   /* Appends a ChatTool after the request's current ones. */
   GUFO_CHAT_OP_TOOL = 30,             /* [text] name */
   GUFO_CHAT_OP_TOOL_DESCRIPTION = 31, /* [text] */
@@ -161,6 +165,7 @@ typedef enum GufoChatOp {
      [index] is 1, else text, ending at [int] bytes of the thought or the
      content. */
   GUFO_CHAT_OP_PART = 51,
+  GUFO_CHAT_OP_LORA = 52, /* [index] id, [int] float32 scale bits */
 } GufoChatOp;
 
 typedef struct GufoChatEvent {

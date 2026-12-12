@@ -11,8 +11,9 @@
 // Not yet self-contained for include/: it names Config, ModelWeights,
 // MtpWeights and TensorRef (config.hpp, weights.hpp), NgramTable
 // (ngram.hpp) and tokenization::QwenTokenizer, which must move or gain
-// public counterparts with it. NgramTable only reads GGUF row formats, so
-// another source cannot provide its own PLE table yet.
+// public counterparts with it. Another source provides its own PLE table
+// through NgramTable::OpenEncoded, with a row reader when its rows are split
+// or sharded across the file.
 
 #include <cstddef>
 #include <cstdint>
@@ -113,8 +114,9 @@ public:
     return {};
   }
   /// After the upload: a row-addressable GGUF copy of the output head that
-  /// draft tables copy rows from, when `output` has format_state. Empty
-  /// keeps `output` itself. The source owns that memory.
+  /// draft tables copy rows from and the DFlash2 drafter scores (Q8_0), when
+  /// `output` has format_state. Empty keeps `output` itself. The source owns
+  /// that memory.
   virtual bool DraftHead(const Tensor& output, Tensor* head,
                          std::string* error) {
     (void)output;

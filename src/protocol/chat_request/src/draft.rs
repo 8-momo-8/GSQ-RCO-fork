@@ -213,11 +213,13 @@ pub struct Draft {
     pub include_usage: Option<bool>,
     pub cache_prompt: Option<bool>,
     pub cache_persist: Option<bool>,
+    pub cache_capture: Option<bool>,
     pub return_progress: Option<bool>,
     pub add_vision_id: Option<bool>,
     pub reasoning: Reasoning,
     pub tools: Tools,
     pub messages: Vec<Message>,
+    pub lora: Vec<(u32, u32)>,
 }
 
 impl Draft {
@@ -229,15 +231,54 @@ impl Draft {
             include_usage: None,
             cache_prompt: None,
             cache_persist: None,
+            cache_capture: None,
             return_progress: None,
             add_vision_id: None,
             reasoning,
             tools,
             messages: Vec::new(),
+            lora: Vec::new(),
         }
     }
 
+    pub fn read_lora(&mut self, value: &gufo_json::Value, count: usize) -> Outcome<()> {
+        use crate::error::bad_request;
+        let items =
+            value.as_array().ok_or_else(|| bad_request("invalid_lora", "lora must be an array"))?;
+        if items.len() > count {
+            return Err(bad_request(
+                "invalid_lora",
+                format!("lora entry {count}: list exceeds registered adapter count"),
+            ));
+        }
+        self.lora.try_reserve_exact(items.len())?;
+        for (index, item) in items.iter().enumerate() {
+            let reject = |why| bad_request("invalid_lora", format!("lora entry {index}: {why}"));
+            let id = item
+                .get("id")
+                .and_then(|n| n.as_number()?.token()?.parse::<u32>().ok())
+                .ok_or_else(|| reject("id must be a nonnegative integer"))?;
+            let number = item
+                .get("scale")
+                .and_then(|n| n.as_number())
+                .and_then(|n| n.token())
+                .ok_or_else(|| reject("scale must be numeric"))?;
+            let scale = number.parse::<f32>().map_err(|_| reject("invalid scale"))?;
+            let significand = number.split(['e', 'E']).next().unwrap_or(number);
+            if !scale.is_finite()
+                || (scale == 0.0 && significand.bytes().any(|b| matches!(b, b'1'..=b'9')))
+            {
+                return Err(reject("scale outside float32 range"));
+            }
+            self.lora.push((id, scale.to_bits()));
+        }
+        Ok(())
+    }
+
     pub fn emit(&self, host: &mut impl Host) -> Outcome<()> {
+        for &(id, scale) in &self.lora {
+            host.emit(Op::Lora, id, i64::from(scale), &[])?;
+        }
         if let Some(model) = &self.model {
             host.emit(Op::Model, 0, 0, model.as_bytes())?;
         }
@@ -250,6 +291,7 @@ impl Draft {
             (Op::IncludeUsage, self.include_usage),
             (Op::CachePrompt, self.cache_prompt),
             (Op::CachePersist, self.cache_persist),
+            (Op::CacheCapture, self.cache_capture),
             (Op::ReturnProgress, self.return_progress),
             (Op::AddVisionId, self.add_vision_id),
         ];

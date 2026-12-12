@@ -94,6 +94,23 @@ fn parse_one(text: &str) -> crate::error::Result<Vec<catalog::Model>> {
 fn catalog_validation_messages() {
     let good = builtin("e", "m", &[("a.bin", 1, 3)]);
     assert_eq!(parse_one(&good).unwrap()[0].components[0].files[0].size, 3);
+    for (token, expected) in [
+        ("9007199254740993", Some(9007199254740993)),
+        ("18446744073709551615", Some(u64::MAX)),
+        ("18446744073709551616", None),
+        ("9007199254740993.1", None),
+        ("3.0000000000000001", None),
+        ("184467440737095516150e-1", Some(u64::MAX)),
+        ("0.3e1", Some(3)),
+        ("-0.00", Some(0)),
+    ] {
+        let input = good.replace(r#""size":3"#, &format!(r#""size":{token}"#));
+        assert_eq!(
+            parse_one(&input).ok().map(|m| m[0].components[0].files[0].size),
+            expected,
+            "{token}"
+        );
+    }
     for (from, to, expected) in [
         (r#""id":"m""#, r#""id":"M""#, "invalid model id 'M'"),
         (r#""id":"m""#, r#""id":"a..b""#, "invalid model id 'a..b'"),
@@ -345,7 +362,10 @@ fn store_round_trip_and_checks() {
     let text = std::fs::read_to_string(store.join("installed.json")).unwrap();
     assert!(text.starts_with(r#"{"schema":1,"models":[{"id":"m","extension":"","extension_version":"","source":"o/m","components":[{"role":"weights","option":"--model","repo":"","revision":"","entry":"a/b","files":[{"path":"a/b","size":1,"#));
     assert!(text.ends_with("}\n"));
-    assert_eq!(store::read(&store).unwrap(), [model, installed_model("n", &[])]);
+    assert_eq!(store::read(&store).unwrap(), [model.clone(), installed_model("n", &[])]);
+    model.components[0].files[0].size = u64::MAX - 2;
+    store::write(&store, &[model.clone()]).unwrap();
+    assert_eq!(store::read(&store).unwrap(), [model]);
     let path = store.join("installed.json");
     for (text, expected) in [
         (r#"{"schema":2}"#, ": unsupported schema"),
@@ -372,10 +392,10 @@ fn materialize_links_then_clones_then_copies() {
     }
     let model = installed_model("m", &[("a/b", 1), ("c", 2), ("c", 2)]);
     let mut host = Script::default();
-    store::materialize(&mut host, &store, &model).unwrap();
+    store::materialize(&mut host, &store, model, &mut Vec::new()).unwrap();
     assert_eq!(std::fs::read(store.join("m/a/b")).unwrap(), blob(&sha(1)));
     assert!(host.calls.is_empty(), "hard links need no clone");
-    assert!(!store.join("m.staging").exists());
+    assert!(!store.join("_m.staging").exists());
     store::collect_garbage(&store, &[installed_model("m", &[("c", 2)])]);
     assert!(
         !store::blob_path(&store, &sha(1)).exists() && store::blob_path(&store, &sha(2)).exists()
@@ -383,8 +403,52 @@ fn materialize_links_then_clones_then_copies() {
     // A missing blob cannot be linked, so the clone and then the copy run.
     let mut host = Script { reflinks: true, ..Script::default() };
     let missing = installed_model("x", &[("y", 7)]);
-    assert!(store::materialize(&mut host, &store, &missing).is_err());
+    assert!(store::materialize(&mut host, &store, missing, &mut Vec::new()).is_err());
     assert_eq!(host.names(), ["clone_file"]);
+}
+
+#[test]
+fn failed_install_keeps_files_and_records_together() {
+    let fixture = Fixture::new("model-install-write-error");
+    let store = fixture.store();
+    let old = config(&format!("[{}]", builtin("e", "m", &[("old.bin", 1, 3)])));
+    let new = config(&format!("[{}]", builtin("e", "m", &[("new.bin", 2, 3)])));
+    let mut host = Script::default();
+    let temporary = store.join("installed.json.tmp");
+
+    // Force a write failure after the new files have been linked.
+    std::fs::create_dir_all(&temporary).unwrap();
+    assert_eq!(run_with(&mut host, &old, &["install", "m"]), 1);
+    assert!(!store.join("m").exists());
+    assert!(store::read(&store).unwrap().is_empty());
+
+    std::fs::remove_dir(&temporary).unwrap();
+    assert_eq!(run_with(&mut host, &old, &["install", "m"]), 0);
+    let installed = store::read(&store).unwrap();
+
+    // A file cannot also be a directory. Staging must fail before recording it.
+    let bad = config(&format!("[{}]", builtin("e", "m", &[("a", 2, 3), ("a/b", 3, 3)])));
+    assert_eq!(run_with(&mut host, &bad, &["install", "m"]), 1);
+    assert_eq!(store::read(&store).unwrap(), installed);
+
+    std::fs::create_dir(&temporary).unwrap();
+    assert_eq!(run_with(&mut host, &new, &["install", "m"]), 1);
+    assert_eq!(store::read(&store).unwrap(), installed);
+    assert!(!store.join("m/new.bin").exists());
+    assert_eq!(std::fs::read(store.join("m/old.bin")).unwrap(), blob(&sha(1)));
+
+    // A leftover backup may be the only copy after a rollback failure.
+    std::fs::remove_dir(&temporary).unwrap();
+    let backup = store.join(".m.previous");
+    std::fs::create_dir(&backup).unwrap();
+    assert_eq!(run_with(&mut host, &new, &["install", "m"]), 1);
+    assert_eq!(run_with(&mut host, &new, &["clean", "--delete"]), 0);
+    std::fs::remove_dir(&backup).unwrap();
+    assert_eq!(run_with(&mut host, &new, &["update", "m"]), 0);
+    assert!(!backup.exists());
+    assert_eq!(std::fs::read(store.join("m/new.bin")).unwrap(), blob(&sha(2)));
+    assert!(!store.join("m/old.bin").exists());
+    assert!(!store::blob_path(&store, &sha(1)).exists());
 }
 
 #[test]

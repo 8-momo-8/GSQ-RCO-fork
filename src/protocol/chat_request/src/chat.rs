@@ -73,10 +73,14 @@ pub fn decode(text: &[u8], defaults: &Defaults, host: &mut impl Host) -> Outcome
         }));
     }
     draft.model = Some(model);
+    if let Some(value) = non_null(&body, "lora") {
+        draft.read_lora(value, defaults.lora_count)?;
+    }
 
     field(host, HostField::ResponseFormat, 0, body.get("response_format"))?;
     draft.cache_prompt = flag(&body, "cache_prompt", "invalid_cache_prompt")?;
     draft.cache_persist = flag(&body, "cache_persist", "invalid_cache_persist")?;
+    draft.cache_capture = flag(&body, "cache_capture", "invalid_cache_capture")?;
     field(host, HostField::Stop, 0, body.get("stop"))?;
 
     let items = match body.get_mut("messages") {

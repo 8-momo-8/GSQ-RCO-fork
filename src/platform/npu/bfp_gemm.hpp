@@ -49,9 +49,9 @@ public:
     const Epilogue* epilogue = nullptr;
   };
 
-  /// Loads `dir`/bfpgemm.xclbin and `dir`/bfpgemm_dispatch.so. The weight
-  /// arena holds `arena_bytes` of packed matrices, at most 2 GiB (the
-  /// design's weight tensor).
+  /// Loads `dir`/bfpgemm.xclbin and `dir`/bfpgemm_dispatch.so (.dll on
+  /// Windows). The weight arena holds `arena_bytes` of packed matrices, at
+  /// most 2 GiB (the design's weight tensor).
   static BfpGemm Open(Device& device, const std::filesystem::path& dir,
                       std::size_t arena_bytes = std::size_t(1) << 30);
 
@@ -69,6 +69,32 @@ public:
   int Upload(int n, int k, std::span<const float> weights);
   /// As Upload, from bf16 bit patterns.
   int UploadBf16(int n, int k, std::span<const std::uint16_t> weights);
+
+  /// What the arena's packed bytes are: a digest of how this build packs and
+  /// of the shapes, then each uploaded matrix's shape in order. Save it with
+  /// the first arena_used() bytes of arena(); they mean nothing without it.
+  [[nodiscard]] std::vector<std::uint64_t> ArenaManifest() const;
+  /// Puts the weight arena in the caller's memory, for the bytes saved with
+  /// `manifest`: whole pages, at most 2 GiB, valid until FreeArena or the next
+  /// UseArena. Matrices uploaded or adopted so far must be the manifest's
+  /// first ones and keep their ids; Adopt takes the others. Throws Error and
+  /// changes nothing when they are not, or when this build packs differently.
+  /// The bytes may come later, but a matrix's must be there and flushed before
+  /// it runs. Nothing else may run meanwhile. Not with scratch regions.
+  void UseArena(std::span<std::byte> memory,
+                std::span<const std::uint64_t> manifest);
+  /// The manifest's next matrix, in place of uploading it. Returns its id.
+  /// Throws Error unless it is n x k.
+  int Adopt(int n, int k);
+  /// Frees the arena until the next UseArena; matrices keep their ids.
+  /// Nothing else may run meanwhile. Not with scratch regions.
+  void FreeArena();
+  /// The arena's bytes, and how many of them Upload and Adopt have taken.
+  [[nodiscard]] std::span<std::byte> arena() const;
+  [[nodiscard]] std::size_t arena_used() const;
+  /// Makes bytes written into arena() visible to the NPU. Threads may flush
+  /// different ranges at once.
+  void FlushArena(std::size_t offset, std::size_t bytes);
 
   /// A region of the arena for per-request operands (attention keys and
   /// values), reserved once. Uploads into it are valid until Reset; ids of

@@ -369,8 +369,8 @@ static int moe_vector_projection(int weight_type, const void* W,
   const auto type = static_cast<ggml_type>(weight_type);
   const bool iq = is_iq_expert_format(type);
   if (!iq && type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
-      type != GGML_TYPE_Q5_1 && type != GGML_TYPE_Q8_0 &&
-      (type != GGML_TYPE_Q6_K || gated || W_b)) {
+      type != GGML_TYPE_Q5_1 && type != GGML_TYPE_Q6_K &&
+      type != GGML_TYPE_Q8_0) {
     fprintf(stderr, "%s: unsupported weight type %d\n", tag, weight_type);
     return -1;
   }
@@ -401,7 +401,8 @@ static int moe_vector_projection(int weight_type, const void* W,
   // projections.
   const bool gated_type =
       type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
-      type == GGML_TYPE_Q8_0 || is_iq_expert_format(type);
+      type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0 ||
+      is_iq_expert_format(type);
   const int max_gated_rows =
       type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? MMVQ_MAX_ROUTED_BATCH
                                                        : MMVQ_MAX_BATCH_SIZE;
@@ -611,7 +612,7 @@ extern "C" int qwen4exp_mmq_moe_gated_down_vec(
       m % MATRIX_ROW_PADDING != 0 || k % ggml_blck_size(gtype) != 0 ||
       m % ggml_blck_size(dtype) != 0 ||
       (gtype != GGML_TYPE_Q4_K && gtype != GGML_TYPE_Q5_K &&
-       gtype != GGML_TYPE_Q8_0) ||
+       gtype != GGML_TYPE_Q6_K && gtype != GGML_TYPE_Q8_0) ||
       (dtype != GGML_TYPE_Q5_1 && dtype != GGML_TYPE_Q8_0 &&
        dtype != GGML_TYPE_Q5_K && dtype != GGML_TYPE_Q6_K)) {
     fprintf(stderr, "%s: unsupported arguments\n", tag);
