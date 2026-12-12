@@ -737,6 +737,10 @@ bool NpuGemm::Submit(hipStream_t stream, int a_id, const int* b_ids,
       },
       call);
   if (status != hipSuccess) {
+    // This call was counted in `submitted` but will never be enqueued, so
+    // completed could never reach a later ticket and Wait(ticket) would
+    // block forever. Poison the engine: every caller then stays on the GPU.
+    impl_->failed = true;
     delete call;
     return false;
   }
