@@ -1229,20 +1229,26 @@ const std::uint8_t* const* MakeNpuWholeStreamTable(
   if (count > kMaxTableEntries) {
     return nullptr;
   }
+  // Both sides are pinned and per thread: a pageable source makes HIP stage
+  // (and often serialise) the copy into the stream once per layer.
   static thread_local void* dev = nullptr;
-  if (dev == nullptr &&
-      hipMalloc(&dev, kMaxTableEntries * sizeof(std::uint8_t*)) != hipSuccess) {
+  static thread_local void* pinned = nullptr;
+  constexpr std::size_t kEntryBytes = sizeof(std::uint8_t*);
+  if ((dev == nullptr &&
+       hipMalloc(&dev, kMaxTableEntries * kEntryBytes) != hipSuccess) ||
+      (pinned == nullptr &&
+       hipHostMalloc(&pinned, kMaxTableEntries * kEntryBytes) != hipSuccess)) {
     return nullptr;
   }
-  std::vector<std::uint8_t*> host(count, nullptr);
+  auto* host = static_cast<std::uint8_t**>(pinned);
   for (std::uint32_t g = 0; g < groups; ++g) {
     for (std::uint32_t s = 0; s < table_slices; ++s) {
       host[std::size_t{g} * table_slices + s] = static_cast<std::uint8_t*>(
           npu->Staged(stream, c_ids[std::size_t{g} * slices + s]));
     }
   }
-  if (hipMemcpyAsync(dev, host.data(), count * sizeof(std::uint8_t*),
-                     hipMemcpyHostToDevice, stream) != hipSuccess) {
+  if (hipMemcpyAsync(dev, host, count * kEntryBytes, hipMemcpyHostToDevice,
+                     stream) != hipSuccess) {
     return nullptr;
   }
   return static_cast<const std::uint8_t* const*>(dev);
