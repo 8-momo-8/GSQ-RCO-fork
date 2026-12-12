@@ -1,7 +1,7 @@
 // The DFlash2 drafters' kernels (rocm/dflash2_kernels.hpp) at each drafter
-// Shape: the int8 WMMA GEMVs (d2::GemvK: Q4_K, Q6_K, Q2_K) against a CPU
-// decode of each format, the draft-only Q8_0 -> Q2_K head copy against the
-// Q8_0 rows, the batched block attention (non-causal and block-causal; four
+// Shape: the int8 WMMA GEMVs (d2::GemvK: Q4_K, Q6_K, Q2_K and Q8_0) against a
+// CPU decode of each format, the draft-only Q8_0 -> Q2_K head copy against
+// the Q8_0 rows, the batched block attention (non-causal and block-causal;
 // and eight query heads per KV head) against a CPU softmax, the top-k
 // selection, the target features (stream mean and mixed read), the codebook
 // row decode and the sampled selector's exact proposal masses, and the draft
@@ -727,7 +727,7 @@ int main() {
           Mat{d2::kRank, d.embd}, Mat{d.embd, d.feat()}})
       if (std::find(shapes.begin(), shapes.end(), t) == shapes.end())
         shapes.push_back(t);
-  for (const int type : {12, 14, 10})
+  for (const int type : {8, 12, 14, 10})
     for (const auto& s : shapes)
       for (const int rows : {1, 8, 12, 40}) {
         const double e = CheckGemv(type, s.m, s.k, rows, rng, sc);
@@ -737,7 +737,7 @@ int main() {
                 e);
       }
   // Passes of up to 8 rows and row-invariant ones round each row alike.
-  for (const int type : {12, 14, 10})
+  for (const int type : {8, 12, 14, 10})
     for (const auto& s : shapes) {
       const int bad = CheckGemvPasses(type, s.m, s.k, rng, sc);
       REQUIRE(bad == 0, "type %d %dx%d: %d outputs depend on the pass", type,
@@ -813,7 +813,7 @@ int main() {
       REQUIRE(e < 2e-3, "%s feature %d wide: %.3e",
               mixed ? "mixed" : "stream mean", d.embd, e);
     }
-  for (const int type : {12, 14}) {
+  for (const int type : {8, 12, 14}) {
     const double e = CheckDequantRows(type, rng);
     std::printf("dequant rows type %d: max rel err %.2e\n", type, e);
     REQUIRE(e < 1e-5, "dequant rows type %d: %.3e", type, e);
