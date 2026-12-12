@@ -485,10 +485,11 @@ bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
   if (prefix != 0 && session.position_ < prefix) {
     return false;
   }
-  // The pair path carries no MTP, layer hooks, or DFlash captures. (The
-  // BF16 residual carries across ranges through res16_io.)
+  // The pair path carries no MTP or layer hooks. (The BF16 residual
+  // carries across ranges through res16_io; DFlash2 captures ride
+  // per-bank window-plan segments, published merged at the chunk end.)
   if (session.mtp_enabled_ || hook_ || prompt_layer_hook_ ||
-      reduce_output_hook_ || dflash2()) {
+      reduce_output_hook_) {
     return false;
   }
   const Config& c = config();
@@ -676,6 +677,39 @@ bool Executor::ForwardPair(Session& session,
 
   const std::span<const std::int32_t> tokensA = tokens.first(nA);
   const std::span<const std::int32_t> tokensB = tokens.subspan(nA);
+
+  // DFlash2 captures: clip the chunk's global window plan to each bank so
+  // both banks write their segment at the global buffer rows (prefetch
+  // captures the prepared layers, ForwardBody the rest), then publish the
+  // merged ranges when the chunk completes.
+  DflashWindowPlan pair_global_plan{};
+  struct DflashPairGuard {
+    const Executor* executor{nullptr};
+    ~DflashPairGuard() {
+      if (executor != nullptr)
+        executor->dflash_pair_ = false;
+    }
+  } dflash_guard;
+  if (dflash2()) {
+    pair_global_plan = PlanDflashWindows(n, checkpoints, 0);
+    const auto clip = [](const DflashWindowPlan& global, std::uint32_t lo,
+                         std::uint32_t hi) {
+      DflashWindowPlan segment{};
+      for (std::uint32_t i = 0; i < global.count; ++i) {
+        const DflashRange& r = global.ranges[i];
+        const std::uint32_t first = std::max(r.first, lo);
+        const std::uint32_t end = std::min(r.first + r.rows, hi);
+        if (end > first)
+          segment.ranges[segment.count++] =
+              {first, end - first, r.row + (first - r.first)};
+      }
+      return segment;
+    };
+    dflash_pair_plans_[0] = clip(pair_global_plan, 0, nA);
+    dflash_pair_plans_[1] = clip(pair_global_plan, nA, n);
+    dflash_pair_ = true;
+    dflash_guard.executor = this;
+  }
 
   const Scratch saved_scratch = s_;
   Session::Control* const saved_control = control_host_;
@@ -926,6 +960,10 @@ bool Executor::ForwardPair(Session& session,
     if (!mixed_ok) {
       return false;
     }
+    if (dflash2() && dflash_pair_) {
+      CaptureDflash(il, s_.res, s_.mixed, rows, true, checkpoints,
+                    &dflash_pair_plans_[bank], bank == 0 ? 0 : nA);
+    }
     PrepareHalfInput(s_.mixed, rows, w.cols);
     ZeroNpuPadding(s_.x_half, plan, group_tokens, rows, w.cols, stream_);
     const std::uint32_t slices =
@@ -1007,6 +1045,13 @@ bool Executor::ForwardPair(Session& session,
     if (!last && !prefetch(1, il + 1)) {
       return false;
     }
+  }
+  if (dflash2()) {
+    DflashFeatures merged;
+    merged.data = dflash_wide_;
+    merged.ranges = pair_global_plan.ranges;
+    merged.count = pair_global_plan.count;
+    dflash_last_[1] = merged;
   }
   // This path runs outside Run(), whose synchronize=true joins every queued
   // pass. It must join here too, not only for the logits: the caller reads
@@ -1175,9 +1220,47 @@ std::size_t Executor::DflashFeatureValues() const noexcept {
   return std::size_t{d2::kFeatures} * config().hidden_size;
 }
 
+Executor::DflashWindowPlan Executor::PlanDflashWindows(
+    std::uint32_t n, std::span<PrefillCheckpoint* const> checkpoints,
+    std::uint32_t token_offset) {
+  // windows ending at each in-range checkpoint and at the pass end, merged
+  std::array<std::pair<std::uint32_t, std::uint32_t>, kMaxPassCheckpoints + 1>
+      w{};
+  std::size_t nw = 0;
+  for (const auto* c : checkpoints) {
+    if (nw >= kMaxPassCheckpoints || c->tokens < token_offset)
+      continue;
+    const std::uint32_t rel = c->tokens - token_offset;
+    if (rel > n || (rel == 0 && token_offset != 0))
+      continue;
+    w[nw++] = {rel > kDflashPrefillRows ? rel - kDflashPrefillRows : 0U, rel};
+  }
+  w[nw++] = {n > kDflashPrefillRows ? n - kDflashPrefillRows : 0U, n};
+  std::sort(w.begin(), w.begin() + nw);
+  DflashWindowPlan plan;
+  std::uint32_t row = 0;
+  for (std::size_t i = 0; i < nw; ++i) {
+    auto [lo, hi] = w[i];
+    if (plan.count &&
+        lo < plan.ranges[plan.count - 1].first + plan.ranges[plan.count - 1].rows -
+                 token_offset) {
+      auto& last = plan.ranges[plan.count - 1];
+      const auto end = std::max(last.first + last.rows - token_offset, hi);
+      row += end - (last.first + last.rows - token_offset);
+      last.rows = end + token_offset - last.first;
+      continue;
+    }
+    plan.ranges[plan.count++] = {lo + token_offset, hi - lo, row};
+    row += hi - lo;
+  }
+  plan.rows = row;
+  return plan;
+}
+
 void Executor::CaptureDflash(
     std::uint32_t il, const float* res, const float* mixed, std::uint32_t n,
-    bool wide, std::span<PrefillCheckpoint* const> checkpoints) const {
+    bool wide, std::span<PrefillCheckpoint* const> checkpoints,
+    const DflashWindowPlan* plan, std::uint32_t first_offset) const {
   const auto& layers = options_.dflash2_layers;
   const auto it = std::find(layers.begin(), layers.end(), il);
   if (it == layers.end() || n == 0)
@@ -1187,39 +1270,18 @@ void Executor::CaptureDflash(
     f = LastDflashFeatures(false);
     f.ranges[0].rows = std::min(n, kWideRows);
   } else {
-    // windows ending at each checkpoint and at the pass end, merged
     f.data = dflash_wide_;
-    std::array<std::pair<std::uint32_t, std::uint32_t>, kMaxPassCheckpoints + 1>
-        w{};
-    std::size_t nw = 0;
-    for (const auto* c : checkpoints)
-      if (nw < kMaxPassCheckpoints && c->tokens <= n)
-        w[nw++] = {c->tokens > kDflashPrefillRows
-                       ? c->tokens - kDflashPrefillRows
-                       : 0U,
-                   c->tokens};
-    w[nw++] = {n > kDflashPrefillRows ? n - kDflashPrefillRows : 0U, n};
-    std::sort(w.begin(), w.begin() + nw);
-    std::uint32_t row = 0;
-    for (std::size_t i = 0; i < nw; ++i) {
-      auto [lo, hi] = w[i];
-      if (f.count &&
-          lo < f.ranges[f.count - 1].first + f.ranges[f.count - 1].rows) {
-        auto& last = f.ranges[f.count - 1];
-        const auto end = std::max(last.first + last.rows, hi);
-        row += end - (last.first + last.rows);
-        last.rows = end - last.first;
-        continue;
-      }
-      f.ranges[f.count++] = {lo, hi - lo, row};
-      row += hi - lo;
-    }
+    const DflashWindowPlan computed =
+        plan != nullptr ? *plan : PlanDflashWindows(n, checkpoints, 0);
+    f.ranges = computed.ranges;
+    f.count = computed.count;
   }
   const int hidden = static_cast<int>(config().hidden_size);
   const std::size_t ld = DflashFeatureValues();
   const int slot = static_cast<int>(it - layers.begin());
   for (std::uint32_t i = 0; i < f.count; ++i) {
-    const int first = static_cast<int>(f.ranges[i].first);
+    const int first = static_cast<int>(
+        wide ? f.ranges[i].first - first_offset : f.ranges[i].first);
     const int rows = static_cast<int>(f.ranges[i].rows);
     _Float16* out = (wide ? dflash_wide_ : dflash_small_) +
                     std::size_t{f.ranges[i].row} * ld;
@@ -1531,7 +1593,11 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // The mixer settled the residual (a decode pass's last combine runs
       // in it) and wrote this layer's mixed read: the drafter's features.
       if (dflash2())
-        CaptureDflash(il, s_.res, s_.mixed, n, prefill_phase, bank_checkpoints);
+        CaptureDflash(il, s_.res, s_.mixed, n, prefill_phase, bank_checkpoints,
+                      dflash_pair_
+                          ? &dflash_pair_plans_[token_offset == 0 ? 0 : 1]
+                          : nullptr,
+                      token_offset);
     }
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.

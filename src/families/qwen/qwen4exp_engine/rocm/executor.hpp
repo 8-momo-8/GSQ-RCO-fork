@@ -412,6 +412,19 @@ public:
   /// The drafter's context window: a prompt pass keeps the rows ending at
   /// its end and at each in-pass checkpoint.
   static constexpr std::uint32_t kDflashPrefillRows = 2048;
+  /// Merged wide-capture windows for one pass (or segment): ranges in pass
+  /// coordinates (plus the segment's token offset), buffer rows from 0.
+  struct DflashWindowPlan {
+    std::array<DflashRange, kMaxPassCheckpoints + 1> ranges{};
+    std::uint32_t count{0};
+    std::uint32_t rows{0};
+  };
+  /// Windows ending at each in-range checkpoint and at `n`, merged.
+  /// Checkpoints are absolute pass tokens; `token_offset` relativizes them
+  /// for a bank segment starting at that row.
+  [[nodiscard]] static DflashWindowPlan PlanDflashWindows(
+      std::uint32_t n, std::span<PrefillCheckpoint* const> checkpoints,
+      std::uint32_t token_offset);
   [[nodiscard]] bool dflash2() const noexcept {
     return options_.dflash2_layers[0] != 0;
   }
@@ -1432,13 +1445,24 @@ private:
   _Float16* dflash_small_{nullptr};
   _Float16* dflash_wide_{nullptr};
   mutable std::array<DflashFeatures, 2> dflash_last_{};
+  /// Two-bank (ForwardPair) capture segments: the chunk's global window
+  /// plan clipped to each bank's rows. Set only while ForwardPair runs, so
+  /// both banks' captures land in the wide buffer at their global rows and
+  /// ForwardPair can publish the merged ranges at the end.
+  mutable std::array<DflashWindowPlan, 2> dflash_pair_plans_{};
+  mutable bool dflash_pair_{false};
   /// Captures layer `il`'s features of an n-row pass when `il` is a DFlash2
   /// layer (call after its attention mixer, which settled `res` and wrote
   /// `mixed`): a prompt pass (`wide`) its windows ending at its end and at
-  /// each checkpoint, others all rows.
+  /// each checkpoint, others all rows. A wide `plan` replaces the derived
+  /// windows (its ranges are already in pass coordinates); `first_offset`
+  /// is the segment's first pass row, subtracted for the kernel indexing
+  /// into this bank's `res`/`mixed` rows.
   void CaptureDflash(std::uint32_t il, const float* res, const float* mixed,
                      std::uint32_t n, bool wide,
-                     std::span<PrefillCheckpoint* const> checkpoints) const;
+                     std::span<PrefillCheckpoint* const> checkpoints,
+                     const DflashWindowPlan* plan = nullptr,
+                     std::uint32_t first_offset = 0) const;
   /// Whether layer `il` is a DFlash2 capture layer.
   [[nodiscard]] bool DflashLayer(std::uint32_t il) const noexcept {
     const auto& l = options_.dflash2_layers;
