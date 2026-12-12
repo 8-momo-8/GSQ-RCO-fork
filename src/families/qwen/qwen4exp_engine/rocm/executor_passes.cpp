@@ -446,10 +446,10 @@ bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
   }
   NpuGemm* npu = model_->npu();
   if (npu == nullptr || !npu->Healthy() || npu->tokens() == 0 ||
-      npu->n() == 0 || model_->max_half_cols() < npu->k() ||
-      model_->stacked_parts()) {
+      npu->n() == 0 || model_->max_half_cols() < npu->k()) {
     return false;
   }
+  // Mixed-quant (GSQ-RCO) parts stage exact F16/F32 rows; same bf8 tiles.
   const std::uint32_t group_tokens = npu->tokens();
   if (n_tokens < 8192 || n_tokens > options_.max_batch) {
     return false;

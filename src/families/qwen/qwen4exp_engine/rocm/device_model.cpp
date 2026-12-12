@@ -845,10 +845,11 @@ struct Uploader {
     return Halvable({&t}) ? HalfProjection({&t}) : Projection(t, hint);
   }
 
-  /// Stacks already-uploaded Q8_0 part copies into one tensor, for the
-  /// NPU staging paths that read only ssm_in / attn_qkv (mixed-quant
-  /// parts such as GSQ-RCO's upload separately). Empty unless every part
-  /// is a Q8_0 copy of the same width.
+  /// Stacks already-uploaded part copies into one tensor, for the NPU staging
+  /// paths that read only ssm_in / attn_qkv (mixed-quant parts such as
+  /// GSQ-RCO's upload separately). Mixed types convert to exact F16 rows (F32
+  /// when a part is F32); empty unless every part is one of those formats at
+  /// the same width.
   DeviceTensor StackDeviceParts(
       std::initializer_list<const DeviceTensor*> parts) {
     DeviceTensor d;
@@ -1359,16 +1360,16 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   if (early_npu != nullptr) {
     // Mixed-quant layers upload ssm_in/attn_qkv as separate part copies
     // (GSQ-RCO); stack them now that uploads and conversions have drained,
-    // so the z/whole staging below (and the wide routes) read one tensor.
+    // so the z/whole/two-bank staging below (and the wide routes) read one
+    // tensor. The stack is exact (every part widens to F16/F32), so the NPU
+    // tiles carry only the block-float rounding the Q8_0 route has too.
     // Stacking inside Layer() would race the deferred upload pipeline.
     for (auto& l : m->layers_) {
       if (l.linear && l.ssm_in.empty()) {
         l.ssm_in = up.StackDeviceParts({&l.ssm_qkv, &l.ssm_gate});
-        m->stacked_parts_ = m->stacked_parts_ || !l.ssm_in.empty();
       }
       if (!l.linear && l.attn_qkv.empty()) {
         l.attn_qkv = up.StackDeviceParts({&l.attn_q, &l.attn_k, &l.attn_v});
-        m->stacked_parts_ = m->stacked_parts_ || !l.attn_qkv.empty();
       }
     }
     // Stage the shared-expert gate/up weights on the NPU (single-bank slice

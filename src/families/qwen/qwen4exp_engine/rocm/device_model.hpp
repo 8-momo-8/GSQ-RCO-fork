@@ -250,7 +250,6 @@ public:
   int NpuProgramFor(std::uint32_t rows,
                     std::uint32_t* run_tokens) const noexcept;
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
-  [[nodiscard]] bool stacked_parts() const noexcept { return stacked_parts_; }
   const DeviceLayer& mtp() const noexcept { return mtp_; }
   /// The heads of every trunk layer; the session state of the trunk's GDN and
   /// attention layers has this geometry.
@@ -301,11 +300,6 @@ private:
   /// are not loaded); index 8 is the full 4096-row group, program 0.
   int npu_m_program_[9]{-1, -1, -1, -1, -1, -1, -1, -1, 0};
   bool npu_m_runtime_{false};
-  /// Mixed-quant parts were stacked into ssm_in/attn_qkv at load (GSQ-RCO
-  /// IQ3 packs): their bf8 NPU weight tiles requantize too lossily for
-  /// whole-projection two-bank prefill, so the pair path stays off (the
-  /// slice and whole-token-split paths are unaffected).
-  bool stacked_parts_{false};
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};
   std::size_t max_q8_cols_{32};
