@@ -2030,12 +2030,14 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* rows_in, const std::int32_t* rows_out,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream) {
+  // Every routed kernel here stages two K32 blocks at a time, so a K extent
+  // must fill whole stages: K-quant superblocks are eight of them and F16 /
+  // Q5_1 / Q8_0 rows at least two.
   const std::size_t block_elems =
       (type == WeightType::kQ4_K || type == WeightType::kQ5_K ||
        type == WeightType::kQ6_K)
           ? 256
-      : type == WeightType::kF16 ? 32
-                                 : 64;
+          : 64;
   if (m == 0 || k == 0 || k % block_elems != 0 || n_tiles == 0 ||
       (out_half == nullptr) == (out == nullptr)) {
     return false;
@@ -2079,11 +2081,11 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         std::size_t m, std::size_t k, hipStream_t stream) {
   // 128-token tiles decode each expert's weights once per wide bucket; in
   // prefill they also beat narrower tiles on short buckets.
-  // The K-quant pairs read 256-element superblocks; the Q8_0 pair reads 32
-  // (64-element blocks staged) and the F16 pair reads stored halves (32).
-  const std::size_t block = type == WeightType::kF16    ? 32
-                            : type == WeightType::kQ8_0 ? 64
-                                                        : 256;
+  // The K-quant pairs read 256-element superblocks; the Q8_0 and native-F16
+  // pairs stage two K32 blocks per step (64 elements).
+  const bool two_block_stage =
+      type == WeightType::kQ8_0 || type == WeightType::kF16;
+  const std::size_t block = two_block_stage ? 64 : 256;
   if (m == 0 || k == 0 || k % block != 0 || n_tiles == 0 || out == nullptr) {
     return false;
   }

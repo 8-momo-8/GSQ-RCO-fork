@@ -408,9 +408,9 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
 /// or 128 for the prefill down projection and Q8_0 gate/up (Q5_1/Q8_0, F16
 /// output and no `swiglu_gate`). Every tile height gives each row the same
 /// bits.
-/// Q4_K and Q5_K need k % 256 == 0, Q5_1 and Q8_0 k % 64 == 0, native F16
-/// weights k % 32 == 0 (their stored halves stage unchanged); other types
-/// and tile widths return false.
+/// Q4_K and Q5_K need k % 256 == 0, Q5_1, Q8_0 and native F16 weights
+/// k % 64 == 0 (a stage is two K32 blocks; F16 stages its stored halves
+/// unchanged); other types and tile widths return false.
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* tiles, std::uint32_t n_tiles,
                    std::uint32_t tile_rows, const std::int32_t* pad_bounds,
