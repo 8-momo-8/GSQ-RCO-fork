@@ -166,31 +166,33 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   `pipeline.def<kernel> public retain target(@flash_next_xdna*)`, change
   the decl to `pipeline.decl<kernel>`, keep `kernel.launch` sites
   (buffer-only run args; runtime scalars become wrapper clones or
-  child-pipeline args). Converted and harness-clean: `dflash_tap_hc_mean`
-  (5 slot wrappers), `g4_dense_dec`/`g4_dense_m16` (streaming GEMM, le4
-  math, 3 shape wrappers each: 8192x2048, 4096x2048, 2048x4096),
-  `hc_normalize_invrms_wide`, `flash_next_prefetch`,
-  `dflash_warm_plan`, `dflash_warm_gather`, `dflash_ring_kv_store`
-  (5 layer wrappers), `dflash_prepare_blocks`, `dflash_extract_masked`,
+  child-pipeline args). Converted and clean (full harness or standalone
+  `loom-compile` per kernel): `dflash_tap_hc_mean` (5 slot wrappers),
+  `g4_dense_dec`/`g4_dense_m16` (streaming GEMM, le4 math, 3 shape
+  wrappers each: 8192x2048, 4096x2048, 2048x4096), the q8 decode family
+  (15 kernels x 2 shapes over split-scale and raw-34B impls), draft
+  `dflash_linear_q8`/`matrix_q8`/`matrix_q8_wide` (12 wrappers over the
+  raw impl), H256 pack quantizers (`g4_h256_q8_pack` 2048/4096,
+  `pack_routes`, `pack_cap`, `f16_pack` 2048/4096; scalar private-array
+  butterfly), `hc_normalize`, `hc_combine`, `hc_combine_normalize`
+  (+_wide), `hc_combine_invrms_wide`, `hc_normalize_invrms_wide`,
+  `dflash_rmsnorm_bf16/f32`, `dflash_embed_q8`,
+  `flash_next_embedding_q8_0`, `gdn_gate`, `dflash_qk_prep` (h16/h2),
+  `dflash_warm_plan`, `dflash_extract_masked`, `flash_next_prefetch`,
+  `dflash_warm_gather` (standalone artifact only: cross-file func),
   `flash_next_map_tokens`, `flash_next_select_output_rows`,
   `flash_next_ple_cache_begin`, `flash_next_mtp_compact`,
   `flash_next_ple_publish_history` (+_commit), `flash_next_capture_ids`.
-  Converted but with deeper blockers now exposed (strand layout fixed
-  2026-12-12: egress strand `[0,4]`, pool `[0,3]`): `experts_combine`
-  (compile-time blowup — standalone compile exceeds 10 min single-threaded;
-  full-program harness now times out at 1700 s), `hc_combine` and
-  `hc_combine_normalize` (+_wide) and `hc_combine_invrms_wide`
-  (`mr27_select` register allocation, peak 9–17 vs budget 1),
-  `hc_normalize` (XDNA/058 code size 68758 B), `dflash_warm_plan`
-  (DMA copy needs bounded native offsets at its input copy).
-  Converted but blocked by XDNA/058 tile-program code size (>16384 B):
-  `dflash_rmsnorm_bf16/f32`, `dflash_embed_q8`,
-  `flash_next_embedding_q8_0`, `gdn_gate` (final asm unrolls 64-trip
-  inner loops; runtime-count bounds, blocked loops, `unroll(1)`,
-  div-trick bounds and func outlining all failed to shrink them — needs
-  a scheduler-level fix or strand splitting). `dflash_qk_prep`/
-  `dflash_conv`/`flash_next_prepare_q8_channels` conversions exist but
-  still carry XDNA/051 strand-assignment/DMA-queue errors.
+  Converted but still blocked: `experts_combine` (compile-time blowup —
+  standalone compile exceeds 13 min single-threaded, trace shows it
+  stuck in/after `low-dce`; full-program harness times out at 1700 s),
+  `dflash_conv_b0` (XDNA/058; b1 is clean), `dflash_ring_kv_store`
+  (ingress completion semaphore: compute strand self-ingests k/v rows;
+  needs DMA-strand restructure), `dflash_prepare_blocks` (ingress
+  completion semaphore on compute tile; needs channel-count reduction),
+  `flash_next_prepare_q8_channels` (34816 B record exceeds descriptor
+  transfer). Strand layout fixed 2026-12-12 throughout: egress strand
+  `[0,4]`, pool `[0,3]`.
   Rules learned: runtime counts must be loaded from a streamed header
   record (entry loads are illegal; DMA strand loads its own slot);
   each instruction-executing strand needs its own tile and the channel
@@ -200,22 +202,33 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   every loaded index; constant-bound DMA loops need 64-record blocking
   (descriptor exhaustion above that); native DMA destinations must be
   channel records (plain workgroup buffers fail transport), and compute
-  tiles have only 16 locks — keep channel count ≤ ~6 per pipeline and
+  tiles have only 16 locks — keep channel count ≤ ~7 per pipeline on
+  the pool tile (locks ≈ 2×slots + copy semaphores + completion) and
   move gathers into the DMA strand; `vector.divf`/`vector.expf` are
-  illegal on aie2p (`vector.divf<arcp>` has no low contract, use
-  per-lane `scalar.divf<arcp>`; `vector.exp2f<afn>` with ×log2(e) is
-  the legal exp path); pool usage counts `alloca` sizes, not slot views
-  (`hc_combine_normalize` overflowed by exactly its 32 B injection channel:
-  65568 > 65536 — shrink the allocation, not just the view). Fast
+  illegal on aie2p (`scalar.divf<arcp>` is the legal division;
+  `vector.exp2f<afn>` with ×log2(e) is the legal exp path;
+  `scalar.floorf` is illegal — use trunc-adjust); pool usage counts
+  `alloca` sizes, not slot views (`hc_combine_normalize` overflowed by
+  exactly its 32 B injection channel: 65568 > 65536 — shrink the
+  allocation, not just the view). Two scheduler traps dominate the
+  remaining work: `vector.reduce<addf>` expands to tens of KB per
+  instance on aie2p (XDNA/058 — scalarize reductions: scalar loops or
+  extract chains), and `mr27_select` has budget 1 (fp-op special-value
+  predicates; pipelined vector/scalar fp loops exceed it — serialize
+  with loop-carried dependence chains or scalarize). Constant-trip
+  loops unroll; streamed bounds (shape channels, or piggybacked header
+  words on the DMA's tile copy) keep loops rolled, and `scf.while`
+  conversions help only when the bound is genuinely runtime. Fast
   validation loop: per-kernel standalone `loom-compile --root=@<kernel>
   --config=...` runs in seconds (parallelize across cores; the compiler
   is single-threaded per invocation and the full-program harness is
-  dominated by the slowest kernel). Census at last full run: 142 unique
-  failing locations (footprint ~105, tile-SRAM ~20, plus the 058/register
-  tails above; strand-assignment class cleared). Remaining: GEMM/decode
-  families (g4g3_vperm_tier pack/MoE/head kernels, q8_decode, projections),
-  GDN/QSA/PLE/lookup control kernels, head sampling, dual-target
-  definitions, then GPU-serve verification before any merge to master. The pass-1/2 scalar specializations are
+  dominated by the slowest kernel — currently `experts_combine`).
+  Census at last full run: 142 unique failing locations, before the
+  ~35 further kernels validated standalone above; a fresh full census
+  is blocked on the `experts_combine` compile time. Remaining:
+  g4g3 MoE/head GEMMs, QSA family, unconverted hyperconnection/GDN/
+  lookup/PLE kernels, head sampling, dual-target definitions, then
+  GPU-serve verification before any merge to master. The pass-1/2 scalar specializations are
   maxima-based and semantically wrong wherever the original argument
   varied per site (e.g. tap_slot, heads, conv branch) — each converted
   kernel restores its true per-site values via wrappers; unconverted
