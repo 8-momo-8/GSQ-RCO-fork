@@ -2269,15 +2269,19 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   // IQ weights decode to F16 inside the routed kernels (RoutedIqF16Gemm), so
   // the GSQ-RCO builds keep their expert tensors and their prefill tiles.
   const bool iq_gate = up == gate && RoutedIqType(gate);
+  // Native F16 experts stage their stored halves in the same tiles (the
+  // F16 loaders in kernels_gemm.hip.cpp); no requantization either way.
+  const bool f16 =
+      gate == GgmlType::kF16 && up == gate && down == GgmlType::kF16;
   const bool rows_ok = ExpertMatrixRows(n_tokens) ||
                        (iq_gate && n_tokens > 0 && IqSmallWidthTiles());
   return rows_ok &&
          (gate == GgmlType::kQ4_K || gate == GgmlType::kQ5_K || q8_0 ||
-          iq_gate) &&
+          iq_gate || f16) &&
          up == gate &&
          (down == GgmlType::kQ5_1 || down == GgmlType::kQ5_K ||
           down == GgmlType::kQ6_K || down == GgmlType::kQ8_0 ||
-          RoutedIqType(down)) &&
+          RoutedIqType(down) || f16) &&
          c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0 &&
          (down != GgmlType::kQ6_K || c.expert_ff % 256 == 0);
 }
@@ -2388,11 +2392,14 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                         : " (layer " + std::to_string(index) + ")";
     return false;
   }
-  // F16 experts have no quantized tile route; run them as per-expert dense
-  // F16 GEMMs. Existing quantized models never take this branch.
-  if (l.ffn_gate_exps.type == GgmlType::kF16 &&
-      l.ffn_up_exps.type == GgmlType::kF16 &&
-      l.ffn_down_exps.type == GgmlType::kF16) {
+  // Native F16 experts take the WMMA routed tiles whenever WmmaExperts
+  // accepts the pass (exact stored halves, no requantization); narrower
+  // passes keep the grouped fallback, whose fabricated tile map needs no
+  // RouteHints upload. Existing quantized models never take either branch.
+  const bool f16_experts = l.ffn_gate_exps.type == GgmlType::kF16 &&
+                           l.ffn_up_exps.type == GgmlType::kF16 &&
+                           l.ffn_down_exps.type == GgmlType::kF16;
+  if (f16_experts && !WmmaExperts(l, n_tokens)) {
     return MoeExpertsHalf(l, x, out, n_tokens, error_msg);
   }
   // Tiled batches take the WMMA route: assignments compacted by expert
@@ -2421,7 +2428,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     // materializing the gate; decode-time batches keep separate projections.
     auto* up_half = reinterpret_cast<__half*>(s_.up_e);
     const WeightType gate_type =
-        l.ffn_gate_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+        l.ffn_gate_exps.type == GgmlType::kF16    ? WeightType::kF16
+        : l.ffn_gate_exps.type == GgmlType::kQ8_0 ? WeightType::kQ8_0
         : l.ffn_gate_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
                                                   : WeightType::kQ4_K;
     const bool gated_ok =
@@ -2454,7 +2462,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     }
     moe_lap(1);
     const WeightType down_type =
-        l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+        l.ffn_down_exps.type == GgmlType::kF16    ? WeightType::kF16
+        : l.ffn_down_exps.type == GgmlType::kQ8_0 ? WeightType::kQ8_0
         : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
         : l.ffn_down_exps.type == GgmlType::kQ6_K ? WeightType::kQ6_K
                                                   : WeightType::kQ5_1;
