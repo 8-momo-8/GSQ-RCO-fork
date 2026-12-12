@@ -177,16 +177,15 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   butterfly), `hc_normalize`, `hc_combine`, `hc_combine_normalize`
   (+_wide), `hc_combine_invrms_wide`, `hc_normalize_invrms_wide`,
   `dflash_rmsnorm_bf16/f32`, `dflash_embed_q8`,
-  `flash_next_embedding_q8_0`, `gdn_gate`, `dflash_qk_prep` (h16/h2),
+  `flash_next_embedding_q8_0`, `gdn_gate`, `experts_combine` (scalarized;
+  was a 54-minute compile ending in `mr27_select`), `dflash_qk_prep` (h16/h2),
   `dflash_warm_plan`, `dflash_extract_masked`, `flash_next_prefetch`,
   `dflash_warm_gather` (standalone artifact only: cross-file func),
   `flash_next_map_tokens`, `flash_next_select_output_rows`,
   `flash_next_ple_cache_begin`, `flash_next_mtp_compact`,
   `flash_next_ple_publish_history` (+_commit), `flash_next_capture_ids`.
-  Converted but still blocked: `experts_combine` (compile-time blowup —
-  standalone compile exceeds 13 min single-threaded, trace shows it
-  stuck in/after `low-dce`; full-program harness times out at 1700 s),
-  `dflash_conv_b0` (XDNA/058; b1 is clean), `dflash_ring_kv_store`
+  Converted but still blocked: `dflash_conv_b0` (XDNA/058; b1 is clean),
+  `dflash_ring_kv_store`
   (ingress completion semaphore: compute strand self-ingests k/v rows;
   needs DMA-strand restructure), `dflash_prepare_blocks` (ingress
   completion semaphore on compute tile; needs channel-count reduction),
@@ -222,10 +221,11 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   validation loop: per-kernel standalone `loom-compile --root=@<kernel>
   --config=...` runs in seconds (parallelize across cores; the compiler
   is single-threaded per invocation and the full-program harness is
-  dominated by the slowest kernel — currently `experts_combine`).
-  Census at last full run: 142 unique failing locations, before the
-  ~35 further kernels validated standalone above; a fresh full census
-  is blocked on the `experts_combine` compile time. Remaining:
+  dominated by the slowest kernel). Census at last full run: 112 unique
+  failing locations (down from 144 at session start; largest remaining
+  groups: g4g3 MoE/head GEMMs 12, qsa_indexer 12, hyperconnection
+  unconverted 6, qsa_score_fused 5, qwen4_shared_bf16_exact 5,
+  dflash_selector 5, dflash_ops structural 5). Remaining:
   g4g3 MoE/head GEMMs, QSA family, unconverted hyperconnection/GDN/
   lookup/PLE kernels, head sampling, dual-target definitions, then
   GPU-serve verification before any merge to master. The pass-1/2 scalar specializations are
