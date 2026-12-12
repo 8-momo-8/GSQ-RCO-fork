@@ -214,6 +214,15 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
   if (speculative && !EnsureRollback(session, n - 1, error_msg))
     return false;
+  // Two-bank prefill (see ForwardPair) stages PLE rows per bank, so decide it
+  // before the whole-chunk n-gram read below: that read would be discarded by
+  // the banks' own reads, and its hash history is not the banks' history.
+  bool paired = false;
+  if (mode == ForwardMode::kPrefill && !speculative) {
+    std::string pair_error;
+    paired = CanForwardPair(session, n, n_logits, nullptr, nullptr) &&
+             EnsureBankBScratch(&pair_error);
+  }
   // Failed eager/captured work can still be reading pinned inputs, and the
   // n-gram reader can still be writing pinned rows. Drain both before another
   // request reuses those buffers, and drop the pass's deferred residual, MoE
@@ -246,7 +255,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
         end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
   }
   const auto ngram = session.ngram_;
-  if (c.ple_layer >= 0) {
+  if (c.ple_layer >= 0 && !paired) {
     if (ngram_ == nullptr) {
       AssignError(error_msg, "n-gram table is not open");
       return false;
@@ -337,19 +346,11 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       graph && c.ple_layer > 0 ? static_cast<std::uint32_t>(c.ple_layer) : 0;
   // Two-bank prefill: split the chunk into token banks and advance them
   // layer by layer so each bank's whole NPU projection overlaps the other
-  // bank's GPU layer (see ForwardPair). Falls back to the regular pass
-  // unless every condition holds and bank B's buffers allocate.
-  bool paired = false;
-  if (mode == ForwardMode::kPrefill && !speculative) {
-    std::uint32_t pair_a = 0, pair_b = 0;
-    std::string pair_error;
-    if (CanForwardPair(session, n, n_logits, &pair_a, &pair_b) &&
-        EnsureBankBScratch(&pair_error)) {
-      if (!ForwardPair(session, tokens, n_logits, logits, checkpoints,
-                       error_msg))
-        return false;
-      paired = true;
-    }
+  // bank's GPU layer (see ForwardPair). Eligibility and bank B's buffers were
+  // settled above, before the PLE read.
+  if (paired &&
+      !ForwardPair(session, tokens, n_logits, logits, checkpoints, error_msg)) {
+    return false;
   }
   if (!paired) {
     if (first_layer > 0) {
