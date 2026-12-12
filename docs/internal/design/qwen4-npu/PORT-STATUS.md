@@ -142,6 +142,117 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   route is closed: Ciru parameter
   shards use Loom-native storage (`output.weight` I8) and are rejected by
   the GGUF loader (`Invalid GGUF tensor shape or unsupported storage type`).
+
+### Native integration: Loom provider, not a GGUF tensor type (2026-12-12)
+
+The correct native integration is the **Loom model provider**
+(`src/models/loom/`, provider key `manifest:loom`), not a new GGUF tensor
+type. The package directory (`model.json`, `program/`, `parameter/`) is
+claimed by `ProbeLoomText` and opened by Loom's own loader; the 201 native
+I8 `G4-vperm` packs (`output.weight`, dense `attn_output`, …) are decoded by
+the package's own kernels. Adding I8 to `qwen4exp`/`GgufReader` would not
+make the file servable: `ModelWeights::Bind` accepts only standard formats
+per tensor, and the pack's 32-row groups, per-256-tile code words, tier
+gains, row scales and inverse H256 layout exist only in the Loom programs.
+Any GGUF-engine route would therefore have to decode-and-requantize the
+packs again — the deleted lossy route (0.56–0.68 % relative RMS) that model
+integrity forbids. The generic reader already has the right gate:
+`GgufOpenOptions::allow_unsized_tensors` plus each provider's
+`accepts_unsized_tensors`, so providers that cannot size I8 never claim the
+shard. No loader change is needed.
+
+Verified native GPU run (original shards, no conversion; clean `master`
+program, because the `npu-wip` working tree has xdna-only target records):
+
+```sh
+rm -rf /tmp/opencode/ciru-native-gpu && mkdir -p /tmp/opencode/ciru-native-gpu
+git -C ~/ai/ciru-uncensored archive master | tar -x -C /tmp/opencode/ciru-native-gpu
+ln -sfn ~/ai/ciru-uncensored/parameter /tmp/opencode/ciru-native-gpu/parameter
+ln -sfn ~/ai/ciru-uncensored/tokenizer.json /tmp/opencode/ciru-native-gpu/tokenizer.json
+./build/release/gufo prompt -m /tmp/opencode/ciru-native-gpu -p "What is 2+2?" -n 8 -t 0 -c 4096
+```
+
+Observed: `loom: preset chat for gfx1151`, 23.3 GiB device memory, 4096-token
+KV pool, model loaded in 15.4 s, generated tokens. With the package installed
+at its card paths the same model runs as `gufo serve --model
+~/ai/ciru-uncensored`, but the working tree must be `master` (`60f3205`) or a
+clean archive of it; the current `npu-wip` tree fails gfx1151 lowering with
+`TARGET/052` (xdna target records) and `LOWERING/050`.
+
+`GUFO_LOOM_PRESET` (new) names the package preset to serve, so an NPU-sized
+preset can be selected without changing the GPU default; the named preset's
+variant also selects its parameter files (e.g. `he-fast-c32` uses the MTP
+drafter, `chat` the DFlash2 one). `GUFO_LOOM_DEVICE_URI=xdna://0` remains the
+NPU switch. The native NPU command, once the kernel blockers below are fixed,
+is:
+
+```sh
+export LD_LIBRARY_PATH=/nix/store/f1sqyi01ryvc9gvmdlmb5m2h01p1c6f6-xrt-amdxdna-2.26-06c43a7/lib
+GUFO_LOOM_DEVICE_URI=xdna://0 GUFO_LOOM_PRESET=vision-dflash-256k \
+  ./build/release/gufo prompt -m <npu-capable-ciru-tree> -p "What is 2+2?" -n 8 -t 0 -c 4096
+```
+
+### Exact XDNA blockers at `116cd1e` (clean-snapshot census)
+
+17 unique failing `(file:line)` locations: 408 diagnostics collapsed to 16
+pending kernel ports plus `gdn_beta_alpha_q8`:
+
+| # | Kernel | Location at `116cd1e` | Class |
+|---|---|---|---|
+| 1 | `g4_gdn_fused_projection_f16` | `program/kernel/g4_gdn_fusion.loom:59` | XDNA/051 bounded typed-view footprints |
+| 2 | `g4_dec_qkvz` | `program/kernel/g4g3_vperm_tier.loom:1825` | same |
+| 3 | `g4_dec_qkvz_m16` | `program/kernel/g4g3_vperm_tier.loom:1874` | same |
+| 4 | `g4_dense_prefill_f16` | `program/kernel/g4g3_vperm_tier.loom:5406` | same |
+| 5 | `g4_moe_gate_up_prefill_f16_h256` | `program/kernel/g4g3_vperm_tier.loom:5566` | same |
+| 6 | `g4_moe_down_prefill_f16` | `program/kernel/g4g3_vperm_tier.loom:6020` | same |
+| 7 | `gdn_recur_window` | `program/kernel/gdn_window.loom:385` | same |
+| 8 | `gdn_chunk_card` | `program/kernel/gdn_window.loom:401` | same |
+| 9 | `hc_down_ss_le4_g4_8w_p3` | `program/kernel/hyperconnection.loom:6596` | same |
+| 10 | `hc_down_ss_m8_g4_8w` | `program/kernel/hyperconnection.loom:6713` | same |
+| 11 | `hc_down_sk8_regw_9w_fused_ss` | `program/kernel/hyperconnection_matrix.loom:2850` | same |
+| 12 | `flash_next_q8_matrix_256` | `program/kernel/q8_projection.loom:82` | same |
+| 13 | `flash_next_mtp_ids` | `program/kernel/mtp_state.loom:393` | same (converted by `4e7467d` after the snapshot) |
+| 14 | `q4_expert_routes` | `program/kernel/qwen4_moe_prefill.loom:1500` | XDNA/051 tile memory `STAGEDBYTES=1855508` |
+| 15 | `q4_fast_routes_le16` | `program/kernel/qwen4_moe_s4_0ulp.loom:405` | same |
+| 16 | `q4_shared_bf16_64x128` | `program/kernel/qwen4_shared_bf16_exact.loom:388` | XDNA/051 root-preserving refinements |
+| 17 | `gdn_ba_q8_impl` | `program/kernel/gdn_beta_alpha_q8.loom:211` | XDNA/058 `@__aie2p_worker_helper_52`: 75462 code bytes > 16384 |
+
+At current `npu-wip` HEAD (`d9537f0`) 15 of the 16 are still `kernel.def`
+(GPU-grid) definitions; `flash_next_mtp_ids` is a `pipeline.def`.
+`gdn_ba_q8_impl` is already a streaming pipeline but exceeds the 16 KiB core.
+The full-program census after the later kernels remains blocked by
+`SYMBOL/002` (`@qwen38.packet_capacity`, `qsa_indexer.loom:1790`) and, in the
+current dirty tree, `PARSE/001` (`%c7`, `head.loom`), so re-run the census
+only after those parse/symbol fixes land. `/dev/accel/accel0` was held by
+other agents' device tests during this audit; NPU validation was therefore
+compile-only.
+
+### Completion plan for the remaining kernel ports
+
+1. Convert the 13 bounded-footprint kernels with the proven streaming
+   pattern: `pipeline.def<kernel> public retain target(@flash_next_xdna_*)`,
+   DMA strand + streamed header record for runtime counts, compute strand on
+   its own adjacent tile (`[0,3]` pool, strands on rows 2/3/4), static
+   `index.assume` ranges on every DMA offset, scalarized reductions
+   (`vector.reduce<addf>` expands to tens of KiB), rolled loops from streamed
+   bounds, ≤ ~7 channels per pipeline. Validate each standalone with
+   `loom-compile --root=@<kernel> --config=...` before a full census.
+2. `q4_expert_routes`/`q4_fast_routes_le16`: the kernels stage 1.77 MiB of
+   bindings into tile SRAM. Split the route record stream from the expert
+   weight stream (per-expert child pipelines or task-record DMA), cap the
+   staged tile views to the 64 KiB tile, and keep the runtime expert count in
+   the streamed bound.
+3. `q4_shared_bf16_64x128`: rewrite buffer arguments to reach typed views
+   only through root-preserving `buffer.view` refinements (no re-rooting or
+   computed roots).
+4. `gdn_ba_q8_impl`: split the 75 KB helper into a Q8 decode pipeline plus a
+   beta/alpha apply pipeline (or scalarize/roll the unrolled decode loops
+   until each tile program is < 16384 B), then validate both roots.
+5. Only after all 17 pass per-kernel: fix `SYMBOL/002`/`PARSE/001`, run one
+   full-program xdna census, then device-load with
+   `GUFO_LOOM_DEVICE_URI=xdna://0` and `GUFO_LOOM_PRESET=vision-dflash-256k`.
+   Merge/GPU-serve verification on `master` follows; do not restart :8089
+   from `npu-wip`.
 - Progress (branch `npu-wip` in ~/ai/ciru-uncensored, on top of baseline
   `60f3205`; working tree stays on master/GPU):
   1. `37ddc46`: launch configs specialized to `workgroups(1,1,1)` +
