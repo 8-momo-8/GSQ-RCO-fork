@@ -58,13 +58,22 @@ real and reachable — the spread between kernels is the headroom.
 * **Q6_K head row-waving (1/2/4/8 waves per row).** tg128 62.74 / 62.64 /
   62.58 / 61.96. The head is at its bandwidth ceiling: 398 MiB in 1.98 ms =
   211 GB/s.
+* **Row-splitting the GDN prefill scan (2 blocks per head, raw rows + a
+  separate epilogue kernel; `GUFO_GDN_ROW_GROUPS=2`).** pp2048 3177-3181
+  against 3282-3300 fused, alternating runs; the scan region grows 2.04 →
+  2.87 ms/layer. Even a free epilogue (~0.5 ms of raw/z/out traffic) would
+  not recover it: the split kernel's own recurrence is slower (each block
+  re-stages every q/k/v/z window, and two blocks per head do not gain
+  concurrent residency). The 5%-of-peak spread is not CU-count-bound.
+  Kept behind the env var; the fused route is the default.
 * **Bigger prefill chunks.** The chunk is capped at 4096 tokens in practice
   and per-token cost does not fall with length, so weight amortization is
   already irrelevant.
 
 ## Ranked remaining work
 
-1. **GatedDeltaNet prefill scan — 70 ms/pass, 2.7 TFLOPS.**
+1. **GatedDeltaNet prefill scan — 70 ms/pass, 2.7 TFLOPS.** *(Tried: the
+   row split below lost 3.4 % — the spread is not CU-count-bound.)*
    `GdnPrefillKernel` is one head per block by construction
    (`static_assert(kRowsPerWave * kWaves == d, "one head per block")`), so the
    grid is `dim3(v_heads)` = 32 blocks of 256 threads on 40 CUs. The state's

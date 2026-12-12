@@ -17,8 +17,7 @@ Strix Halo machine; every number on this page was measured on that device.
 | Expert layout | 40x256 expert profile (`expert-profile-40x256.bin`) |
 | Context | 786,432 configured; 262,144 native (YaRN not enabled) |
 
-Catalogue id: `qwen4-35b-a3b-gsq-uncensored`
-(`alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`, pinned revision).
+Catalogue id: `qwen4-35b-a3b-gsq-uncensored` (`alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`, pinned revision).
 
 ## Use
 
@@ -107,7 +106,7 @@ Windows x86-64 is a native build target ([BUILD-WINDOWS.md](../../BUILD-WINDOWS.
 TheRock SDK HIP runtime + clang-cl, MSVC for the standard library and linker,
 vcpkg for libraries. Release ZIPs bundle the DLLs, kernels and NPU programs
 beside `gufo.exe` (keep `libomp140.x86_64.dll` next to the executable; the
-v0.24.0 ZIP omitted it — #801). Gufo's production packages and published
+v0.24.0 ZIP omitted it). Gufo's production packages and published
 benchmark tables are cut from the Linux build; the numbers on this page are
 native Windows measurements on a development build of this fork.
 

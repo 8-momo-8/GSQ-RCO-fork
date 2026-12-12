@@ -149,3 +149,206 @@ UD-Q8_K_XL, same runs (branch merged with the UD-Q8_K_XL support):
 | 56,028 | Summary | 58.0 | 61.1 | +5 % |
 
 Four users at 30K tokens: 84.3 against 88.9 tokens/s aggregate (+5 %).
+
+## GSQ-RCO IQ3_XXS, Linux development build
+
+As of December 10, 2026. Strix Halo 128 GB, gfx1151, `build/release/gufo`
+(development build with uncommitted Q8_0 DFlash2 drafter support), the
+GSQ-RCO IQ3_XXS two-shard GGUF (25.20 GiB) plus its IQ4_NL n-gram table and
+the Ciru v6.0 Q8_0 drafter, greedy, thinking off.
+
+`gufo bench -p 2048,8192 -n 128 -d 0 -r 3`, no drafter unless noted:
+
+| Test | tok/s |
+| --- | ---: |
+| pp2048 | 3289 ± 6 |
+| pp8192 | 3283 ± 4 |
+| tg128 AR | 64.77 ± 0.06 |
+| tg128 DFlash2 | 224.05 ± 3.4 |
+
+Served over HTTP (`bench6.py`, six 256-token workloads, pooled after the
+first token): AR 66.55; DFlash2 143.6-147.2 across warm runs. Ciru's v6.0
+receipt on the same suite is 185.16 pooled (AR 79.78). Prefill cost is flat
+in depth: 3,283 tok/s at both 2,048 and 8,192 rows.
+
+At a 65,536-token prompt (December 11, one run each): prefill 2846 (AR run)
+to 3129 (DFlash2 runs) tok/s — single-run spread; against 3289 at 2,048
+rows the attention cost starts to show at this length. AR tg128 at that
+depth: 42.61, against 64.77 near zero. DFlash2 tg128 holds 217.5 (Ciru v6.0
+drafter) and 220.7 (RadixArk Q4_K_M): acceptance rises with depth on the
+bench text (Q4_K_M: 166.5 → 206.5 → 217.4 at 0/16k/32k prefixes), which
+offsets the slower per-token attention at 64k.
+
+Served real path (qwen4exp + DFlash2 Ciru v6.0 drafter at `draft_limit=7`,
+HTTP whole-response, cold cache, December 11): prefill 2,940 tok/s at
+100,086 rows and 2,882 at 119,724; decode 99.9 tok/s at a 100k prompt and
+93.6 at 64k. The served decode sits below the in-process 217.5 because the
+serve drafts at depth 7 on different text — acceptance is text- and
+depth-dependent.
+
+The UD-Q4_K_XL loom package at the same depth (December 11; its `chat`
+preset's `context_capacity` edited 32,768 → 131,072 for the test): cold
+prefill 4,242 tok/s at 100,085 rows and 4,208 at 119,723 — the fat Q8_0/Q4_K
+layout stays in the 4.2k class where the GSQ file has fallen to ~2.9k — and
+its bundled w7 DFlash2 decodes ~95 tok/s on a warm 100k prefix (95.4/95.1
+across probes; the first attempt read 10.1 only because a second prompt's
+prefill evicted the cache and re-prefilled inside the measured window). At
+100k the UD package therefore wins prefill (~4.2k vs ~2.9k) and ties decode
+(~95 vs ~100) against the GSQ file on qwen4exp; the 4357 peak remains an
+in-process 2,048-row figure, so the 4242 here mixes length and protocol.
+
+## Loom kernels on this host, December 10, 2026
+
+`qwen4exp` against the Loom backend, same build, same host. `gufo bench`
+(r3) in-process; bench6 pooled and prefill over HTTP:
+
+| Weights | Engine | AR tg128 | pp2048 | pp8192 | Speculative |
+| --- | --- | ---: | ---: | ---: | --- |
+| GSQ-RCO IQ3_XXS | qwen4exp | 64.77 | 3289 | 3283 | DFlash2 tg128 224.05; bench6 143.6-147.2 |
+| UD-Q4_K_XL | qwen4exp | 60.67 | 3706 | 3760 | MTP 86.85; DFlash2-Q4_K_M 81.33 |
+| UD-Q4_K_XL | Loom | — | 4357 | 4627 | bundled DFlash2-Q8_0 (w7) tg128 276.6; bench6 147.18 |
+| Ciru v5e-core | Loom | 79.46 | 4179 | — | B=16 DFlash2; bench6 169.95-172.44 |
+
+The Loom rows run through this build's Loom backend: the loom-fun package
+with a `chat` preset added to its card (the preset carries `draft_depth: 7`,
+so its speculative numbers are the bundled RadixArk DFlash2-Q8_0, not the
+package's default MTP-3), and the Ciru card with a `chat`
+preset cloned from `vision-dflash` at 32,768 rows, 8 request rows and
+16,384 prefill capacity. The v6.0 receipt's AR 79.78 was measured on Sozo
+with the same stack; this host reaches 79.46 (-0.4 %). Its bench6 pool is
+169.95-172.44 here against the 185.16 receipt.
+
+The Loom backend cannot serve the GSQ file as shipped: its compiled programs
+bind each weight's layout (`blk.1.attn_qkv_gate` requires 26,738,688 bytes of
+Q8_0 where the GSQ entry holds 13,369,344 of IQ4_XS) and the package's
+kernel set covers Q8_0, Q4_K, Q5_K/Q6_K and IQ4_NL decoders only — no IQ3_S,
+IQ2_S, IQ4_XS, IQ1_S or IQ1_M. Ciru's `winner-v5e-core` re-packs the trunk
+into Loom's own id24 format for that reason; the GSQ mixture stays on
+`qwen4exp` unless its tensors are transcoded to the UD-Q4_K_XL layout
+(~34 GB, expansion-class requantisation) first.
+
+Prefill over HTTP at 2.4k / 9.4k / 18.7k rows: qwen4exp 3043 / 3043 /
+3104; the loom-fun package 3502 / 3833 / 4073; the Ciru card 3505 / 3718 /
+3791; `loom-serve` on the Ciru weights 4083 at 18.7k. The prefill gap to
+`qwen4exp` is therefore the kernels, not the weights: Loom reaches 4357 on
+the larger Q4_K_XL file where `qwen4exp` reaches 3289 on the smaller
+IQ3_XXS one.
+
+December 11 reproduction: the same bench command on a host with nothing
+else resident reads pp2048 4328 and pp8192 4612, within 1% of the December
+10 figures — 4357/4627 is a clean-host in-process peak, not a one-off. Run
+alongside a neighbor holding a 110 GB memory reservation, the identical
+bench reads 3036/3648, 30% lower: the Strix Halo prefill peak is
+contention-sensitive. The online served-layer figures (the strix.jreb.nl
+tracker's Loom UD "auto" row, 4,043) sit below the in-process peak by the
+HTTP-protocol gap, and the deep-context served numbers (4,242 at 100k rows)
+have no online comparable at all.
+
+### The receipt protocol, reproduced on this host
+
+In-process `gufo bench` (r3) on the Ciru card with its `chat` preset
+(dflash depth 15): pp2048 4036, pp8192 4110, tg128 419.3 at depth 0 and
+268.6 at depth 8192 — bench text, where B=16 acceptance runs high. The
+loompkg's UD layout prefills faster (4357/4627) but its bundled w7 drafter
+caps the sealed pool at 147.18; overriding its draft slot with the Ciru
+meta-drafter fails on the MTP-bound program (`blk.40.nextn.*`). The two
+peaks live in different weight layouts: 4357 belongs to the fat Q8_0/Q4_K
+UD file, 183 to the lean 4-bit id24 repack. `~/ai/uncensor/patch_ciru.py`
+carries a plain-Python G4/id24 codec (`g4_encode`, `q8_encode`, selftest),
+so the format is reproducible outside Ciru's private pipeline.
+
+The Ciru card served by this build with its `chat` preset cloned exactly
+from `vision-dflash-1m-c8`, under the receipt's protocol (6 workloads x 256
+greedy tokens, 1,530 pooled post-first tokens, whole-response timing,
+reconstructed prompts):
+
+| | Receipt (Sozo, single run) | This host, steady (3 runs) | This host, best run |
+| --- | ---: | ---: | ---: |
+| Pooled | 185.16 | 167.3-167.7 | 183.23 |
+| code / math / json | 172.19 / 215.51 / 178.47 | ~199-210 / ~205-217 / ~191-202 | 209.66 / 216.94 / 201.83 |
+| prose / refactor / long_ctx | 131.66 / 290.15 / 188.25 | ~111-115 / ~213-233 / ~143 | 115.14 / 232.78 / 184.13 |
+| Plain AR (draft depth 0) | 79.78 | 79.46 | 79.46 |
+
+Same SoC, same runtime commit (e2c41a7): AR matches within 0.4 %, code and
+json lead the receipt, prose/refactor/long lag — the sealed prompts are
+reconstructions, and acceptance is text-dependent. The 183.23 run followed a
+server restart; three steady-state runs settle at ~167.5 under sustained
+~105 W, so the receipt's single-run 185.16 and this host's best run bracket
+the same engine. `loom-serve` 0.3.0 on the same card and protocol measured
+161.24 in one run, below the fork's steady band.
+
+## Online landscape, deep search December 11, 2026
+
+What the public record says about Qwen4-35B-A3B quality and speed, gathered
+from AMD's day-0 article, the strix.jreb.nl matched-prompt tracker (Radeon
+8060S, 150 runs, December 10), the lifeidle benchmark matrix, Unsloth's
+quantization docs, the ISTA-DASLab GSQ-RCO card coverage, tokenmark,
+ByteOrbital, and the Ciru lab's own research page.
+
+### Same chip (Strix Halo), matched prompts, December 10 tracker
+
+Decode 0-180 / prefill, tok/s; KLD is against FP8 on chat text:
+
+| Engine · weights | Decode | Prefill | KLD |
+| --- | ---: | ---: | ---: |
+| Ciru MASTERCLASS v6.0 · DFlash2 | **196.4** | 3,799 | n/a |
+| Halogen HT4 · MTP | 170.4 | 3,609 | 0.040 |
+| gufo · UD-Q4_K_XL · MTP | 156.1 | 3,186 | 0.027 |
+| gufo · UD-Q4_K_XL · DFlash2 | 154.0 | 2,944 | 0.027 |
+| Ciru v6.0 · MTP-3 | 153.3 | 3,631 | n/a |
+| Loom · UD-Q4_K_XL · MTP | 127.3 | 3,910 | n/a |
+| Loom · UD-Q4_K_XL · "auto" | 122.5 | **4,043** | n/a |
+| gufo · Q8_0 · DFlash2 | 117.1 | 2,511 | **0.019** |
+| llama.cpp 1.1.1 · Q4 · MTP | 75.4 | 1,064 | n/a |
+| Ciru v6.0 · AR | 71.6 | 3,881 | n/a |
+| llama.cpp 1.1.1 · Q8 · AR | 38.0 | 502 | n/a |
+
+Concurrency sweep on the same tracker: 117.7 (1 client) → 172.7 (2) →
+212.1 (4) → 234.8 (8) → 223.9 (16). AMD's own day-0 HIP EP numbers on the
+same chip: 63.8 plain / 95.9 MTP / 109.5 DFlash2, 32K TTFT 14.54 s. The
+Ciru v6.0 DFlash2 row is the online decode peak on this chip and matches
+this host's receipt band (167.5-183.23 pooled; 224 in-process at 2k).
+
+### Quality anchors (online)
+
+- Unsloth's 300-question suite (BF16 = 95.3%): UD-IQ4_XS 95.2%,
+  UD-Q4_K_XL 95.0%, UD-Q6_K_XL 94.9%, UD-Q8_K_XL 94.8%, UD-IQ3_XXS 94.8%
+  (mean KLD 0.0760 vs 0.0375 for Q4_K_XL). Their verdict: 4-bit is the
+  sweet spot; above it the headline metrics do not move.
+- The ISTA-DASLab card behind our GSQ-RCO file: IQ3_XXS keeps 99.6% of the
+  BF16 average (AIME25 95.0 vs 95.33, GPQA-D 87.54 vs 88.72, LiveCodeBench
+  71.24 vs 70.86 — code above the base model).
+- RULER at 32/64/128K: UD-IQ3_XXS, UD-IQ4_XS, UD-Q4_K_XL and UD-Q8_K_XL all
+  score 1.000. A 100-task coding test found no measurable difference from
+  IQ1_M to Q8_K_XL (McNemar p > 0.05).
+- The engram/PLE table is a quality dial: swapping UD-Q4_K_XL's bundled
+  IQ4_NL table for Q8_0 cuts mean KLD ~6%; BF16 adds nothing over Q8_0. The
+  Ciru card already ships Q8 PLE.
+- A 15-GGUF study (12.6M tokens, 12 languages) concludes size explains most
+  of the spread and same-size quants are near-equidistant from BF16, with
+  drift below 16 GB hitting natural text harder than code. A four-format
+  shootout (BF16/FP8/Strata/4-bit GGUF) found quality ties within noise
+  (tool use 65.2-67.0%, ~150 of 900 answers flip between builds).
+
+### Speed levers the online record supports
+
+- DFlash2 beats MTP on short/chat text (196.4 vs 153.3 on Ciru; 109.5 vs
+  95.9 on AMD's INT4 pack); MTP is ~15% faster on 30k+ document summaries.
+- MTP depth 2 is the acceptance sweet spot (0.89 / 0.68 / 0.48-0.51 at
+  depth 1/2/3); depth 3-4 regress when experts spill.
+- Prefill champions live in the fat Q8_0/Q4_K layouts on Loom (4,043 HTTP,
+  4,357 in-process here); Ciru-class cards prefill 3.8-3.9k; llama.cpp
+  0.5-1.1k.
+- Engine spread dwarfs quant spread: the same 3090 ran llama.cpp 109.6 →
+  FreeToken 198; a 5090 laptop ran 157.3 → Strata 265 → Basalt NVFP4 344.
+- Elsewhere: MI355X 673/user (TokenSpeed MXFP4), DGX Spark 149.2 (Hibana
+  3-bit GPTQ experts + DFlash2), RTX Spark 208-213 solo (Emerald).
+
+### Reading for this host
+
+No published card combines 3-bit-class fidelity with >196 decode on this
+chip; the two peaks remain split (UD/Loom prefill 4.2-4.4k, Ciru/id24
+pooled 167.5-183.23). The repack thesis — GSQ IQ3_XXS values (99.6%
+fidelity, 25.2 GiB) at id24/Loom speed — is the unclaimed slot, and the
+online quality anchors (4-bit ≈ BF16 − 0.3 pp, IQ3_XXS ≈ 99.6%) say the
+quality side of that trade is already proven.

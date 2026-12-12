@@ -53,6 +53,11 @@ As of December 8, 2026.
 | One Q6_K head launch per 16–32 verification rows instead of one per 8 (bit-identical) | Rejected: C8 DFlash2 248 -> 243 tok/s; past eight inputs the head is bound by input loads |
 | PLE key/value projected once per batch instead of per session (SmallGemm grouped path, also with whole-step loads) | Rejected: C8 DFlash2 244 -> 239 tok/s |
 | Chunked WY Gated DeltaNet prefill (32-token chunks, F16 WMMA for K S, Q S and the state update, F32 triangular solves) | Rejected: pp8192 3710 -> 3228; outputs off by 2% of RMS (sequential 1e-5) |
+| Wide prefill chunk 14,208 -> 32,640 rows (GSQ-RCO IQ3_XXS, Linux gfx1151): any in-context prompt prefills in one pass | Rejected: an 18,636-row single pass took 6.01 s against 6.02 s for the 14,336+4,307 pair, 4,727- and 9,377-row prompts trended 2-3% down with the wider ring, and the transient row buffers grew 4.6 -> 10.5 GiB. Prefill cost is linear in rows; chunk boundaries are free. |
+| Row-split prefill Gated DeltaNet scan (half-head rows per block: 64 blocks of 256 threads, `kGdnRows` 2 -> 1, raw rows handed to `GdnEpilogueKernel`) | Rejected: pp2048 3289 -> 3104 and pp8192 3283 -> 3110 (-5.5%). All five greedy captures and the validate-prefill rmse (0.533426, cosine 0.994784) are identical to the fused kernel, so the split is exact; it just loses. Halving the state rows per lane costs more instruction-level parallelism than 64 blocks on 40 CUs recover, and the raw round-trip adds the traffic the fused epilogue never pays. |
+| GPU perf-level HIGH vs AUTO, four alternating bench pairs (GSQ-RCO IQ3_XXS served DFlash2, 6x256 greedy tokens) | Rejected: medians 145.3 against 144.8 pooled tok/s and the last two pairs overlapped (145.01/145.83 HIGH vs 145.21/146.34 AUTO); clocks already boost to ~2.6 GHz under load. |
+| `#pragma unroll` on the MoE vec-dot kb-loop, `__ldg` on the IQ3_S grid-table loads, `__launch_bounds__` minBlocks 2 (AR decode) | Rejected: 66.58 / 66.60 / 66.56 against 66.55 pooled tok/s, greedy output byte-identical in all three; the compiler already pipelines and readonly-caches these. |
+| Native Q8_0 DFlash2 drafter (loader whitelist, `Impl::Gemv` dispatch for types 8/12/14, `k_gemv_q8_0`, Q8_0 selector-codebook dequant) | Retained: the Ciru v6.0 Q8_0 drafter loads and serves; pooled 143.8 against 143.4 for the Q4_K_M drafter, drafts bit-identical where checked. The silent `Impl::Gemv` skip (garbage activations, invalid top-k ids) was the Q8_0 crash. |
 
 UD-Q8_K_XL, December 5, 2026 (pp at 2,048 tokens unless noted, tg128 AR;
 intermediate runs on `main` `1f7792ba`, before the rebase that BENCHMARKS.md
@@ -74,3 +79,12 @@ reports):
 | Built-in BF16 MTP block (routed experts re-encoded as Q8_0) | MTP tg 46.0; 58 of 96 drafts kept |
 | HC up as F16 rows instead of main's Q8_0 re-encoding (#1631), on `main` `b06368af` | Rejected: tg 34.6 -> 32.0, pp2048 2803 -> 2766, MTP tg 42.7 -> 45.6; mean KL against the F32 oracle over 64 rows of a 581-token prompt 0.0435 -> 0.0380 |
 | Q8 MTP cost audit (`--cost-audit 1`) | C1 widths 1–8: 34.1, 41.1, 47.5, 54.4, 61.6, 69.5, 71.3, 87.6 ms; same ratios as the shared table, so Q8 keeps it |
+
+NPU gate and the GDN row split, December 10, 2026 (design:
+`docs/internal/design/qwen4-npu/RFC.md`):
+
+| Change | Outcome |
+| --- | --- |
+| `npu_device_test` bench mode + `npu_gpu_visibility.hip` probe | Q8Gemm jobs floor at ~140 µs (router 256x2048 = 0.142 ms); a 538 MB head job streams 45 GB/s; 24 batched expert jobs 13.8 GB/s. A HIP kernel faults on a mapped `xrt::bo`; copy engines move rows at 14 (bo→gpu) / 28 (gpu→bo) GB/s |
+| NPU as a decode/prefill speed lever for qwen4 | Rejected by measurement: the fused-interpreter prior is 63 GB/s (qwen3dec) against the GPU's 124–211; a token is 1.6–3.1 GB ⇒ ~20–40 tok/s AR vs 79.46; row bounce pays 14–28 GB/s |
+| Row-split the GDN prefill scan (`GUFO_GDN_ROW_GROUPS=2`: 2 blocks/head, raw rows + `GdnPrefillEpilogueKernel`) | Rejected: pp2048 3177–3181 vs 3282–3300 fused (alternating runs); scan region 2.04 → 2.87 ms/layer — 2× window re-staging and no extra concurrent residency; the 5%-of-peak spread is not CU-count-bound. Fused route stays the default |
