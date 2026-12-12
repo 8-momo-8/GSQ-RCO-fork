@@ -950,8 +950,11 @@ bool Executor::ForwardPair(Session& session,
       return false;
     }
   }
-  if (n_logits > 0 && logits != nullptr &&
-      !Check(hipStreamSynchronize(stream_), "two-bank logits", error_msg)) {
+  // This path runs outside Run(), whose synchronize=true joins every queued
+  // pass. It must join here too, not only for the logits: the caller reads
+  // the checkpoints' asynchronously downloaded rows, and the next Forward
+  // reuses the pinned token and control staging this pass still reads.
+  if (!Check(hipStreamSynchronize(stream_), "two-bank pass", error_msg)) {
     return false;
   }
   return true;
