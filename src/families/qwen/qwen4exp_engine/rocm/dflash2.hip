@@ -1219,6 +1219,53 @@ __global__ void __launch_bounds__(NW * 32)
   reduce_store<NW, NTILES, MAX_I>(acc, set.y[mi], set.m[mi], r0, nrows);
 }
 
+// Q8_0 (34 bytes per 32 values: F16 d, then the 32 int8 values): the stored
+// int8 are the WMMA operands unchanged, so a block's two 16-value halves are
+// one chained pair of WMMAs and the only scale is d (the activations carry
+// their own per-block scale). Same row tiles, waves, reduction and rounding as
+// the K-quant kernels, so a drafter whose fc/selector/k/v tensors are Q8_0
+// (Ciru MASTERCLASS v6.0) loads and runs beside the Q4_K_M recipe.
+template<int NW, int NTILES, int MAX_I>
+__global__ void __launch_bounds__(NW * 32)
+    k_gemv_q8_0(Q4kSet set, int K, const v4i* __restrict__ qa,
+                const float* __restrict__ qs, int nrows) {
+  const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int c16 = lane & 15, half = lane >> 4;
+  int by = blockIdx.x, mi = 0;
+  while (mi + 1 < set.n && by >= set.blocks[mi])
+    by -= set.blocks[mi++];
+  const int r0 = by * 16;
+  const int nb = K / 32;
+  const uint8_t* __restrict__ Wrow = set.w[mi] + (size_t)(r0 + c16) * nb * 34;
+  float acc[NTILES][MAX_I];
+#pragma unroll
+  for (int t = 0; t < NTILES; ++t)
+#pragma unroll
+    for (int i = 0; i < MAX_I; ++i)
+      acc[t][i] = 0.f;
+  const v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int b = wave; b < nb; b += NW) {
+    const uint8_t* blk = Wrow + (size_t)b * 34;
+    const float d = __half2float(*(const __half*)blk);
+    const v4i w0 = *(const v4i_a2*)(blk + 2);
+    const v4i w1 = *(const v4i_a2*)(blk + 18);
+#pragma unroll
+    for (int t = 0; t < NTILES; ++t) {
+      const size_t tb = (size_t)t * nb + b;
+      const v8i c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+          true, qa[tb * 32 + c16], true, w0, z, false);
+      const v8i c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+          true, qa[tb * 32 + c16 + 16], true, w1, z, false);
+      float sa[MAX_I];
+      row_vals<MAX_I>(qs, tb, half, sa);
+#pragma unroll
+      for (int i = 0; i < MAX_I; ++i)
+        acc[t][i] += d * sa[i] * ((float)c0[i] + (float)c1[i]);
+    }
+  }
+  reduce_store<NW, NTILES, MAX_I>(acc, set.y[mi], set.m[mi], r0, nrows);
+}
+
 // Q2_K (84 bytes per 256 values: 16 scale bytes (4-bit scale | 4-bit min << 4)
 // per 16 values, 64 bytes of 2-bit values, F16 d, F16 dmin): value
 // 128n + 32j + l (n < 2, j < 4, l < 32) is bits 2j of byte 32n + l, group
@@ -1713,7 +1760,13 @@ __global__ void __launch_bounds__(256)
                  const int* __restrict__ ids, float* out) {
   const int i = blockIdx.x, t = threadIdx.x;
   float y;
-  if (type == 12) {  // Q4_K: d, dmin, scales[12], qs[128]
+  if (type == 8) {  // Q8_0: per 32 values, F16 d then 32 int8
+    const uint8_t* b = w + (size_t)ids[i] * 272;  // 8 blocks of 34 bytes
+    const int blk = t / 32;
+    const float d = __half2float(*(const __half*)(b + 34 * blk));
+    const int8_t* q = (const int8_t*)(b + 34 * blk + 2);
+    y = d * (float)q[t % 32];
+  } else if (type == 12) {  // Q4_K: d, dmin, scales[12], qs[128]
     const uint8_t* b = w + (size_t)ids[i] * 144;
     const float d = __half2float(*(const __half*)b);
     const float dm = __half2float(*(const __half*)(b + 2));
@@ -1760,7 +1813,7 @@ __global__ void __launch_bounds__(256)
 }
 void DequantRows256(hipStream_t s, int type, const void* w, const int* ids,
                     int n, float* out) {
-  if (type != 12 && type != 14)
+  if (type != 8 && type != 12 && type != 14)
     throw std::runtime_error("dflash2: codebook type");
   if (n <= 0)
     return;
@@ -1987,7 +2040,7 @@ void GemvK(hipStream_t s, int type, int n, const void* const* w, const int* m,
            int k, const _Float16* x, float* const* y, int nrows, void* qa,
            float* qs, float* xs, float* xs16, bool quantized,
            bool row_invariant) {
-  if (type != 10 && type != 12 && type != 14)
+  if (type != 8 && type != 10 && type != 12 && type != 14)
     throw std::runtime_error("dflash2: k-quant gemv type");
   if (nrows < 1 || nrows > 64 || k % 256 != 0 || n < 1 || n > kMaxGemvMats)
     throw std::runtime_error("dflash2: k-quant gemv shape");
@@ -2016,6 +2069,13 @@ void GemvK(hipStream_t s, int type, int n, const void* const* w, const int* m,
   // waves with 3 or 4 units: 448 -> 392 us) and 2 beyond (56 rows: 1947 ->
   // 1589 us).
   constexpr int NW = 8, Q2NW = 4, Q2NWB = 2, NW4 = 8, NW4B = 4, NW6 = 4;
+  if (type == 8) {  // Q8_0: int8 rows, one scale per 32 values
+    LaunchRows<NW6>(nrows, [&]<int W, int T, int I>() {
+      k_gemv_q8_0<W, T, I><<<blocks, W * 32, 0, s>>>(set, k, qap, qs, nrows);
+    });
+    Chk("q8_0 gemv");
+    return;
+  }
   if (type == 10) {  // Q2_K
     // up to 8 rows: two weight tiles per block (activation loads serve both;
     // more tiles cost registers)
