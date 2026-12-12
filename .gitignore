@@ -119,5 +119,11 @@ tests/quality/compsec.json
 # rocprofv3 counter dumps
 .rocprofv3/
 
+# NPU design artifacts under tools/npu: compiled programs and generated
+# instruction streams are reproducible from the committed generators
+# (n32_core_placed.py, mm_bfp_mixed*.cc, gen_insts.sh), so keep them out.
+tools/npu/**/*.xclbin
+tools/npu/**/insts_*.txt
+
 # Claude Code local settings
 .claude/settings.local.json
