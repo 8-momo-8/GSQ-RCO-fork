@@ -172,13 +172,17 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   `hc_normalize_invrms_wide`, `flash_next_prefetch`,
   `dflash_warm_plan`, `dflash_warm_gather`, `dflash_ring_kv_store`
   (5 layer wrappers), `dflash_prepare_blocks`, `dflash_extract_masked`,
-  `flash_next_map_tokens`. Converted but blocked by XDNA/058 tile-program
-  code size (>16384 B): `dflash_rmsnorm_bf16/f32`, `dflash_embed_q8`,
-  `flash_next_embedding_q8_0` (final asm unrolls 64-trip inner loops;
-  runtime-count bounds, blocked loops, `unroll(1)`, div-trick bounds and
-  func outlining all failed to shrink them — needs a scheduler-level
-  fix or strand splitting). `dflash_qk_prep`/`dflash_conv` conversions
-  exist but still carry XDNA/051 strand-assignment/DMA-queue errors.
+  `flash_next_map_tokens`, `flash_next_select_output_rows`,
+  `flash_next_ple_cache_begin`, `flash_next_mtp_compact`,
+  `flash_next_ple_publish_history` (+_commit), `flash_next_capture_ids`.
+  Converted but blocked by XDNA/058 tile-program code size (>16384 B):
+  `dflash_rmsnorm_bf16/f32`, `dflash_embed_q8`,
+  `flash_next_embedding_q8_0`, `gdn_gate` (final asm unrolls 64-trip
+  inner loops; runtime-count bounds, blocked loops, `unroll(1)`,
+  div-trick bounds and func outlining all failed to shrink them — needs
+  a scheduler-level fix or strand splitting). `dflash_qk_prep`/
+  `dflash_conv`/`flash_next_prepare_q8_channels` conversions exist but
+  still carry XDNA/051 strand-assignment/DMA-queue errors.
   Rules learned: runtime counts must be loaded from a streamed header
   record (entry loads are illegal; DMA strand loads its own slot);
   each instruction-executing strand needs its own tile and the channel
@@ -186,11 +190,17 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   rows 2/3/4); one FIFO has one consumer engine (split header channels
   per consumer); DMA copy offsets need `index.assume` range proofs on
   every loaded index; constant-bound DMA loops need 64-record blocking
-  (descriptor exhaustion above that). Census now: ~147 unique failing
-  locations (footprint ~107, tile-SRAM ~20, strand-assignment ~8, plus
-  the 058/TYPE tails above). Remaining: GEMM/decode families
-  (g4g3_vperm_tier, q8_decode, experts/projections), GDN/QSA/PLE/lookup
-  control kernels, dual-target definitions, then GPU-serve verification
+  (descriptor exhaustion above that); native DMA destinations must be
+  channel records (plain workgroup buffers fail transport), and compute
+  tiles have only 16 locks — keep channel count ≤ ~6 per pipeline and
+  move gathers into the DMA strand; `vector.divf`/`vector.expf` are
+  illegal on aie2p (`vector.divf<arcp>` has no low contract, use
+  per-lane `scalar.divf<arcp>`; `vector.exp2f<afn>` with ×log2(e) is
+  the legal exp path). Census now: ~144 unique failing locations
+  (footprint ~105, tile-SRAM ~20, strand-assignment ~8, plus the 058
+  tails above). Remaining: GEMM/decode families (g4g3_vperm_tier,
+  q8_decode, experts/projections), GDN/QSA/PLE/lookup control kernels,
+  head sampling, dual-target definitions, then GPU-serve verification
   before any merge to master. The pass-1/2 scalar specializations are
   maxima-based and semantically wrong wherever the original argument
   varied per site (e.g. tap_slot, heads, conv branch) — each converted
