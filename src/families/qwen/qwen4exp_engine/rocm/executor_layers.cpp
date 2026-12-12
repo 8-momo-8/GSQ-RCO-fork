@@ -122,8 +122,8 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
         n_tokens <= options_.max_batch && up.cols == npu->k() &&
         up.rows <= npu->n() && gate.cols == up.cols && gate.rows == up.rows &&
         DenseF16Route(*down, n_tokens) &&
-        PlanNpuGroups(*model_, *npu, n_tokens, options_.max_batch,
-                      npu_a_.size(), &shexp_plan)) {
+        PlanNpuGroups(*model_, *npu, n_tokens, scratch_rows_, npu_a_.size(),
+                      &shexp_plan)) {
       PrepareHalfInput(x, n_tokens, up.cols);
       const std::uint32_t group_tokens = npu->tokens();
       ZeroNpuPadding(s_.x_half, shexp_plan, group_tokens, n_tokens, up.cols,
@@ -1330,7 +1330,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       NpuGroupPlan z_plan;
       bool npu_z = npu != nullptr && npu->Healthy() && !npu_a_.empty() &&
                    !l.npu_z.empty() && l.ssm_in.cols == npu->k() &&
-                   PlanNpuGroups(*model_, *npu, n_tokens, options_.max_batch,
+                   PlanNpuGroups(*model_, *npu, n_tokens, scratch_rows_,
                                  npu_a_.size(), &z_plan);
       if (!whole_done && npu_z) {
         static bool z_log_done = false;

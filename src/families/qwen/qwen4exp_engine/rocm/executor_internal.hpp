@@ -514,10 +514,15 @@ inline bool PlanNpuGroups(const DeviceModel& model, const NpuGemm& npu,
       return false;
     }
     plan->last_program = model.NpuProgramFor(plan->last_rows, &plan->last_run);
-    if (plan->last_program < 0 ||
-        plan->full * group + plan->last_run > capacity_rows) {
+    if (plan->last_program < 0) {
       return false;
     }
+  }
+  // The plan's last run may pad past `n`; keep its rows inside the activation
+  // staging. Exact multiples have no partial run and still need this bound
+  // (last_run is zero, so the check is `n > capacity_rows`).
+  if (plan->full * group + plan->last_run > capacity_rows) {
+    return false;
   }
   return true;
 }
