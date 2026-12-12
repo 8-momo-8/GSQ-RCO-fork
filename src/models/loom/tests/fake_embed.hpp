@@ -33,6 +33,9 @@ struct State {
   Script script;
   std::vector<Epoch> epochs;
   bool declares_logits{true};
+  // The options the runner passed to loom_text_embed_open_ex.
+  std::string preset;
+  std::string device_uri;
   // Verified tokens per step of the package's drafter; 0 without one.
   std::uint32_t draft_depth{0};
   // What the fake chat program renders for the placeholder tool call.

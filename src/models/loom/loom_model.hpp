@@ -146,7 +146,8 @@ public:
     else
       Warn(std::string("cannot read the GPU from the Loom driver (") +
            gpu_error + ")");
-    package_ = package::Resolve(path, overrides, gpu, kRuntimeSdk);
+    package_ = package::Resolve(path, overrides, gpu, kRuntimeSdk,
+                                PresetFromEnvironment());
     const std::string preset = package_.preset;
     if (!package_.note.empty())
       std::fprintf(stderr, "loom: %s\n", package_.note.c_str());
@@ -322,6 +323,13 @@ private:
     std::ifstream in(*manifest, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)), {});
     return text.find("\"llm.logits\"") != std::string::npos;
+  }
+
+  // GUFO_LOOM_PRESET names the package preset to serve, for a device whose
+  // GPU-chosen preset does not fit (an xdna run); empty keeps the GPU choice.
+  static std::string PresetFromEnvironment() {
+    const char* preset = std::getenv("GUFO_LOOM_PRESET");
+    return preset != nullptr ? preset : "";
   }
 };
 

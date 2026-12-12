@@ -85,6 +85,8 @@ int loom_text_embed_open_ex(const loom_text_embed_options_ex_t* o,
   auto* e = new loom_text_embed_t;
   e->rows.resize(o->base.rows ? o->base.rows : 4);
   e->logits = o->logits != 0 && fake::state().declares_logits;
+  fake::state().preset = o->base.preset ? o->base.preset : "";
+  fake::state().device_uri = o->base.device_uri ? o->base.device_uri : "";
   *out = e;
   return 0;
 }

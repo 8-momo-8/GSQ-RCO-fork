@@ -49,6 +49,34 @@ struct Gpu {
   std::uint64_t memory_bytes = 0;
 };
 
+// The names of a card's presets, in card order, for errors and notes.
+inline std::string PresetNames(const json::Value& card) {
+  std::string names;
+  if (const auto* presets = card.find("presets");
+      presets != nullptr && presets->is_object()) {
+    for (const auto& [name, value] : presets->members())
+      names += (names.empty() ? "" : ", ") + name;
+  }
+  return names;
+}
+
+// A preset the caller named (`GUFO_LOOM_PRESET`): the package must publish it.
+// Choosing by GPU cannot describe an NPU (xdna) run, whose kernels and state
+// budget are the named preset's.
+inline std::string NamedPreset(const json::Value& card, std::string_view name) {
+  const auto* presets = card.find("presets");
+  if (presets == nullptr || !presets->is_object())
+    throw std::runtime_error(
+        "loom: this package has no presets, so it cannot "
+        "serve the named preset '" +
+        std::string(name) + "'");
+  if (presets->find(std::string(name)) == nullptr)
+    throw std::runtime_error("loom: this package has no preset '" +
+                             std::string(name) +
+                             "' (presets: " + PresetNames(card) + ")");
+  return std::string(name);
+}
+
 // The preset to serve: the card's only one, or the one loom-fun cards publish
 // for this GPU: `chat` for Strix Halo (gfx1151), `chat-gfx1150` or
 // `chat-gfx1152` (else `chat`) for those APUs, `chat-r9700` for a gfx1201 with
@@ -64,9 +92,7 @@ inline std::string ChoosePreset(const json::Value& card, const Gpu& gpu,
   auto has = [&](std::string_view name) {
     return presets->find(std::string(name)) != nullptr;
   };
-  std::string names;
-  for (const auto& [name, value] : presets->members())
-    names += (names.empty() ? "" : ", ") + name;
+  const std::string names = PresetNames(card);
   const std::string gpu_name = gpu.target.empty() ? "unknown GPU" : gpu.target;
   std::vector<std::string> wanted;
   if (gpu.target == "gfx1151")
@@ -404,14 +430,21 @@ struct Override {
 
 inline Resolved Resolve(const std::string& path,
                         const std::map<std::string, Override>& overrides,
-                        const Gpu& gpu, std::string_view runtime_sdk = {}) {
+                        const Gpu& gpu, std::string_view runtime_sdk = {},
+                        std::string_view requested_preset = {}) {
   Resolved resolved;
   resolved.load_path = path;
   const fs::path root =
       fs::is_directory(path) ? fs::path(path) : fs::path(path).parent_path();
   CheckSdk(root, runtime_sdk);
   const auto card = json::parse(ReadText(root / "model.json"));
-  resolved.preset = ChoosePreset(card, gpu, &resolved.note, &resolved.warning);
+  if (!requested_preset.empty()) {
+    resolved.preset = NamedPreset(card, requested_preset);
+    resolved.note = "preset " + resolved.preset + " (named)";
+  } else {
+    resolved.preset =
+        ChoosePreset(card, gpu, &resolved.note, &resolved.warning);
+  }
   std::vector<std::pair<std::string, fs::path>> links;
   std::vector<std::string> missing;
   std::error_code error;

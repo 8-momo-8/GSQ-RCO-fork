@@ -125,6 +125,57 @@ void TestFingerprint() {
   fs::remove_all(root);
 }
 
+// A preset named by the caller selects that preset's variant: its parameter
+// files, not the GPU preset's (the Ciru card's NPU-sized presets use another
+// drafter than `chat`).
+void TestNamedPreset() {
+  const char* card = R"({
+  "schema_version": 1,
+  "programs": {},
+  "services": {"chat": {"kind": "text"}},
+  "variants": {
+    "df": {"services": {"chat": {"parameters": {"draft": {"files": [
+      {"path": "parameter/df.gguf"}]}}}}},
+    "mtp": {"services": {"chat": {"parameters": {"draft": {"files": [
+      {"path": "parameter/mtp.gguf"}]}}}}}},
+  "presets": {"chat": {"service": "chat", "variant": "df"},
+              "he-fast-c32": {"service": "chat", "variant": "mtp"}}
+})";
+  const auto root = TempDir();
+  Write(root / "model.json", card);
+  Write(root / "parameter" / "df.gguf", "df");
+  // The named preset's variant supplies the files: `df.gguf` alone is not it.
+  std::string message;
+  try {
+    package::Resolve(root.string(), {}, {"gfx1151", 128ull << 30}, {},
+                     "he-fast-c32");
+  } catch (const std::exception& error) {
+    message = error.what();
+  }
+  CHECK(message.find("parameter/mtp.gguf") != std::string::npos,
+        "the named preset selects its own variant's files");
+  Write(root / "parameter" / "mtp.gguf", "mtp");
+  const auto resolved = package::Resolve(
+      root.string(), {}, {"gfx1151", 128ull << 30}, {}, "he-fast-c32");
+  CHECK(resolved.preset == "he-fast-c32", "the named preset is served");
+  CHECK(resolved.note.find("he-fast-c32") != std::string::npos,
+        "the load note names the preset");
+  const auto gpu =
+      package::Resolve(root.string(), {}, {"gfx1151", 128ull << 30});
+  CHECK(gpu.preset == "chat", "without a name the GPU preset stays");
+  message.clear();
+  try {
+    package::Resolve(root.string(), {}, {"gfx1151", 128ull << 30}, {},
+                     "missing");
+  } catch (const std::exception& error) {
+    message = error.what();
+  }
+  CHECK(message.find("no preset 'missing'") != std::string::npos &&
+            message.find("he-fast-c32") != std::string::npos,
+        "an unknown named preset is refused with the published names");
+  fs::remove_all(root);
+}
+
 void TestInstalledLayout() {
   // The repository files, with each origin's files at their repository paths.
   const auto root = TempDir();
@@ -436,6 +487,7 @@ int main() {
   // leftovers check counts this run's directories only.
   TestPresets();
   TestFingerprint();
+  TestNamedPreset();
   TestInstalledLayout();
   TestFetchedLayout();
   TestGroupOverrides();

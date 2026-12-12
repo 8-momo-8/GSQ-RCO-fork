@@ -7,6 +7,7 @@
 
 #include "../loom_runner.cpp"  // the runner's types live in an anonymous namespace
 #include "fake_embed.hpp"
+#include "src/platform/os/env.hpp"
 
 using namespace gufo;
 using namespace gufo::loom;
@@ -1004,8 +1005,56 @@ void TestSpeculativeNeedsDrafter() {
   std::filesystem::remove_all(dir);
 }
 
+// GUFO_LOOM_DEVICE_URI and GUFO_LOOM_PRESET reach Loom's open options, and a
+// preset the card does not publish is refused before Loom starts.
+void TestEnvironmentDeviceAndPreset() {
+  std::cerr << "environment: device URI and named preset reach Loom\n";
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      ("loom_env_test_" + std::to_string(gufo::platform::ProcessId()));
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "model.json")
+      << R"({"schema_version":1,"programs":{},"services":{"chat":{"kind":"text"}},)"
+         R"("variants":{"v":{"services":{"chat":{}}}},)"
+         R"("presets":{"chat":{"variant":"v"},"vision-dflash-256k":{"variant":"v"}}})";
+  CHECK(gufo::platform::SetEnv("GUFO_LOOM_PRESET", "vision-dflash-256k"),
+        "the preset variable is set");
+  CHECK(gufo::platform::SetEnv("GUFO_LOOM_DEVICE_URI", "xdna://0"),
+        "the device variable is set");
+  fake::reset();
+  ext::TextRunnerOptions options;
+  options.model_path = dir.string();
+  auto model = std::make_shared<LoomModel>(options);
+  CHECK(fake::state().preset == "vision-dflash-256k",
+        "the named preset is passed to Loom");
+  CHECK(fake::state().device_uri == "xdna://0",
+        "the device URI is passed to Loom");
+  gufo::platform::UnsetEnv("GUFO_LOOM_PRESET");
+  gufo::platform::UnsetEnv("GUFO_LOOM_DEVICE_URI");
+  fake::reset();
+  auto defaults = std::make_shared<LoomModel>(options);
+  CHECK(fake::state().preset == "chat" && fake::state().device_uri.empty(),
+        "without the variables Loom gets the GPU preset and its own device");
+  std::string error;
+  gufo::platform::SetEnv("GUFO_LOOM_PRESET", "missing");
+  fake::reset();
+  bool refused = false;
+  try {
+    (void)std::make_shared<LoomModel>(options);
+  } catch (const std::exception& exception) {
+    error = exception.what();
+    refused = error.find("no preset 'missing'") != std::string::npos &&
+              error.find("vision-dflash-256k") != std::string::npos;
+  }
+  CHECK(refused, error);
+  gufo::platform::UnsetEnv("GUFO_LOOM_PRESET");
+  fake::reset();
+  std::filesystem::remove_all(dir);
+}
+
 int main() {
   TestDevicePathUnchanged();
+  TestEnvironmentDeviceAndPreset();
   TestSpeculativeNeedsDrafter();
   TestLogprobs();
   TestRepetitionPenalty();
