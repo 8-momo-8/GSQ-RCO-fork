@@ -143,12 +143,24 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   2. `1992dfe`: kernel configuration arguments stripped (317 kernels:
      index→32768 / i1→true constants, decls param-free, launch brackets
      dropped with type lists fixed). Clears `XDNA/051` config-args.
-  Next blockers (realization): buffer-only invocation arguments (scalar
-  launch args must specialize), statically bounded typed-view footprints,
-  and tile-SRAM staging limits — most kernels need streaming
-  (pipeline-strand/channel) rewrites rather than whole-buffer staging,
-  plus template bodies rewritten without workgroup intrinsics as plain
-  loops, then dual-target definitions so one tree serves GPU+NPU.
+  3. `ce522c8`: kernel exports stripped and the last offset config params
+     specialized. `57928f4`: scalar launch arguments specialized across
+     163 kernels (assume-range maxima; decls and launch sites updated).
+  Census after these (2026-12-12, same harness): 677 diagnostics —
+  buffer-only **0** (was 402), exports 0, config args 0; remaining are
+  structural: statically bounded footprints 490, tile-SRAM staging 155,
+  observable-access 8, non-atomic 5, root-refinements 5, XDNA/037 14,
+  plus one new NOT_FOUND ("kernel decision 0 has no matching provider")
+  introduced by the signature transforms — bisected to the
+  projection_qkv/q8_decode/q8_projection files by elimination; fix
+  during the rewrite below. The footprint/tile classes have no
+  mechanical fix: realization stages whole bindings into 64KB of tile
+  SRAM and rejects views at dynamic offsets, while Ciru kernels loop
+  over runtime token/span counts with scattered stores. Every failing
+  template needs a streaming pipeline rewrite (DMA strand + compute
+  strand + channels, tile-sized views), then dual-target definitions
+  so one tree serves GPU+NPU. That is the remaining multi-day kernel
+  project; all preparation classes are now clear and committed.
   Warning: oversized constant grids (e.g. 32768) break GPU range proofs
   (SUBRANGE) — the (1,1,1) form is compile-safe but GPU-slow; do not
   restart the :8089 service from the npu-wip tree.
