@@ -471,6 +471,13 @@ bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
   if (n_logits > n_tokens || n_logits > options_.max_logit_rows) {
     return false;
   }
+  // Every bank prefetches the layer after its prefix (ForwardPair starts at
+  // first_last); a PLE layer at the trunk's end leaves no layer to prepare.
+  const std::uint32_t first_last =
+      c.ple_layer >= 0 ? static_cast<std::uint32_t>(c.ple_layer) + 1 : 1;
+  if (first_last >= c.num_layers) {
+    return false;
+  }
   const std::uint32_t groups = n_tokens / group_tokens;
   std::uint32_t a_groups = (groups + 1) / 2;
   if (n_tokens % 8192 == 0) {
