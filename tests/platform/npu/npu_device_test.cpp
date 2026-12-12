@@ -1,11 +1,18 @@
 // On-device check of the NPU runtime: Q8_0 products through gufo::npu::Q8Gemm
 // (the q8gemm design compiled at build time) against a double reference, one
 // call and one batch of shapes. Exits 77 (skipped) without a usable NPU.
+//
+//   npu_device_test <design dir>                 correctness (default shapes)
+//   npu_device_test <design dir> bench n k rows  one product: ms, TFLOPS,
+//                                                Q8_0 weight-stream GB/s
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "src/platform/npu/npu.hpp"
@@ -64,6 +71,48 @@ int Run(int argc, char** argv) {
   } catch (const npu::Error& e) {
     std::printf("SKIP: %s\n", e.what());
     return 77;
+  }
+  if (argc >= 6 && std::string(argv[2]) == "bench") {
+    // bench n k rows [calls]: the time of one product (or `calls` products in
+    // one batched Run, the way a block dispatch groups jobs), nothing else.
+    // The GB/s column is the Q8_0 weight stream the design must sustain.
+    const int n = std::atoi(argv[3]), k = std::atoi(argv[4]),
+              rows = std::atoi(argv[5]);
+    const int calls = argc >= 7 ? std::atoi(argv[6]) : 1;
+    std::mt19937 rng(7);
+    Matrix m = Random(n, k, rng);
+    std::vector<float> x(std::size_t(rows) * k * calls, 1.0f),
+        y(std::size_t(rows) * n * calls);
+    const std::size_t arena = std::max<std::size_t>(
+        160u << 20, std::size_t(n) * k * 34 / 32 + (1u << 24));
+    auto bench = npu::Q8Gemm::Open(device, argv[1], arena);
+    const int id = bench.Upload(m.n, m.k, m.codes, m.scales);
+    std::vector<npu::Q8Gemm::Call> cs;
+    for (int i = 0; i < calls; ++i)
+      cs.push_back({id, x.data() + std::size_t(rows) * k * i, rows,
+                    y.data() + std::size_t(rows) * n * i});
+    auto run = [&] {
+      if (calls == 1)
+        bench.Run(id, x.data(), rows, y.data());
+      else
+        bench.Run(cs);
+    };
+    for (int i = 0; i < 3; ++i)
+      run();
+    const int reps = 20;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < reps; ++i)
+      run();
+    const double s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+            .count() /
+        reps;
+    const double bytes = std::size_t(n) * k * 34.0 / 32.0 * calls;
+    std::printf(
+        "bench n %d k %d rows %d calls %d: %.3f ms, %.2f TFLOPS, %.1f GB/s\n",
+        n, k, rows, calls, s * 1e3, 2.0 * n * k * rows * calls / s / 1e12,
+        bytes / s / 1e9);
+    return 0;
   }
   auto gemm = npu::Q8Gemm::Open(device, argv[1], std::size_t(160) << 20);
   std::mt19937 rng(7);
