@@ -22,6 +22,10 @@ Reference implementation: `~/ai/gufolab/gufo-npu-ref` (Flash-Next engine).
 > relative RMS loss) and are not evidence for the native model. Native storage
 > support is the only accepted route.
 
+> Matched native-package GPU baseline (2026-12-12, `vision-dflash-256k`):
+> pp2048 3779.79 · pp8192 3757.95 · tg128 415.09 @2048 · 265.81 @8192 t/s.
+> The older 4072/252 note is from a different build/preset.
+
 \* GSQ two-bank is numerically wrong (bf8 weight-tile requantization of its
 IQ3-derived parts diverges over 40 layers) and is gated off in
 `CanForwardPair` via `DeviceModel::stacked_parts()`. Slice/whole are correct.
