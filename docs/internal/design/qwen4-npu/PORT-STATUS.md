@@ -167,14 +167,22 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   the decl to `pipeline.decl<kernel>`, keep `kernel.launch` sites
   (buffer-only run args; runtime scalars become wrapper clones or
   child-pipeline args). Converted and harness-clean: `dflash_tap_hc_mean`
-  (5 slot wrappers), `experts_combine`, `hc_combine`, `hc_normalize`,
-  `hc_combine_normalize` (+_wide clone), `hc_combine_invrms_wide`,
+  (5 slot wrappers), `g4_dense_dec`/`g4_dense_m16` (streaming GEMM, le4
+  math, 3 shape wrappers each: 8192x2048, 4096x2048, 2048x4096),
   `hc_normalize_invrms_wide`, `flash_next_prefetch`,
   `dflash_warm_plan`, `dflash_warm_gather`, `dflash_ring_kv_store`
   (5 layer wrappers), `dflash_prepare_blocks`, `dflash_extract_masked`,
   `flash_next_map_tokens`, `flash_next_select_output_rows`,
   `flash_next_ple_cache_begin`, `flash_next_mtp_compact`,
   `flash_next_ple_publish_history` (+_commit), `flash_next_capture_ids`.
+  Converted but with deeper blockers now exposed (strand layout fixed
+  2026-12-12: egress strand `[0,4]`, pool `[0,3]`): `experts_combine`
+  (compile-time blowup — standalone compile exceeds 10 min single-threaded;
+  full-program harness now times out at 1700 s), `hc_combine` and
+  `hc_combine_normalize` (+_wide) and `hc_combine_invrms_wide`
+  (`mr27_select` register allocation, peak 9–17 vs budget 1),
+  `hc_normalize` (XDNA/058 code size 68758 B), `dflash_warm_plan`
+  (DMA copy needs bounded native offsets at its input copy).
   Converted but blocked by XDNA/058 tile-program code size (>16384 B):
   `dflash_rmsnorm_bf16/f32`, `dflash_embed_q8`,
   `flash_next_embedding_q8_0`, `gdn_gate` (final asm unrolls 64-trip
@@ -196,12 +204,18 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   move gathers into the DMA strand; `vector.divf`/`vector.expf` are
   illegal on aie2p (`vector.divf<arcp>` has no low contract, use
   per-lane `scalar.divf<arcp>`; `vector.exp2f<afn>` with ×log2(e) is
-  the legal exp path). Census now: ~144 unique failing locations
-  (footprint ~105, tile-SRAM ~20, strand-assignment ~8, plus the 058
-  tails above). Remaining: GEMM/decode families (g4g3_vperm_tier,
-  q8_decode, experts/projections), GDN/QSA/PLE/lookup control kernels,
-  head sampling, dual-target definitions, then GPU-serve verification
-  before any merge to master. The pass-1/2 scalar specializations are
+  the legal exp path); pool usage counts `alloca` sizes, not slot views
+  (`hc_combine_normalize` overflowed by exactly its 32 B injection channel:
+  65568 > 65536 — shrink the allocation, not just the view). Fast
+  validation loop: per-kernel standalone `loom-compile --root=@<kernel>
+  --config=...` runs in seconds (parallelize across cores; the compiler
+  is single-threaded per invocation and the full-program harness is
+  dominated by the slowest kernel). Census at last full run: 142 unique
+  failing locations (footprint ~105, tile-SRAM ~20, plus the 058/register
+  tails above; strand-assignment class cleared). Remaining: GEMM/decode
+  families (g4g3_vperm_tier pack/MoE/head kernels, q8_decode, projections),
+  GDN/QSA/PLE/lookup control kernels, head sampling, dual-target
+  definitions, then GPU-serve verification before any merge to master. The pass-1/2 scalar specializations are
   maxima-based and semantically wrong wherever the original argument
   varied per site (e.g. tap_slot, heads, conv branch) — each converted
   kernel restores its true per-site values via wrappers; unconverted
