@@ -576,6 +576,9 @@ std::uint32_t NpuGemm::n() const noexcept {
 
 int NpuGemm::NewBuffer(std::size_t bytes, std::string* error) {
   Impl& i = *impl_;
+  // The keepalive thread may read `buffers` (NpuBo) while setup, or the lazy
+  // two-bank allocation, appends to it; hold the same mutex the readers use.
+  const std::lock_guard lock(i.mutex);
   void* host = nullptr;
   // Isolate mode wants ordinary cached pages on the CPU side; the GPU path is
   // flushed by kernel boundaries.
@@ -628,6 +631,8 @@ void NpuGemm::ReleaseBuffer(int id) {
 
 int NpuGemm::NewWeightBuffer(std::size_t bytes, std::string* error) {
   Impl& i = *impl_;
+  // Same append-vs-heartbeat race as NewBuffer.
+  const std::lock_guard lock(i.mutex);
   void* host = nullptr;
   if (hipHostMalloc(&host, bytes, hipHostMallocMapped) != hipSuccess) {
     if (error != nullptr) {
@@ -685,6 +690,9 @@ void NpuGemm::FinalizeWeights(int id) {
 }
 
 int NpuGemm::AddProgram(const std::string& insts, std::string* error) {
+  // Process() reads extra_programs under the mutex; setup appends to it
+  // while the keepalive may be launching the same kernel object.
+  const std::lock_guard lock(impl_->mutex);
   try {
     std::ifstream file(insts, std::ios::binary | std::ios::ate);
     if (!file) {
