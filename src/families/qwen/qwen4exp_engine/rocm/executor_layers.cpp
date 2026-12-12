@@ -120,7 +120,8 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
         npu->Healthy() && !npu_a_.empty() && layer->npu_shexp.size() == 2 &&
         MatrixRows(n_tokens) && n_tokens >= 1024 &&
         n_tokens <= options_.max_batch && up.cols == npu->k() &&
-        up.rows <= npu->n() && gate.cols == up.cols && gate.rows == up.rows &&
+        up.cols <= model_->max_half_cols() && up.rows <= npu->n() &&
+        gate.cols == up.cols && gate.rows == up.rows &&
         DenseF16Route(*down, n_tokens) &&
         PlanNpuGroups(*model_, *npu, n_tokens, scratch_rows_, npu_a_.size(),
                       &shexp_plan)) {
