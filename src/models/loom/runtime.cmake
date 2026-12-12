@@ -66,8 +66,12 @@ else()
     -DIREE_BUILD_TESTS=OFF
     -DIREE_ENABLE_WERROR_FLAG=OFF
     -DLIBHRX_BUILD=OFF
-    -DIREE_HAL_DRIVER_AMD_XDNA=OFF
+    -DIREE_HAL_DRIVER_AMD_XDNA=ON
+    # The AMD_NPU preset resolves the aie2p architecture (LOOM_ARCH_AIE2P is
+    # recomputed by the preset resolver, so selecting the preset is what
+    # actually enables the XDNA/xdna HAL target).
     -DLOOM_TARGET_ALL_AMD_GPU=ON
+    -DLOOM_TARGET_ALL_AMD_NPU=ON
     # Packages may ship C++ program sources (input format 'cxx').
     -DLOOM_IMPORT_CXX=ON
     -DIREE_CMAKE_TRY_FILE=${CMAKE_CURRENT_LIST_DIR}/embed/loom_text_embed.cmake)

@@ -44,6 +44,7 @@
 #include "loom/serve/service/text/schedule.h"
 #include "loom/serve/service/text/tool_calls.h"
 #include "loomc/target/amdgpu/iree_hal.h"
+#include "loomc/target/amd/xdna/iree_hal.h"
 #include "loomc/target/configured.h"
 #include "amdf/api.h"
 #include "amdf/gpu.h"
@@ -238,13 +239,14 @@ static iree_status_t loom_text_embed_open_devices(
     loom_text_embed_t* embed, const loom_text_embed_options_t* options,
     bool elastic) {
   loom_text_embed_raise_memlock();
-  static const loomc_iree_hal_target_provider_t* providers[1];
+  static const loomc_iree_hal_target_provider_t* providers[2];
   providers[0] = loomc_amdgpu_iree_hal_target_provider();
+  providers[1] = loomc_xdna_iree_hal_target_provider();
   static loom_runtime_compiler_options_t compiler_options;
   compiler_options = (loom_runtime_compiler_options_t){
       .target_environment_create = loomc_target_environment_create_configured,
       .target_providers = providers,
-      .target_provider_count = 1,
+      .target_provider_count = 2,
   };
   IREE_RETURN_IF_ERROR(loom_runtime_host_create(8, NULL, &compiler_options,
                                               embed->allocator, &embed->host));

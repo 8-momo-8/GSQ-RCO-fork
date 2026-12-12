@@ -169,6 +169,10 @@ public:
             std::max<std::size_t>(options.session_count, 1)),
         .checkpoints = kCheckpoints,
     };
+    // GUFO_LOOM_DEVICE_URI selects the NPU (xdna://0) or another Loom device;
+    // unset keeps the amdgpu default.
+    if (const char* uri = std::getenv("GUFO_LOOM_DEVICE_URI"))
+      embed_options.base.device_uri = uri;
     // Every row's full context, committed at load: Gufo admits requests per
     // session, so the pool never refuses one it admitted.
     embed_options.row_context =

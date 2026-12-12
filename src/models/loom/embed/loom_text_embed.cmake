@@ -25,6 +25,7 @@ target_link_libraries(loom_text_embed PRIVATE
   loom::service::finite::component
   loom::binding::c::target::configured
   loom::binding::c::target::amdgpu::iree_hal
+  loom::binding::c::target::amd::xdna::iree_hal
   # loom_text_embed_query_gpu asks the driver for the default GPU.
   amdf::amdf_static
 )
