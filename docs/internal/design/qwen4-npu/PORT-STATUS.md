@@ -1,6 +1,6 @@
 # NPU port status (GSQ-RCO-fork + Ciru/Loom)
 
-Last updated: 2026-12-11. Engine: `src/families/qwen/qwen4exp_engine/rocm/`
+Last updated: 2026-12-12. Engine: `src/families/qwen/qwen4exp_engine/rocm/`
 (GGUF models GSQ/UD) and `src/models/loom/` (Ciru MASTERCLASS package).
 Reference implementation: `~/ai/gufolab/gufo-npu-ref` (Flash-Next engine).
 
@@ -185,7 +185,18 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   `dflash_warm_gather` (standalone artifact only: cross-file func),
   `flash_next_map_tokens`, `flash_next_select_output_rows`,
   `flash_next_ple_cache_begin`, `flash_next_mtp_compact`,
-  `flash_next_ple_publish_history` (+_commit), `flash_next_capture_ids`.
+  `flash_next_ple_publish_history` (+_commit), `flash_next_capture_ids`,
+  `flash_next_prepare_q8_channels` (weights_prepare TB=2 block-pair
+  streaming pipeline, 4B DMA granularity), the `qsa_publish_tail` family
+  (6 wrappers: tail/tail_commit + coordinates text/mixed/remapped/commit),
+  `qsa_pool_prepare_blocks` (text clone; mixed/remapped below),
+  the `qsa_prepare_queries` family (6 wrappers over idx+main impls, in
+  text/mixed/remapped and w256 clones; mixed/remapped were clean first
+  and the text clones ran 122-138B over the 16KB code budget until DMA
+  precomputed rotary positions (bind slots 12..14) brought their
+  compute helpers to 14858/14874B, identical to mixed, passing
+  XDNA/058), and `qsa_index_dot_s128`/`s512`/`s8192` (BF16 per-stride
+  impls, scalar K-loop; dispatch chunking note below).
   Converted but still blocked: `g4_head_dec`/`g4_head_m32`/
   `g4_head_m32_short` (impl written; egress hits the 4 GiB native DMA
   offset bound — logits buffers exceed one DMA root, needs
@@ -194,9 +205,18 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   (ingress completion semaphore: compute strand self-ingests k/v rows;
   needs DMA-strand restructure), `dflash_prepare_blocks` (ingress
   completion semaphore on compute tile; needs channel-count reduction),
-  `flash_next_prepare_q8_channels` (34816 B record exceeds descriptor
-  transfer). Strand layout fixed 2026-12-12 throughout: egress strand
-  `[0,4]`, pool `[0,3]`.
+  `qsa_pool_prepare_blocks_mixed`/`_remapped` (DMA-in helper XDNA/058:
+  16868/17012 code bytes against a 16384-byte core, 484-628B over;
+  scheduler-unroll sensitive, revisit with a strand split). Authored
+  after census4 (below) and awaiting a complete census: the fourth
+  BF16 stride impl `qsa_index_dot_s2048` (same scalar-K template as
+  the clean s128/s512/s8192 impls, no separate clean log retained)
+  and dispatch column chunking in `program/qsa_attention.loom`, which
+  launches the per-stride `qsa_bf16_gemm_impl_s*` impls behind the
+  `qsa_index_dot_s128`/`s512`/`s2048`/`s8192` wrappers in 128-wide
+  column chunks (replacing `qsa_index_dot`/`qsa_index_dot_coal_dyn`/
+  `qsa_index_matrix`). Strand layout fixed 2026-12-12 throughout:
+  egress strand `[0,4]`, pool `[0,3]`.
   Rules learned: runtime counts must be loaded from a streamed header
   record (entry loads are illegal; DMA strand loads its own slot);
   each instruction-executing strand needs its own tile and the channel
@@ -226,15 +246,27 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   validation loop: per-kernel standalone `loom-compile --root=@<kernel>
   --config=...` runs in seconds (parallelize across cores; the compiler
   is single-threaded per invocation and the full-program harness is
-  dominated by the slowest kernel). Census at last full run: 112 unique
-  failing locations (down from 144 at session start; MoE dec/s4 and PLE
-  lookup converted since, head GEMMs still blocked as above; largest
-  remaining groups: qsa_indexer 12, hyperconnection unconverted 6,
-  qsa_score_fused 5, qwen4_shared_bf16_exact 5, dflash_selector 5,
-  dflash_ops structural 5). Remaining:
-  g4g3 MoE/head GEMMs, QSA family, unconverted hyperconnection/GDN/
-  lookup/PLE kernels, head sampling, dual-target definitions, then
-  GPU-serve verification before any merge to master. The pass-1/2 scalar specializations are
+  dominated by the slowest kernel). Census at last full run
+  (census4, 2026-12-12): 104 unique failing locations from 408
+  XDNA/051 diagnostics, one per kernel by nearest preceding def (down
+  from 112 in census3 and 144 at session start; largest file groups:
+  qsa_indexer.loom 12, hyperconnection.loom 6, then 5 each in
+  dflash_ops.loom, dflash_selector.loom, g4g3_vperm_tier.loom,
+  qsa_score_fused.loom and qwen4_shared_bf16_exact.loom). A later
+  full-program attempt (census5) produced no count: its output file
+  (249 bytes) stops at program open (rc=2, SYMBOL/002:
+  `@qwen38.packet_capacity` referenced but not defined,
+  qsa_indexer.loom:1790), so 104 remains the last complete count and
+  no delta from census4 is measured yet. The publish_tail,
+  pool_prepare-text, prepare_queries, weights_prepare and BF16
+  conversions above are standalone-verified kernels, not a new
+  full-program census. Remaining:
+  fix that SYMBOL/002 blocker and rerun a complete census, the
+  qsa_pool_prepare mixed/remapped clones above, g4g3 MoE/head GEMMs,
+  remaining QSA score/select/attention kernels, unconverted
+  hyperconnection/GDN/lookup/PLE kernels, head sampling, dual-target
+  definitions, then GPU-serve verification before any merge to
+  master. The pass-1/2 scalar specializations are
   maxima-based and semantically wrong wherever the original argument
   varied per site (e.g. tap_slot, heads, conv branch) — each converted
   kernel restores its true per-site values via wrappers; unconverted
