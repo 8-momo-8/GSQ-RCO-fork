@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <gufo/ext/experimental/device_lora.hpp>
 #include <gufo/ext/gguf_reader.hpp>
@@ -175,6 +176,13 @@ std::shared_ptr<Model> Model::Load(
     AssignError(error_msg, "weight source prefill chunk must be positive");
     return nullptr;
   }
+  m->two_bank_prefill_ = [] {
+    const auto enabled = [](const char* name) {
+      const char* value = std::getenv(name);
+      return value != nullptr && value[0] != '\0' && value[0] != '0';
+    };
+    return enabled("GUFO_TWO_BANK") && enabled("GUFO_NPU_WHOLE");
+  }();
   if (!m->source_->Open(model_path, options.mtp_model_path, error_msg)) {
     return nullptr;
   }
@@ -453,11 +461,21 @@ std::uint32_t Model::VocabSize() const noexcept {
 }
 
 std::uint32_t Model::PrefillCapacity() const noexcept {
-  return std::min(prefill_chunk_, options_.max_context);
+  // Two-bank prefill assembles 8192-token chunks (CanForwardPair); the
+  // scheduler's pass width follows this capacity, so widen the narrow chunk
+  // to that assembly or serve would only ever feed 4096-row passes and the
+  // pair path would never engage outside bench.
+  const std::uint32_t chunk =
+      two_bank_prefill_ ? std::max<std::uint32_t>(prefill_chunk_, 8192)
+                        : prefill_chunk_;
+  return std::min(chunk, options_.max_context);
 }
 
 std::uint32_t Model::PrefillThroughCapacity() const noexcept {
-  return std::min(prefill_chunk_ + kPrefillTailTokens, options_.max_context);
+  const std::uint32_t chunk =
+      two_bank_prefill_ ? std::max<std::uint32_t>(prefill_chunk_, 8192)
+                        : prefill_chunk_;
+  return std::min(chunk + kPrefillTailTokens, options_.max_context);
 }
 
 std::size_t Model::StepThrough(std::size_t remaining,

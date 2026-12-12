@@ -59,9 +59,12 @@ Three bugs were found and fixed in `executor_passes.cpp`/`executor.hpp`
    between bank A's prefetch submit and its consumption wait — a race
    the worker-thread XRT queue usually lost. Bank A now has private
    buffers (`npu_pair_*`), like bank B already had.
-Serve still never engages two-bank (prefill is chunked below the
-8192-token bank assembly), so bench `--validate-prefill` is the
-two-bank correctness evidence.
+Serve engages two-bank when `GUFO_TWO_BANK=1` and `GUFO_NPU_WHOLE=1`:
+the model's narrow prefill capacity widens to the 8192-token bank
+assembly (`Model::PrefillCapacity`), which is also the scheduler's pass
+width, so a serving chunk reaches `CanForwardPair`'s gate. Without the
+env pair, serve keeps the 4096-row narrow passes. Bench
+`--validate-prefill` remains the two-bank correctness evidence.
 † Ciru: XDNA provider + device plumbing built and verified in the release
 `.so`; its 30+ GPU wave-32 kernels do not lower to AIE2P yet (see below).
 
