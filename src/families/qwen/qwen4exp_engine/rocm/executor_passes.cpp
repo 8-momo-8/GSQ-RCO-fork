@@ -941,9 +941,18 @@ bool Executor::ForwardPair(Session& session,
     return true;
   };
 
-  // Prefixes (embedding, PLE, first layers) run plainly per bank.
-  if (!run(0, start_pos, nA, a_sparse, a_pool, 0, first_last, 0, false) ||
-      !run(1, b_start, nB, b_sparse, b_pool, 0, first_last, 0, false)) {
+  // Prefixes (embedding, PLE, first layers) run plainly per bank. Bank A's
+  // PLE layer must not start the next chunk's prefetch: its n-gram history
+  // still lacks bank B's tokens, so that read would target the wrong rows
+  // and always be discarded as stale. Bank B's PLE layer starts it after its
+  // PleFetch has advanced the history over the whole chunk.
+  const std::span<const std::int32_t> next_hint = prefetch_next_;
+  prefetch_next_ = {};
+  if (!run(0, start_pos, nA, a_sparse, a_pool, 0, first_last, 0, false)) {
+    return false;
+  }
+  prefetch_next_ = next_hint;
+  if (!run(1, b_start, nB, b_sparse, b_pool, 0, first_last, 0, false)) {
     return false;
   }
   if (!prefetch(0, first_last) || !prefetch(1, first_last)) {
