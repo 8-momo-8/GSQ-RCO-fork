@@ -1450,6 +1450,10 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     // slice of ssm_in (linear layers) and attn_qkv (attention layers), for
     // the GUFO_NPU_WHOLE=1 whole-projection path. C buffers are allocated
     // 12 per group, so at most 12 slices stage (Qwen4: 12 and 9).
+    // Layers whose whole projection staged. The NPU object must survive for
+    // GUFO_NPU_WHOLE even when neither the z nor the shared-expert path
+    // staged anything: the whole/two-bank routes run through model.npu().
+    std::uint32_t whole_layers = 0;
     const char* whole_env = std::getenv("GUFO_NPU_WHOLE");
     if (whole_env != nullptr && whole_env[0] != '\0' && whole_env[0] != '0' &&
         npu.n() != 0) {
@@ -1517,6 +1521,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
                      "layers\n",
                      whole_ssm_layers, whole_qkv_layers);
       }
+      whole_layers = whole_ssm_layers + whole_qkv_layers;
     }
     const char* shexp_env = std::getenv("GUFO_NPU_SHEXP");
     std::uint32_t shexp_layers = 0;
@@ -1553,7 +1558,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     if (shexp_layers != 0) {
       std::fprintf(stderr, "NPU: shared expert of %u layers\n", shexp_layers);
     }
-    if (z_layers != 0 || shexp_layers != 0) {
+    if (z_layers != 0 || shexp_layers != 0 || whole_layers != 0) {
       m->npu_ = std::move(early_npu);
     }
   }
