@@ -1,4 +1,13 @@
-"""Convert Ciru MASTERCLASS packed shards to a standard GGUF loadable by the
+"""DEPRECATED — DO NOT RUN. LOSSY TEST SCRIPT.
+
+This script decoded the native I8 G4-vperm packs and requantized them to Q8_0
+(or F16 with `CONV_F16=1`), losing 0.56–0.68 % relative RMS. It existed only
+because the GGUF-only engine rejects the native I8 storage. The converted
+GGUFs were deleted on 2026-12-12 and must not be recreated. The project
+requires native engine support with no model conversion. Kept only as
+historical evidence.
+
+Convert Ciru MASTERCLASS packed shards to a standard GGUF loadable by the
 qwen4exp GGUF engine (which already has proven XDNA NPU offload).
 
 - Metadata/KV: raw-copied from UD-Q4_K_XL shard 1 (tokenizer included),

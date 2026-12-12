@@ -4,6 +4,10 @@ Last updated: 2026-12-12. Engine: `src/families/qwen/qwen4exp_engine/rocm/`
 (GGUF models GSQ/UD) and `src/models/loom/` (Ciru MASTERCLASS package).
 Reference implementation: `~/ai/gufolab/gufo-npu-ref` (Flash-Next engine).
 
+> **Model integrity (2026-12-12):** Native storage only. No converted or
+> requantized GGUFs. The 2026-12-11 converted Ciru GGUFs were deleted; do not
+> recreate them. See the deprecated route below.
+
 ## TL;DR per model
 
 | Model | GPU-only | Slice (z+shexp) | Whole 1-bank | Two-bank |
@@ -11,16 +15,20 @@ Reference implementation: `~/ai/gufolab/gufo-npu-ref` (Flash-Next engine).
 | UD-Q4_K_XL (GGUF) pp8192 | 3476 | 3582 | 3564 | **3783** |
 | UD pp16384 | 3432 | 3437 | — | **3773** |
 | GSQ-RCO IQ3 pp8192 | 3054 | 3239 | 3319 | gated off* |
-| Ciru MASTERCLASS (converted GGUF) pp8192 | 3431 | 3549 | 3534 | **3753** |
-| Ciru MASTERCLASS (converted GGUF) pp16384 | 3441 | 3411 | — | — |
-| Ciru MASTERCLASS (Loom program, GPU) | 4072 pp / 252 tg | — | — | provider ready, kernels blocker† |
+| Ciru MASTERCLASS (native Loom program, GPU) | 4072 pp / 252 tg | — | — | provider ready, NPU kernels blocker† |
+
+> **Warning:** The former "converted GGUF" Ciru rows and files were deleted on
+> 2026-12-12. They requantized native I8 G4-vperm packs to Q8_0 (0.56–0.68 %
+> relative RMS loss) and are not evidence for the native model. Native storage
+> support is the only accepted route.
 
 \* GSQ two-bank is numerically wrong (bf8 weight-tile requantization of its
 IQ3-derived parts diverges over 40 layers) and is gated off in
 `CanForwardPair` via `DeviceModel::stacked_parts()`. Slice/whole are correct.
 
 Two-bank is fixed and now passes `--validate-prefill 8192` (UD cosine
-0.9869, converted Ciru 0.9876, both rank 1) at the speeds in the table.
+0.9869, rank 1) at the speeds in the table. The old converted-Ciru 0.9876
+result is retired with the deleted lossy fixture.
 Three bugs were found and fixed in `executor_passes.cpp`/`executor.hpp`
 (uncommitted in this fork's working tree, on top of the earlier WIP):
 1. Logits race: `ForwardPair` queued bank B's final logits download
@@ -273,40 +281,31 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   kernels still carry the wrong constants.
 - Scratch-verified XDNA `.so` copy kept at `~/ai/gufolab/loom-scratch-xdna/`;
   pre-change release `.so` backup at `/tmp/opencode/libloom_text_embed.so.bak`.
-- Working route (2026-12-11): Ciru's G4-vperm packs converted to a standard
-  GGUF the engine above already accelerates. `convert_ciru_g4.py` (this
-  directory; copy beside the output) decodes the 201 I8 pack tensors
+- **Deprecated lossy test route** (2026-12-11, deleted 2026-12-12): the native
+  G4-vperm packs were decoded and requantized to a standard GGUF only because
+  the GGUF loader rejects the native I8 `output.weight` storage.
+  `convert_ciru_g4.py` (this directory) decoded the 201 I8 pack tensors
   (32-row groups; per-256-tile code words + packed tier indices; NF4-like
   codebook × tier gain 2^(−t/4) × f32 row scale; inverse H256 per 256-block),
-  requantizes them to Q8_0, copies all other tensors raw, and writes UD
-  metadata patched to 40 layers (compress_ratios/recurrent_layers truncated,
-  no split/MTP keys). Output:
-  `~/ai/ciru-masterclass-gguf/Qwen4-35B-A3B-Ciru-MASTERCLASS.gguf`
-  (882 tensors, 59 GB, ~10 min to convert). Decode validated against UD
-  references at corr 0.992–0.996 per row (residual is GPTQ-4bit vs Q8_0
-  quantization). Requantization loss measured directly (exact pack values
-  vs Q8_0 dequantized, 4096-row samples): relative RMS error 0.56–0.68%
-  across attn_qkv_gate/ssm_out/experts/output — negligible next to the
-  packs' own 4-bit error (~10% RMS vs the BF16 originals). No perplexity
-  run taken; greedy outputs are the quality evidence. GPU serve outputs
-  match the Loom Ciru service closely
-  (haiku line 1 identical; small wording drift from Q8_0 requant + UD chat
-  template). NPU slice serve outputs are byte-identical to GPU serve.
-  `--validate-prefill 8192`: GPU cosine 0.9949, slice 0.9946, whole 0.9939.
-  Measured with the :8089 service running (contention ±2–3%): pp8192 GPU
-  3431 · slice 3549 · whole 3534 · two-bank 3753 t/s (validate cosine
-  0.9876); pp16384 GPU 3441 · slice 3411 t/s. tg32 ≈ 53 t/s in all modes
-  (NPU offload is prefill-only). For scale, the native Loom GPU program
-  measures pp8192 4072 t/s and tg32 252 t/s (dflash2 speculative) with no
-  other service running — the converted route matches it on prefill
-  only after two-bank offload and remains far slower at decode, so the
-  :8089 Loom service is still the right daily driver for Masterclass.
-- Lossless variant (same date): `CONV_F16=1` writes the same packs as F16
-  (`...-F16.gguf`, 91 GB; storage rounding only, ~0.02% RMS vs exact pack
-  values). The engine gained a type-gated F16 routed-expert path
-  (binder + probe accept kF16 experts; `MoeExpertsHalf` runs grouped
-  F16 gate/up+down kernels over RoutedCompact tiles), validated at
-  pp512 (cosine 0.99).
+  requantized them to Q8_0, copied all other tensors raw, and wrote UD metadata
+  patched to 40 layers. Requantization loss measured directly (exact pack
+  values vs Q8_0 dequantized, 4096-row samples): relative RMS error 0.56–0.68%
+  across attn_qkv_gate/ssm_out/experts/output.
+  `~/ai/ciru-masterclass-gguf/Qwen4-35B-A3B-Ciru-MASTERCLASS.gguf` (882
+  tensors, 59 GB) and its F16 sibling were deleted. This route is not evidence
+  for the native model and must not be recreated. The old measurements are
+  retained only as historical context: GPU cosine 0.9949, slice 0.9946, whole
+  0.9939; pp8192 GPU 3431 · slice 3549 · whole 3534 · two-bank 3753 t/s;
+  pp16384 GPU 3441 · slice 3411 t/s; tg32 ≈ 53 t/s. The native Loom GPU program
+  measures pp8192 4072 t/s and tg32 252 t/s (dflash2 speculative), so the
+  :8089 Loom service remains the right daily driver for the native model.
+- **Removed F16 test fixture** (2026-12-11, deleted 2026-12-12): `CONV_F16=1`
+  wrote the same packs as F16 (`...-F16.gguf`, 91 GB; storage rounding only,
+  ~0.02% RMS vs exact pack values) so the engine's F16 routed-expert path could
+  be exercised. It was a test fixture, not a model, and must not be regenerated.
+  The engine gained a type-gated F16 routed-expert path (binder + probe accept
+  kF16 experts; `MoeExpertsHalf` runs grouped F16 gate/up+down kernels over
+  RoutedCompact tiles), validated at pp512 (cosine 0.99) on that fixture.
 - F16 WMMA tile loaders (branch `wmma-f16-wip`, on top of the above):
   the routed WMMA kernels gained native-F16 loaders — `RoutedF16GEMMKernel`
   stages stored halves in 16-byte chunks (narrow 16/48 tiles),
@@ -320,8 +319,9 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   the grouped kernels (~9-10 t/s tg). Measured on this worktree build
   (idle machine, single rep): `--validate-prefill 256` cosine 0.99 /
   rank 1 vs the sequential grouped reference, pp8192 2078 t/s (grouped:
-  1077 t/s). GSQ/UD paths are untouched (dispatch is kF16-gated; GSQ
-  two-bank remains gated off by stacked_parts).
+  1077 t/s). These numbers were measured on the deleted F16 test fixture and
+  are not evidence for the native model. GSQ/UD paths are untouched (dispatch
+  is kF16-gated; GSQ two-bank remains gated off by stacked_parts).
 
 ## Bench record (interleaved, this machine)
 
@@ -340,9 +340,9 @@ Machine noise is ±2–3% when the :8089 Ciru service is active.
    gufo-npu-ref `kernels.hip.cpp`.
 2. F16 conv rows + chunked GDN (REF whole mode): quality tradeoff
    (perplexity +0.5% in REF), only if the extra ~2–4% is wanted.
-3. Ciru Loom-program kernel rewrites for AIE2P (optional now that the
-   converted-GGUF route runs Masterclass on the NPU; the Loom route remains
-   blocked on pipeline-strand rewrites, see the Ciru section above).
+3. Ciru Loom-program kernel rewrites for AIE2P (required: native storage is
+   the only accepted route; the converted-GGUF shortcut is deleted, see the
+   Ciru section above).
 4. ~~Two-bank logits~~ Done (see the three fixes above). GSQ two-bank
    remains gated off for the bf8/IQ3 reason; retest its validator cosine
    before ever ungating.

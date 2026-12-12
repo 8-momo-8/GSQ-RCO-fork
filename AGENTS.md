@@ -1,5 +1,16 @@
 # AGENTS.md
 
+## Model integrity (non-negotiable)
+
+The only valid model sources are the original and uncensored packages already
+on disk: `~/ai/ciru-uncensored/parameter/`, `~/ai/Qwen4-UD-Q4_K_XL-uncensored/`,
+`~/ai/UD-uncensored-loom/`, and `~/ai/dflash2-best/`. Never generate, convert,
+requantize, re-pack, or write model weights or GGUF files. Native storage
+(I8 G4-vperm, Q8_0, F16, BF16 as shipped) must be read directly, and runtime
+dequant must reproduce the stored values exactly. Converted-GGUF benchmarks and
+quality evidence are invalid. If a task appears to need a new model file, stop
+and report instead.
+
 ## Platform and build
 
 Production packages target Linux x86-64 AMD Strix Halo (`gfx1151`); Windows
