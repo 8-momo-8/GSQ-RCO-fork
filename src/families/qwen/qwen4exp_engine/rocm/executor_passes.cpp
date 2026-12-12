@@ -808,11 +808,12 @@ bool Executor::ForwardPair(Session& session,
             saved_tokens, saved_rows,    &entry_state};
 
   std::copy(tokensB.begin(), tokensB.end(), bank_b_tokens_host_);
+  // Every field the kernels read (including gdn_keep/gdn_chain) comes from
+  // the pass' control block; only the bank's position and pooled blocks
+  // differ. A partial write would upload uninitialised fields.
+  *bank_b_control_host_ = *saved_control;
   bank_b_control_host_->position = b_start;
   bank_b_control_host_->blocks = blocks_after_a;
-  bank_b_control_host_->mtp_position = session.mtp_.position;
-  bank_b_control_host_->mtp_blocks = session.mtp_.blocks;
-  bank_b_control_host_->hidden_row = -1;
 
   const std::uint32_t first_last =
       c.ple_layer >= 0 ? static_cast<std::uint32_t>(c.ple_layer) + 1 : 1;
