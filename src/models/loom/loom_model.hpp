@@ -16,7 +16,6 @@
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/json.hpp>
 #include <gufo/ext/registry.hpp>
-#include <gufo/ext/sha256.hpp>
 #include <gufo/ext/text.hpp>
 #include <iterator>
 #include <map>
@@ -212,7 +211,7 @@ public:
     }
     loom_text_embed_logits_info(embed_, &logits_);
     chat_config_ = LoadChatConfig(path);
-    fingerprint_ = PackageFingerprint(path, preset);
+    fingerprint_ = package::Fingerprint(path, preset);
   }
   ~LoomModel() {
     for (auto& [id, checkpoint] : checkpoints_)
@@ -323,36 +322,6 @@ private:
     std::ifstream in(*manifest, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)), {});
     return text.find("\"llm.logits\"") != std::string::npos;
-  }
-
-  static std::string PackageFingerprint(const std::string& path,
-                                        const std::string& preset) {
-    namespace fs = std::filesystem;
-    const fs::path root =
-        fs::is_directory(path) ? fs::path(path) : fs::path(path).parent_path();
-    std::vector<fs::path> files{root / "model.json"};
-    std::error_code error;
-    for (const auto& entry : fs::directory_iterator(root / "program", error))
-      if (entry.is_regular_file())
-        files.push_back(entry.path());
-    std::sort(files.begin() + 1, files.end());
-    crypto::Sha256Hasher hasher;
-    hasher.Update(std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(preset.data()), preset.size()));
-    for (const auto& file : files) {
-      std::ifstream in(file, std::ios::binary);
-      const std::string bytes((std::istreambuf_iterator<char>(in)),
-                              std::istreambuf_iterator<char>());
-      hasher.Update(std::span<const std::uint8_t>(
-          reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
-    }
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string hex;
-    for (const auto byte : hasher.Finish()) {
-      hex += kHex[byte >> 4];
-      hex += kHex[byte & 15];
-    }
-    return hex;
   }
 };
 

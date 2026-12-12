@@ -15,10 +15,12 @@
 #include <gufo/ext/json.hpp>
 #include <gufo/ext/platform/fs.hpp>
 #include <gufo/ext/platform/os_info.hpp>
+#include <gufo/ext/sha256.hpp>
 #include <iterator>
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -139,6 +141,41 @@ inline void CheckSdk(const fs::path& root, std::string_view runtime) {
       "earlier SDK (v" +
       std::string(SdkSeries(built)) +
       ".0, ...), and the default branch serves the newest.");
+}
+
+// SHA-256 of the preset, the manifest and every program file below the
+// package root, the kernel and dispatch libraries under program/ included:
+// the identity persisted cache state is valid for. A rebuilt nested kernel
+// must never reuse a checkpoint captured with the old one.
+inline std::string Fingerprint(const fs::path& path, std::string_view preset) {
+  std::error_code error;
+  const fs::path root =
+      fs::is_directory(path, error) ? path : path.parent_path();
+  std::vector<fs::path> files;
+  const auto manifest = root / "model.json";
+  if (fs::is_regular_file(manifest, error))
+    files.push_back(manifest);
+  for (const auto& entry :
+       fs::recursive_directory_iterator(root / "program", error)) {
+    std::error_code kind_error;
+    if (entry.is_regular_file(kind_error))
+      files.push_back(entry.path());
+  }
+  std::sort(files.begin(), files.end());
+  crypto::Sha256Hasher hasher;
+  const auto add = [&](std::string_view bytes) {
+    const auto* data = reinterpret_cast<const std::uint8_t*>(bytes.data());
+    hasher.Update(std::span<const std::uint8_t>(data, bytes.size()));
+    // A separator makes adjacent fields unambiguous.
+    hasher.Update(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>("\0"), 1));
+  };
+  add(preset);
+  for (const auto& file : files) {
+    add(fs::relative(file, root, error).generic_string());
+    add(ReadText(file));
+  }
+  return hasher.FinishHex();
 }
 
 // A normalized relative path (no "..", ".", empty or absolute parts), as Loom

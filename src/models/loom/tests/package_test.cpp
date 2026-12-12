@@ -101,6 +101,30 @@ fs::path TempDir() {
   return path;
 }
 
+// The package fingerprint covers every program file, including the kernel
+// and dispatch libraries a package keeps below program/.
+void TestFingerprint() {
+  const auto root = TempDir();
+  Write(root / "model.json", kCard);
+  Write(root / "program" / "service.loom", "service");
+  Write(root / "program" / "kernel" / "deep.loom", "one");
+  const auto base = package::Fingerprint(root, "chat");
+  CHECK(base.size() == 64, "the fingerprint is a SHA-256 hex digest");
+  CHECK(package::Fingerprint(root, "chat") == base, "the same package matches");
+  CHECK(package::Fingerprint(root / "model.json", "chat") == base,
+        "the manifest path names its package");
+  CHECK(package::Fingerprint(root, "chat-16gb") != base,
+        "the preset is part of the identity");
+  Write(root / "program" / "kernel" / "deep.loom", "two");
+  CHECK(package::Fingerprint(root, "chat") != base,
+        "a nested kernel change is part of the identity");
+  Write(root / "program" / "kernel" / "deep.loom", "one");
+  Write(root / "program" / "dispatch" / "other.loom", "new");
+  CHECK(package::Fingerprint(root, "chat") != base,
+        "an added nested program is part of the identity");
+  fs::remove_all(root);
+}
+
 void TestInstalledLayout() {
   // The repository files, with each origin's files at their repository paths.
   const auto root = TempDir();
@@ -411,6 +435,7 @@ int main() {
   // CTest runs this in a private temporary folder (TMPDIR, TMP): the
   // leftovers check counts this run's directories only.
   TestPresets();
+  TestFingerprint();
   TestInstalledLayout();
   TestFetchedLayout();
   TestGroupOverrides();
