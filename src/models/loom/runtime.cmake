@@ -55,6 +55,49 @@ else()
   # Short paths: HRX's deepest build outputs need about 170 characters.
   set(_gufo_loom_root "${CMAKE_BINARY_DIR}/loom")
   set(GUFO_LOOM_LIBRARY "${_gufo_loom_root}/b/${_gufo_loom_name}")
+
+  # A local diff against the pinned hrx-system revision, applied before
+  # configure. Use it while a fix is not in a released revision; once it is,
+  # unset it and bump GUFO_LOOM_HRX_REVISION/SHA256 instead.
+  set(GUFO_LOOM_HRX_PATCH "" CACHE FILEPATH
+    "Diff applied to the hrx-system source tree before Loom is configured")
+  set(_gufo_loom_patch_args)
+  set(_gufo_loom_source_fingerprint "${GUFO_LOOM_HRX_REVISION}-none")
+  if(GUFO_LOOM_HRX_PATCH)
+    get_filename_component(_gufo_loom_patch "${GUFO_LOOM_HRX_PATCH}" ABSOLUTE)
+    if(NOT EXISTS "${_gufo_loom_patch}")
+      message(FATAL_ERROR
+        "loom: GUFO_LOOM_HRX_PATCH names a missing file: ${_gufo_loom_patch}")
+    endif()
+    find_program(GUFO_LOOM_PATCH_PROGRAM NAMES patch REQUIRED)
+    file(SHA256 "${_gufo_loom_patch}" _gufo_loom_patch_hash)
+    set(_gufo_loom_source_fingerprint
+      "${GUFO_LOOM_HRX_REVISION}-${_gufo_loom_patch_hash}")
+    set(_gufo_loom_patch_args
+      PATCH_COMMAND ${GUFO_LOOM_PATCH_PROGRAM} -p1 --batch
+                    -i "${_gufo_loom_patch}")
+    set(_gufo_loom_patch_args_suffix " plus ${_gufo_loom_patch}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${_gufo_loom_patch}")
+  endif()
+  # The extraction and patch stamps belong to one source fingerprint: a new
+  # revision or another patch starts from an empty source tree instead of
+  # reusing either.
+  set(_gufo_loom_fingerprint_stamp "${_gufo_loom_root}/source-fingerprint.txt")
+  set(_gufo_loom_previous_fingerprint "")
+  if(EXISTS "${_gufo_loom_fingerprint_stamp}")
+    file(READ "${_gufo_loom_fingerprint_stamp}" _gufo_loom_previous_fingerprint)
+  endif()
+  if(NOT _gufo_loom_previous_fingerprint STREQUAL _gufo_loom_source_fingerprint)
+    file(WRITE "${_gufo_loom_fingerprint_stamp}"
+      "${_gufo_loom_source_fingerprint}")
+    file(REMOVE_RECURSE "${_gufo_loom_root}/s")
+    foreach(_gufo_loom_step download patch configure build)
+      file(REMOVE
+        "${_gufo_loom_root}/src/gufo_loom_runtime-stamp/gufo_loom_runtime-${_gufo_loom_step}")
+    endforeach()
+  endif()
+
   set(_gufo_loom_args
     -DCMAKE_BUILD_TYPE=Release
     -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
@@ -91,6 +134,7 @@ else()
     PREFIX "${_gufo_loom_root}"
     SOURCE_DIR "${_gufo_loom_root}/s"
     BINARY_DIR "${_gufo_loom_root}/b"
+    ${_gufo_loom_patch_args}
     CMAKE_GENERATOR Ninja
     CMAKE_ARGS ${_gufo_loom_args}
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target loom_text_embed
@@ -113,7 +157,7 @@ else()
   ExternalProject_Add_StepDependencies(gufo_loom_runtime configure
     ${CMAKE_CURRENT_LIST_DIR}/embed/loom_text_embed.cmake
     ${CMAKE_CURRENT_LIST_DIR}/embed/loom_msvc_stl.cmake)
-  message(STATUS "loom: building the Loom runtime from hrx-system ${GUFO_LOOM_HRX_REVISION}")
+  message(STATUS "loom: building the Loom runtime from hrx-system ${GUFO_LOOM_HRX_REVISION}${_gufo_loom_patch_args_suffix}")
 endif()
 
 if(WIN32)

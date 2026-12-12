@@ -18,6 +18,7 @@ benchmark/tuning executables; Python tools run from this source tree.
 | `audio/` | Audio reference and quality tools |
 | `ci/` | Repository, dependency, and documentation checks |
 | `llama_parity/` | Regenerates the llama.cpp tool-grammar verdicts `json_constraint_test` replays |
+| `loom/` | Loom package XDNA (NPU) program sets: card generator, provider census gate and merge, see [INTEGRATION.md](../docs/internal/design/qwen4-npu/INTEGRATION.md) |
 | `gufo/` | Shared Python helpers and model-specific reference implementations |
 
 `gufo/gguf.py` reads metadata and decodes existing GGUF tensors for independent

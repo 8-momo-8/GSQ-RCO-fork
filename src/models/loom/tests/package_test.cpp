@@ -122,6 +122,18 @@ void TestFingerprint() {
   Write(root / "program" / "dispatch" / "other.loom", "new");
   CHECK(package::Fingerprint(root, "chat") != base,
         "an added nested program is part of the identity");
+  Write(root / "program" / "kernel" / "deep.loom", "two");
+  Write(root / "program" / "dispatch" / "other.loom", "new");
+  const auto shadow_base = package::Fingerprint(root, "chat");
+  // A card can ship an alternative set beside program/: a rebuilt XDNA kernel
+  // must not reuse a checkpoint captured with the old one, even under a preset
+  // that compiles the GPU set.
+  Write(root / "program-xdna" / "kernel" / "deep.loom", "one");
+  CHECK(package::Fingerprint(root, "chat") != shadow_base,
+        "a shadow program set change is part of the identity");
+  fs::remove_all(root / "program-xdna");
+  CHECK(package::Fingerprint(root, "chat") == shadow_base,
+        "removing the shadow set restores the identity");
   fs::remove_all(root);
 }
 

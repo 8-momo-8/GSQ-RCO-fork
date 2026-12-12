@@ -170,9 +170,12 @@ inline void CheckSdk(const fs::path& root, std::string_view runtime) {
 }
 
 // SHA-256 of the preset, the manifest and every program file below the
-// package root, the kernel and dispatch libraries under program/ included:
+// package root, the kernel and dispatch libraries under program/ included,
+// and every alternative program set it ships beside program/ (`program-xdna/`
+// holds the NPU-target rewrite of the files a card gives its XDNA presets):
 // the identity persisted cache state is valid for. A rebuilt nested kernel
-// must never reuse a checkpoint captured with the old one.
+// must never reuse a checkpoint captured with the old one, whether the rebuilt
+// file sits in the set this preset compiles or in a sibling one.
 inline std::string Fingerprint(const fs::path& path, std::string_view preset) {
   std::error_code error;
   const fs::path root =
@@ -181,11 +184,17 @@ inline std::string Fingerprint(const fs::path& path, std::string_view preset) {
   const auto manifest = root / "model.json";
   if (fs::is_regular_file(manifest, error))
     files.push_back(manifest);
-  for (const auto& entry :
-       fs::recursive_directory_iterator(root / "program", error)) {
-    std::error_code kind_error;
-    if (entry.is_regular_file(kind_error))
-      files.push_back(entry.path());
+  for (const auto& directory : fs::directory_iterator(root, error)) {
+    // "program" and the named alternative sets a card ships: "program-xdna".
+    const auto name = directory.path().filename().string();
+    if (!name.starts_with("program"))
+      continue;
+    for (const auto& entry :
+         fs::recursive_directory_iterator(directory.path(), error)) {
+      std::error_code kind_error;
+      if (entry.is_regular_file(kind_error))
+        files.push_back(entry.path());
+    }
   }
   std::sort(files.begin(), files.end());
   crypto::Sha256Hasher hasher;

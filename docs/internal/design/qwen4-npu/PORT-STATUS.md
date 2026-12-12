@@ -160,6 +160,10 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
 
 ### Native integration: Loom provider, not a GGUF tensor type (2026-12-12)
 
+The integration checklist, the XDNA program-set mechanism and its merge gate
+are in [INTEGRATION.md](INTEGRATION.md). That page is current; the census table
+below records the `116cd1e` snapshot it came from.
+
 The correct native integration is the **Loom model provider**
 (`src/models/loom/`, provider key `manifest:loom`), not a new GGUF tensor
 type. The package directory (`model.json`, `program/`, `parameter/`) is
