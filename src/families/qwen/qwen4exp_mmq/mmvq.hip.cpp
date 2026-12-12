@@ -4,6 +4,27 @@ namespace qwen4exp_mmq {
 #include "unary.hpp"
 #include "vecdotq.hpp"
 
+__device__ __forceinline__ float Q8Materialize(float v) {
+  asm volatile("" : "+v"(v));
+  return v;
+}
+
+// One lane's Q8_0 block product as the integer matrix tiles build it: the
+// lane's eight int8 products sum exactly in ints, then p = RN(d0 * sumi)
+// and one fma with the activation scale into the running sum. Every Q8
+// vector width (one input, scatter, eight rows) and the integer matrix
+// tiles use this sequence, so a row's logits have the same bits at every
+// batch width.
+__device__ __forceinline__ float Q8BlockDot(float sum, const int* v,
+                                           const int* u, half d0, half d1) {
+  int sumi = 0;
+#pragma unroll
+  for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i)
+    sumi = ggml_hip_dp4a(v[i], u[i], sumi);
+  const float p = Q8Materialize(__half2float(d0) * static_cast<float>(sumi));
+  return Q8Materialize(__builtin_fmaf(p, __half2float(d1), sum));
+}
+
 // Each wave handles up to eight dense inputs for one weight row on gfx1151.
 // `scatter` reduces the inputs' sums together and stores them from one lane
 // each (same bits as reducing each sum on every lane and storing from lane 0).
@@ -25,23 +46,40 @@ __launch_bounds__(32 * token_waves, 1) static __global__
   const int blocks_per_row = ncols_x / QK8_0;
   const int row_offset = row * blocks_per_row;
   const int kqs = vdr * (lane % (qi / vdr));
+  const auto* wrow = static_cast<const block_q8_0*>(weights);
+  const auto* grow = static_cast<const block_q8_0*>(gate);
   float sum[ncols_dst] = {};
   float gate_sum[ncols_dst] = {};
   for (int kbx = lane / (qi / vdr); kbx < blocks_per_row;
        kbx += blocks_per_iter) {
+    const block_q8_0* w = wrow + row_offset + kbx;
+    int v[VDR_Q8_0_Q8_1_MMVQ];
+    int gv[VDR_Q8_0_Q8_1_MMVQ];
+#pragma unroll
+    for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i)
+      v[i] = get_int_b2(w->qs, kqs + i);
+    const block_q8_0* g = w;
+    if constexpr (has_gate) {
+      g = grow + row_offset + kbx;
+#pragma unroll
+      for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i)
+        gv[i] = get_int_b2(g->qs, kqs + i);
+    }
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
       // The last wave may contain fewer than eight inputs. Its inactive
       // columns reuse a valid row; their results are never stored.
       const int token =
           ragged ? min(first_token + j, int(valid_tokens) - 1) : first_token + j;
-      sum[j] += vec_dot_q8_0_q8_1(
-          weights, input + token * stride_col_y + kbx,
-          row_offset + kbx, kqs);
-      if constexpr (has_gate) {
-        gate_sum[j] += vec_dot_q8_0_q8_1(
-            gate, input + token * stride_col_y + kbx, row_offset + kbx, kqs);
-      }
+      const block_q8_1* y = input + token * stride_col_y + kbx;
+      int u[VDR_Q8_0_Q8_1_MMVQ];
+#pragma unroll
+      for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i)
+        u[i] = get_int_b4(y->qs, kqs + i);
+      sum[j] = Q8BlockDot(sum[j], v, u, w->d, __low2half(y->ds));
+      if constexpr (has_gate)
+        gate_sum[j] =
+            Q8BlockDot(gate_sum[j], gv, u, g->d, __low2half(y->ds));
     }
   }
   if constexpr (scatter) {
@@ -72,11 +110,6 @@ __launch_bounds__(32 * token_waves, 1) static __global__
       output[(first_token + j) * nrows_x + row] = value;
     }
   }
-}
-
-__device__ __forceinline__ float Q8Materialize(float v) {
-  asm volatile("" : "+v"(v));
-  return v;
 }
 
 // mul_mat_vec_q8 for one input (the draft block's 4-row HC inject at K 10240,
@@ -119,15 +152,8 @@ __launch_bounds__(32, 1) static __global__
       d1[s] = __low2half(y->ds);
     }
 #pragma unroll
-    for (int s = 0; s < steps; ++s) {
-      int sumi = 0;
-#pragma unroll
-      for (int i = 0; i < vdr; ++i)
-        sumi = ggml_hip_dp4a(v[s][i], u[s][i], sumi);
-      const float p =
-          Q8Materialize(__half2float(d0[s]) * static_cast<float>(sumi));
-      sum = Q8Materialize(__builtin_fmaf(p, __half2float(d1[s]), sum));
-    }
+    for (int s = 0; s < steps; ++s)
+      sum = Q8BlockDot(sum, v[s], u[s], d0[s], d1[s]);
   }
   sum = warp_reduce_sum<32>(sum);
   if (lane == 0)
