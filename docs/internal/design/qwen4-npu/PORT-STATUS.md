@@ -149,21 +149,53 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   Census after these (2026-12-12, same harness): 677 diagnostics —
   buffer-only **0** (was 402), exports 0, config args 0; remaining are
   structural: statically bounded footprints 490, tile-SRAM staging 155,
-  observable-access 8, non-atomic 5, root-refinements 5, XDNA/037 14,
-  plus one new NOT_FOUND ("kernel decision 0 has no matching provider")
-  introduced by the signature transforms — bisected to the
-  projection_qkv/q8_decode/q8_projection files by elimination; fix
-  during the rewrite below. The footprint/tile classes have no
-  mechanical fix: realization stages whole bindings into 64KB of tile
-  SRAM and rejects views at dynamic offsets, while Ciru kernels loop
-  over runtime token/span counts with scattered stores. Every failing
-  template needs a streaming pipeline rewrite (DMA strand + compute
-  strand + channels, tile-sized views), then dual-target definitions
-  so one tree serves GPU+NPU. That is the remaining multi-day kernel
-  project; all preparation classes are now clear and committed.
+  observable-access 8, non-atomic 5, root-refinements 5, XDNA/037 14.
+  The footprint/tile classes have no mechanical fix: realization stages
+  whole bindings into 64KB of tile SRAM and rejects views at dynamic
+  offsets, while Ciru kernels loop over runtime token/span counts with
+  scattered stores. Every failing template needs a streaming pipeline
+  rewrite (DMA strand + compute strand + channels, tile-sized views).
   Warning: oversized constant grids (e.g. 32768) break GPU range proofs
   (SUBRANGE) — the (1,1,1) form is compile-safe but GPU-slow; do not
   restart the :8089 service from the npu-wip tree.
+- Per-kernel pipeline rewrites (2026-12-12, same branch): the NOT_FOUND
+  decision regression is fixed (`1123802`: q8 schedule geometry constants
+  restored to provider values; pass-2's `32768` broke `eq(%tile_rows,128)`
+  provider clauses). Working pattern, proven per kernel against the
+  harness: replace `kernel.def` with
+  `pipeline.def<kernel> public retain target(@flash_next_xdna*)`, change
+  the decl to `pipeline.decl<kernel>`, keep `kernel.launch` sites
+  (buffer-only run args; runtime scalars become wrapper clones or
+  child-pipeline args). Converted and harness-clean: `dflash_tap_hc_mean`
+  (5 slot wrappers), `experts_combine`, `hc_combine`, `hc_normalize`,
+  `hc_combine_normalize` (+_wide clone), `hc_combine_invrms_wide`,
+  `hc_normalize_invrms_wide`, `flash_next_prefetch`,
+  `dflash_warm_plan`, `dflash_warm_gather`, `dflash_ring_kv_store`
+  (5 layer wrappers), `dflash_prepare_blocks`, `dflash_extract_masked`,
+  `flash_next_map_tokens`. Converted but blocked by XDNA/058 tile-program
+  code size (>16384 B): `dflash_rmsnorm_bf16/f32`, `dflash_embed_q8`,
+  `flash_next_embedding_q8_0` (final asm unrolls 64-trip inner loops;
+  runtime-count bounds, blocked loops, `unroll(1)`, div-trick bounds and
+  func outlining all failed to shrink them — needs a scheduler-level
+  fix or strand splitting). `dflash_qk_prep`/`dflash_conv` conversions
+  exist but still carry XDNA/051 strand-assignment/DMA-queue errors.
+  Rules learned: runtime counts must be loaded from a streamed header
+  record (entry loads are illegal; DMA strand loads its own slot);
+  each instruction-executing strand needs its own tile and the channel
+  pool must be adjacent to every strand (`[0,3]` pool with strands on
+  rows 2/3/4); one FIFO has one consumer engine (split header channels
+  per consumer); DMA copy offsets need `index.assume` range proofs on
+  every loaded index; constant-bound DMA loops need 64-record blocking
+  (descriptor exhaustion above that). Census now: ~147 unique failing
+  locations (footprint ~107, tile-SRAM ~20, strand-assignment ~8, plus
+  the 058/TYPE tails above). Remaining: GEMM/decode families
+  (g4g3_vperm_tier, q8_decode, experts/projections), GDN/QSA/PLE/lookup
+  control kernels, dual-target definitions, then GPU-serve verification
+  before any merge to master. The pass-1/2 scalar specializations are
+  maxima-based and semantically wrong wherever the original argument
+  varied per site (e.g. tap_slot, heads, conv branch) — each converted
+  kernel restores its true per-site values via wrappers; unconverted
+  kernels still carry the wrong constants.
 - Scratch-verified XDNA `.so` copy kept at `~/ai/gufolab/loom-scratch-xdna/`;
   pre-change release `.so` backup at `/tmp/opencode/libloom_text_embed.so.bak`.
 - Working route (2026-12-11): Ciru's G4-vperm packs converted to a standard
