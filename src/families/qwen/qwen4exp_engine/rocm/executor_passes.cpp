@@ -422,6 +422,16 @@ bool TbHiLoEnabled() {
   return on;
 }
 
+/// Whether the pair path may consume prepared attention projections
+/// (GUFO_NPU_TB_ATTN=0 keeps them on the GPU).
+bool TbAttnEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("GUFO_NPU_TB_ATTN");
+    return v == nullptr || v[0] != '0';
+  }();
+  return on;
+}
+
 bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
                               std::uint32_t n_logits, std::uint32_t* nA,
                               std::uint32_t* nB) const {
@@ -849,6 +859,13 @@ bool Executor::ForwardPair(Session& session,
     st.prepared = {};
     const DeviceLayer& l = layers[il];
     const bool linear = l.linear;
+    // An attention projection the pass will not consume must not be
+    // submitted: the next prefetch reuses its private A/C buffers while the
+    // run is still outstanding. ForwardBody then takes the ordinary mixer
+    // and projection for this layer.
+    if (!linear && !TbAttnEnabled()) {
+      return true;
+    }
     const DeviceTensor& w = linear ? l.ssm_in : l.attn_qkv;
     const std::uint32_t rows = bank == 0 ? nA : nB;
     const std::uint32_t group_tokens = npu->tokens();
@@ -1338,12 +1355,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // with projections ready below. Any failure marks the NPU failed and
     // falls through to the regular mixer + projection.
     bool use_prepared = false;
-    const bool tb_attn_off = [] {
-      const char* v = std::getenv("GUFO_NPU_TB_ATTN");
-      return v != nullptr && v[0] == '0';
-    }();
     if (il == first_layer && prepared != nullptr && prepared->valid &&
-        (prepared->linear || !tb_attn_off)) {
+        (prepared->linear || TbAttnEnabled())) {
       NpuGemm* pnpu = model_->npu();
       const bool shape_ok =
           pnpu != nullptr && pnpu->Healthy() && pnpu->tokens() != 0 &&
