@@ -593,11 +593,10 @@ __launch_bounds__(256) __global__
       }
     }
     if constexpr (kF16) {
-      // One stage is BK K32 blocks: BK * 64 bytes per row from kb0.
+      // kb0 counts K32 blocks; one block is 32 halves (64 bytes) per row.
 #pragma unroll
       for (int i = 0; i < kF16Fetch; ++i) {
-        f16_data[i] =
-            *reinterpret_cast<const uint4*>(f16_src[i] + (kb0 * BK * 64));
+        f16_data[i] = *reinterpret_cast<const uint4*>(f16_src[i] + (kb0 * 64));
       }
     }
 #pragma unroll
