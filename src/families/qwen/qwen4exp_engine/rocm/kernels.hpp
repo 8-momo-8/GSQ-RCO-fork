@@ -408,7 +408,8 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
 /// or 128 for the prefill down projection and Q8_0 gate/up (Q5_1/Q8_0, F16
 /// output and no `swiglu_gate`). Every tile height gives each row the same
 /// bits.
-/// Q4_K and Q5_K need k % 256 == 0, Q5_1 and Q8_0 k % 64 == 0; other types
+/// Q4_K and Q5_K need k % 256 == 0, Q5_1 and Q8_0 k % 64 == 0, native F16
+/// weights k % 32 == 0 (their stored halves stage unchanged); other types
 /// and tile widths return false.
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* tiles, std::uint32_t n_tiles,
@@ -417,9 +418,10 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream);
 
-/// Paired Q4_K/Q5_K gate/up GEMM with SwiGLU and F16 output. Uses the same
-/// routing layout as RoutedF16Gemm, with 128 token rows per tile. The two
-/// projections share one launch and never materialize the gate output;
+/// Paired Q4_K/Q5_K/Q8_0/native-F16 gate/up GEMM with SwiGLU and F16
+/// output. Uses the same routing layout as RoutedF16Gemm, with 128 token
+/// rows per tile. The two projections share one launch and never
+/// materialize the gate output;
 /// every row equals the separate gate and up launches bit for bit.
 bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const __half* x, const std::int32_t* tiles,
@@ -429,7 +431,8 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         std::size_t m, std::size_t k, hipStream_t stream);
 
 /// Grouped F16 routed gate/up GEMM with SwiGLU for native F16 expert
-/// tensors (the quantized WMMA routes have no F16 tile loader): 128-token
+/// tensors on passes too narrow for the routed tile maps (the WMMA routes
+/// above carry the matrix-width passes): 128-token
 /// tiles over the same pad_bounds/rows layout, one launch for all experts.
 /// `x` rows are indexed by rows_in (token rows); results land at
 /// slot * m + row as F16. False unless k % 32 == 0.

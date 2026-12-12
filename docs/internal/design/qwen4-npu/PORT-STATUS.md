@@ -306,12 +306,22 @@ resolves `aie2p;amdgpu;vm`, service smoke-tested on :8089):
   values). The engine gained a type-gated F16 routed-expert path
   (binder + probe accept kF16 experts; `MoeExpertsHalf` runs grouped
   F16 gate/up+down kernels over RoutedCompact tiles), validated at
-  pp512 (cosine 0.99). It is currently slow (pp8192 1077 t/s, tg32
-  ~10 t/s) because the grouped kernels are plain FMA tiles, not WMMA;
-  adding F16 tile loaders to the existing routed WMMA kernels is the
-  remaining step to reach Q8_0-file speed with F16 storage. GSQ/UD
-  paths are untouched (dispatch is kF16-gated; GSQ two-bank remains
-  gated off by stacked_parts).
+  pp512 (cosine 0.99).
+- F16 WMMA tile loaders (branch `wmma-f16-wip`, on top of the above):
+  the routed WMMA kernels gained native-F16 loaders — `RoutedF16GEMMKernel`
+  stages stored halves in 16-byte chunks (narrow 16/48 tiles),
+  `RoutedPairNativeF16Kernel` is the paired 128-token gate/up (Q8 pair
+  layout, stored halves as the fragment), and `RoutedDownF16Kernel` loads
+  each lane's K16 half directly (128 tiles). `WmmaExperts` accepts all-F16
+  experts at matrix widths and `MoeExperts` routes them there (exact
+  stored values, no requantization); narrower passes keep the grouped
+  fallback. The mmq vec decode route was not extended: it has no F16
+  `vec_dot` trait and quantizes activations to Q8_1, so decode stays on
+  the grouped kernels (~9-10 t/s tg). Measured on this worktree build
+  (idle machine, single rep): `--validate-prefill 256` cosine 0.99 /
+  rank 1 vs the sequential grouped reference, pp8192 2078 t/s (grouped:
+  1077 t/s). GSQ/UD paths are untouched (dispatch is kF16-gated; GSQ
+  two-bank remains gated off by stacked_parts).
 
 ## Bench record (interleaved, this machine)
 
