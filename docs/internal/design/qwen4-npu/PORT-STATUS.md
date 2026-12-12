@@ -14,7 +14,7 @@ Reference implementation: `~/ai/gufolab/gufo-npu-ref` (Flash-Next engine).
 |---|---|---|---|---|
 | UD-Q4_K_XL (GGUF) pp8192 | 3476 | 3582 | 3564 | **3783** |
 | UD pp16384 | 3432 | 3437 | — | **3773** |
-| GSQ-RCO IQ3 pp8192 | 3054 | 3239 | 3319 | gated off* |
+| GSQ-RCO IQ3 pp8192 | 3054 | 3239 | 3319 | **3456** |
 | Ciru MASTERCLASS (native Loom program, GPU) | 4072 pp / 252 tg | — | — | provider ready, NPU kernels blocker† |
 
 > **Warning:** The former "converted GGUF" Ciru rows and files were deleted on
@@ -26,13 +26,24 @@ Reference implementation: `~/ai/gufolab/gufo-npu-ref` (Flash-Next engine).
 > pp2048 3779.79 · pp8192 3757.95 · tg128 415.09 @2048 · 265.81 @8192 t/s.
 > The older 4072/252 note is from a different build/preset.
 
-\* GSQ two-bank is numerically wrong (bf8 weight-tile requantization of its
-IQ3-derived parts diverges over 40 layers) and is gated off in
-`CanForwardPair` via `DeviceModel::stacked_parts()`. Slice/whole are correct.
+GSQ two-bank is ungated (2026-12-12). The old gate assumed its IQ3-derived
+part stacks would stage weight tiles that diverge over the 40 layers, but the
+stack is exact — every part widens to F16/F32 rows — and the tiles then carry
+only the block-float rounding every Q8_0 stage has too (the
+`qwen4exp.npu_weight_staging` test checks the tiles themselves: identical
+values stage identically from F16, F32, BF16 or Q8_0 rows). Measured on
+the original GSQ IQ3_XXS shard 1 with `--validate-prefill 8192`: cosine
+0.988584, rank 1, rmse 0.690965, max_error 3.65 at pp8192 3456 t/s. Whole
+1-bank measures cosine 0.994842 at 3165 t/s: it stages half the token groups on
+the GPU (odd groups only), so it hides half of the same bf8 exposure. UD on
+the same build measures 0.982197 / 3615 t/s. Slice/whole stay as they were.
+Files: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (with its `-00002`
+ngram shard) and `Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`.
 
 Two-bank is fixed and now passes `--validate-prefill 8192` (UD cosine
-0.9869, rank 1) at the speeds in the table. The old converted-Ciru 0.9876
-result is retired with the deleted lossy fixture.
+0.9869, rank 1; 0.982197 re-measured on the build below) at the speeds in the
+table. The old converted-Ciru 0.9876 result is retired with the deleted lossy
+fixture.
 Three bugs were found and fixed in `executor_passes.cpp`/`executor.hpp`
 (uncommitted in this fork's working tree, on top of the earlier WIP):
 1. Logits race: `ForwardPair` queued bank B's final logits download
@@ -436,15 +447,15 @@ compile-only.
   rank 1 vs the sequential grouped reference, pp8192 2078 t/s (grouped:
   1077 t/s). These numbers were measured on the deleted F16 test fixture and
   are not evidence for the native model. GSQ/UD paths are untouched (dispatch
-  is kF16-gated; GSQ two-bank remains gated off by stacked_parts).
+  is kF16-gated; GSQ two-bank is ungated, see the TL;DR).
 
 ## Bench record (interleaved, this machine)
 
 UD pp8192: GPU 3476 · slice 3582 · whole 3564 · two-bank 3855–3872 ·
 two-bank+hi+lo 3055 (hi+lo not worth it on UD).
 UD pp16384: GPU 3432 · slice 3437 · two-bank 3773.
-GSQ pp8192: GPU 3054 · slice 3239 · whole 3319 · two-bank 3637 but
-numerically wrong (gated off; see TL;DR).
+GSQ pp8192: GPU 3054 · slice 3239 · whole 3165 · two-bank 3456
+(`--validate-prefill 8192` cosine 0.988584, rank 1, rmse 0.690965).
 Machine noise is ±2–3% when the :8089 Ciru service is active.
 
 ## Next steps (if continuing)
@@ -458,9 +469,11 @@ Machine noise is ±2–3% when the :8089 Ciru service is active.
 3. Ciru Loom-program kernel rewrites for AIE2P (required: native storage is
    the only accepted route; the converted-GGUF shortcut is deleted, see the
    Ciru section above).
-4. ~~Two-bank logits~~ Done (see the three fixes above). GSQ two-bank
-   remains gated off for the bf8/IQ3 reason; retest its validator cosine
-   before ever ungating.
-4. GSQ two-bank: needs bf8-tolerant path — e.g. per-part exact F16 tiles
-   are already exact; the loss is in the *weights'* bf8 tiles vs GPU
-   dequantized IQ3 values. Investigate per-layer KL before re-enabling.
+4. ~~Two-bank logits~~ Done (see the three fixes above).
+5. ~~GSQ two-bank~~ Done: the IQ3-derived parts already stage exact F16/F32
+   rows, the tiles only carry the shared bf8 rounding, and the validator
+   passes at cosine 0.988584 / rank 1 (`qwen4exp.npu_weight_staging` keeps
+   the staging source-independent). Remaining headroom, if wanted later: a
+   weight hi+lo tile pair (two NPU submits per slice) would cut the bf8
+   rounding roughly in half at twice the NPU GEMM time and weight memory; it
+   is not needed for the quality gate.
