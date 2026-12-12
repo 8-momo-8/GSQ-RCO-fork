@@ -375,7 +375,7 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      std::uint32_t channels, std::uint32_t kernel,
                      hipStream_t stream, PassCheckpoints checkpoints = {},
                      hipStream_t z_stream = nullptr,
-                     hipEvent_t z_start = nullptr);
+                     hipEvent_t z_start = nullptr, std::uint32_t gpu_rows = 0);
 bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
                      const __half* x, const float* conv_w, const float* history,
                      float* qkvz, float* convolved, std::uint32_t n_tokens,
@@ -383,7 +383,7 @@ bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
                      std::uint32_t kernel, hipStream_t stream,
                      PassCheckpoints checkpoints = {},
                      hipStream_t z_stream = nullptr,
-                     hipEvent_t z_start = nullptr);
+                     hipEvent_t z_start = nullptr, std::uint32_t gpu_rows = 0);
 
 /// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
 /// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,
@@ -427,6 +427,27 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const std::int32_t* rows_in,
                         const std::int32_t* rows_out, __half* out,
                         std::size_t m, std::size_t k, hipStream_t stream);
+
+/// Grouped F16 routed gate/up GEMM with SwiGLU for native F16 expert
+/// tensors (the quantized WMMA routes have no F16 tile loader): 128-token
+/// tiles over the same pad_bounds/rows layout, one launch for all experts.
+/// `x` rows are indexed by rows_in (token rows); results land at
+/// slot * m + row as F16. False unless k % 32 == 0.
+bool RoutedF16GroupedGateUp(const void* gate, const void* up,
+                            const __half* x, const std::int32_t* tiles,
+                            std::uint32_t n_tiles,
+                            const std::int32_t* pad_bounds,
+                            const std::int32_t* rows_in,
+                            const std::int32_t* rows_out, __half* out,
+                            std::size_t m, std::size_t k, hipStream_t stream);
+/// Grouped F16 routed down GEMM (see RoutedF16GroupedGateUp): `x` rows are
+/// slot-indexed (rows_in carries slot ids), results slot-major F16.
+bool RoutedF16GroupedDown(const void* w, const __half* x,
+                          const std::int32_t* tiles, std::uint32_t n_tiles,
+                          const std::int32_t* pad_bounds,
+                          const std::int32_t* rows_in,
+                          const std::int32_t* rows_out, __half* out,
+                          std::size_t m, std::size_t k, hipStream_t stream);
 
 /// Routed expert GEMM over IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S weights, which
 /// decode to F16 and multiply the F16 rows on the matrix cores. `type` is the
@@ -922,6 +943,75 @@ std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab);
 void MtpTopCandidates(const float* logits, std::uint32_t* ids,
                       std::uint32_t* scratch_ids, float* scores,
                       std::uint32_t vocab, hipStream_t stream);
+
+/// Block-float encode of F16 activations rows [0, tokens) at pitch ldx, K
+/// columns [k_offset, k_offset + k_slice), zero past k_valid. With
+/// `residual`, encodes the quantization residual of the first pass.
+/// (Ported from gufo-npu-ref.)
+void NpuEncodeActivations(const __half* x, std::size_t ldx,
+                          std::uint32_t tokens, std::uint32_t k_slice,
+                          std::uint32_t k_offset, std::uint32_t k_valid,
+                          void* dst, hipStream_t stream, bool residual = false);
+/// Q8_0 weight rows [row0, row0 + cols) of a K = k_total matrix into the
+/// block-float tile layout the NPU GEMM consumes.
+void NpuEncodeWeights(const void* q8, std::uint32_t k_total, std::uint32_t row0,
+                      std::uint32_t cols, std::uint32_t k_slice,
+                      std::uint32_t k_offset, std::uint32_t k_valid, void* dst,
+                      hipStream_t stream);
+/// F16 counterpart of NpuEncodeWeights for BF16-sourced weights uploaded
+/// widened to F16 (GSQ-RCO IQ3 packs): same tile layout, F16 source rows.
+void NpuEncodeWeightsF16(const void* w, std::uint32_t k_total,
+                         std::uint32_t row0, std::uint32_t cols,
+                         std::uint32_t k_slice, std::uint32_t k_offset,
+                         std::uint32_t k_valid, void* dst, hipStream_t stream);
+/// F32 counterpart for tensors uploaded widened to F32 (GSQ-RCO IQ3
+/// packs): same tile layout, F32 source rows.
+void NpuEncodeWeightsF32(const void* w, std::uint32_t k_total,
+                         std::uint32_t row0, std::uint32_t cols,
+                         std::uint32_t k_slice, std::uint32_t k_offset,
+                         std::uint32_t k_valid, void* dst, hipStream_t stream);
+/// BF16 counterpart for tensors uploaded as BF16 rows: same tile layout.
+/// Load-time row conversion for stacking mixed-type part copies
+/// (GSQ-RCO attn rows): mode selects the source format (0 Q8_0, 1 BF16,
+/// 2 F16, 3 F32); f32_out picks F32 vs F16 destination rows.
+void ConvertRowsTo(const void* w, void* out, std::uint32_t cols,
+                   std::uint32_t rows, int mode, bool f32_out,
+                   hipStream_t stream);
+void NpuEncodeWeightsBf16(const void* w, std::uint32_t k_total,
+                          std::uint32_t row0, std::uint32_t cols,
+                          std::uint32_t k_slice, std::uint32_t k_offset,
+                          std::uint32_t k_valid, void* dst, hipStream_t stream);
+/// Hi/lo SwiGLU over NPU C streams: gate/up hi+lo buffers in tile layout,
+/// tokens x cols (valid_cols written), out_pitch F16 elements (0 = cols).
+void NpuSwiglu(const void* gate, const void* up, const void* gate_lo,
+               const void* up_lo, __half* out, std::uint32_t tokens,
+               std::uint32_t cols, std::uint32_t valid_cols, hipStream_t stream,
+               std::size_t out_pitch = 0, std::uint32_t out_col0 = 0);
+/// Decodes one NPU C stream (block-float tiles) into F32 rows of `out` at
+/// column `col0`, row pitch `out_pitch`. (Ported from gufo-npu-ref.)
+void NpuDecodeOutput(const void* src, float* out, std::uint32_t tokens,
+                     std::uint32_t cols, std::size_t out_pitch,
+                     std::uint32_t col0, bool accumulate, hipStream_t stream,
+                     std::uint32_t valid_cols = 0);
+/// Convolves the QKV rows held in NPU C streams (a device table of staged
+/// buffer pointers, `stream_stride` entries per token group of
+/// `stream_tokens` rows) straight into `out` ([n_tokens][channels] F32),
+/// reading the pre-window from `conv_state`. Slice width is 1024.
+/// (Ported from gufo-npu-ref.)
+void SsmConv4Streams(const std::uint8_t* const* streams,
+                     std::uint32_t stream_stride, std::uint32_t stream_tokens,
+                     const float* w, float* conv_state, float* out,
+                     std::uint32_t n_tokens, std::uint32_t channels,
+                     hipStream_t stream);
+/// Decodes rows [row0, row0+rows) of the streams table into F32 `out`
+/// (row pitch `out_pitch`, first column `col0`). (Ported from
+/// gufo-npu-ref.)
+void NpuDecodeStreamRows(const std::uint8_t* const* streams,
+                         std::uint32_t stream_stride,
+                         std::uint32_t stream_tokens, float* out,
+                         std::uint32_t row0, std::uint32_t rows,
+                         std::uint32_t cols, std::size_t out_pitch,
+                         std::uint32_t col0, hipStream_t stream);
 
 }  // namespace gufo::models::qwen4exp::rocm
 

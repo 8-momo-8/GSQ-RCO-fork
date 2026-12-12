@@ -465,6 +465,75 @@ struct SnapshotRegistry {
                 std::uint32_t blocks, std::uint32_t mtp_blocks);
 };
 
+/// NPU group planning for dense prefill projections (ported from
+/// gufo-npu-ref): full groups of npu.tokens() rows plus, with the runtime-M
+/// program loaded, one partial group run at a padded size.
+struct NpuGroupPlan {
+  std::uint32_t groups{0};
+  std::uint32_t full{0};
+  std::uint32_t last_rows{0};
+  std::uint32_t last_run{0};
+  int last_program{0};
+  std::uint32_t Rows(std::uint32_t g, std::uint32_t full_rows) const {
+    return g < full ? full_rows : last_rows;
+  }
+  std::uint32_t Run(std::uint32_t g, std::uint32_t full_rows) const {
+    return g < full ? full_rows : last_run;
+  }
+  int Program(std::uint32_t g) const { return g < full ? 0 : last_program; }
+};
+
+constexpr std::uint32_t kNpuPartialMinRows = 1024;
+
+/// Zeroes the F16 activation rows between the last valid row and the padded
+/// end of a partial group, so the NPU never reads stale data.
+inline void ZeroNpuPadding(void* x_half, const NpuGroupPlan& plan,
+                           std::uint32_t group_tokens, std::uint32_t n,
+                           std::uint32_t cols, hipStream_t stream) {
+  const std::uint32_t end = plan.full * group_tokens + plan.last_run;
+  if (plan.last_rows == 0 || end <= n) {
+    return;
+  }
+  (void)hipMemsetAsync(static_cast<__half*>(x_half) + std::size_t{n} * cols, 0,
+                       std::size_t{end - n} * cols * sizeof(__half), stream);
+}
+
+inline bool PlanNpuGroups(const DeviceModel& model, const NpuGemm& npu,
+                          std::uint32_t n, std::uint32_t capacity_rows,
+                          std::size_t buffers, NpuGroupPlan* plan) {
+  const std::uint32_t group = npu.tokens();
+  *plan = {};
+  plan->full = n / group;
+  plan->last_rows = n % group;
+  plan->groups = plan->full + (plan->last_rows != 0 ? 1 : 0);
+  if (plan->groups == 0 || plan->groups > buffers) {
+    return false;
+  }
+  if (plan->last_rows != 0) {
+    if (n < kNpuPartialMinRows) {
+      return false;
+    }
+    plan->last_program = model.NpuProgramFor(plan->last_rows, &plan->last_run);
+    if (plan->last_program < 0 ||
+        plan->full * group + plan->last_run > capacity_rows) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// GUFO_NPU_WHOLE=1 enables whole-projection NPU offload (ported from
+/// gufo-npu-ref): the NPU computes whole ssm_in / attn_qkv projections for
+/// alternating token groups while the GPU computes the rest, or for a
+/// whole two-bank prefill bank (see Executor::ForwardPair).
+inline bool NpuWholeEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("GUFO_NPU_WHOLE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return on;
+}
+
 }  // namespace gufo::models::qwen4exp::rocm
 
 #endif  // GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_EXECUTOR_INTERNAL_HPP_

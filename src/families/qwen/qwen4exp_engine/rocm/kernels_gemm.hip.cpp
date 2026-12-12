@@ -1810,6 +1810,248 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
   return true;
 }
 
+// Grouped F16 routed expert GEMMs for native F16 expert tensors: one block
+// per (128-token tile, 32-column tile), weights and activations staged
+// through shared memory in 32-wide K chunks, F32 accumulation in K order.
+// Thread mapping is 32 columns x 8 token groups; each thread accumulates
+// 16 tokens of skip-free rows so epilogue stores coalesce along columns.
+__global__ void RoutedF16GroupedGateUpKernel(
+    const __half* __restrict__ w_gate, const __half* __restrict__ w_up,
+    const __half* __restrict__ x, const std::int32_t* __restrict__ tiles,
+    const std::int32_t* __restrict__ pad_bounds,
+    const std::int32_t* __restrict__ rows_in,
+    const std::int32_t* __restrict__ rows_out, __half* __restrict__ out,
+    std::size_t m, std::size_t k) {
+  constexpr int BN = 128;
+  constexpr int BM = 32;
+  constexpr int BK = 32;
+  __shared__ __half s_wg[BM][BK + 1];
+  __shared__ __half s_wu[BM][BK + 1];
+  __shared__ __half s_x[BN][BK + 1];
+  const std::int32_t tile = tiles[blockIdx.y];
+  const int expert = tile & 0xFFFF;
+  const int t_local = (tile >> 16) * BN;
+  const int bucket_begin = pad_bounds[expert];
+  const int bucket_rows = pad_bounds[expert + 1] - bucket_begin;
+  if (bucket_rows == 0) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+  const int col = tid >> 3;
+  const int tg = tid & 7;
+  const int r_block = static_cast<int>(blockIdx.x) * BM;
+  const int row = r_block + col;
+  const bool row_live = row < static_cast<int>(m);
+  const std::size_t expert_off = static_cast<std::size_t>(expert) * m * k;
+  float acc_g[16];
+  float acc_u[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    acc_g[j] = 0.0F;
+    acc_u[j] = 0.0F;
+  }
+  const int num_kb = static_cast<int>(k / BK);
+  for (int kb = 0; kb < num_kb; ++kb) {
+    // Weight tiles: [BM][BK] halves in uint4 chunks, one per thread.
+    if (tid < BM * BK / 8) {
+      const int c = tid / (BK / 8);
+      const int kq = tid % (BK / 8);
+      const bool live = r_block + c < static_cast<int>(m);
+      const __half* src_g =
+          w_gate + expert_off +
+          static_cast<std::size_t>(live ? r_block + c : m - 1) * k +
+          kb * BK + kq * 8;
+      const __half* src_u =
+          w_up + expert_off +
+          static_cast<std::size_t>(live ? r_block + c : m - 1) * k +
+          kb * BK + kq * 8;
+      *reinterpret_cast<uint4*>(&s_wg[c][kq * 8]) =
+          live ? *reinterpret_cast<const uint4*>(src_g) : make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(&s_wu[c][kq * 8]) =
+          live ? *reinterpret_cast<const uint4*>(src_u) : make_uint4(0u, 0u, 0u, 0u);
+    }
+    // Activation tile: [BN][BK] halves in uint4 chunks.
+#pragma unroll
+    for (int i = 0; i < BN * BK / 8 / 256; ++i) {
+      const int idx = tid + i * 256;
+      const int tok = idx / (BK / 8);
+      const int kq = idx % (BK / 8);
+      const int c_row = t_local + tok;
+      const std::int32_t src =
+          c_row < bucket_rows ? rows_in[bucket_begin + c_row] : -1;
+      *reinterpret_cast<uint4*>(&s_x[tok][kq * 8]) =
+          src >= 0 ? *reinterpret_cast<const uint4*>(
+                         x + static_cast<std::size_t>(src) * k + kb * BK +
+                             kq * 8)
+                   : make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < BK; ++kk) {
+      const float gv = __half2float(s_wg[col][kk]);
+      const float uv = __half2float(s_wu[col][kk]);
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        const int tok = tg + j * 8;
+        if (tok >= bucket_rows) {
+          continue;
+        }
+        const float xv = __half2float(s_x[tok][kk]);
+        acc_g[j] += gv * xv;
+        acc_u[j] += uv * xv;
+      }
+    }
+    __syncthreads();
+  }
+  if (!row_live) {
+    return;
+  }
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const int tok = tg + j * 8;
+    const int c_row = t_local + tok;
+    if (c_row >= bucket_rows) {
+      continue;
+    }
+    const std::int32_t slot = rows_out[bucket_begin + c_row];
+    if (slot < 0) {
+      continue;
+    }
+    out[static_cast<std::size_t>(slot) * m + row] =
+        __float2half(SiluF(acc_g[j]) * acc_u[j]);
+  }
+}
+
+__global__ void RoutedF16GroupedDownKernel(
+    const __half* __restrict__ w, const __half* __restrict__ x,
+    const std::int32_t* __restrict__ tiles,
+    const std::int32_t* __restrict__ pad_bounds,
+    const std::int32_t* __restrict__ rows_in,
+    const std::int32_t* __restrict__ rows_out, __half* __restrict__ out,
+    std::size_t m, std::size_t k) {
+  constexpr int BN = 128;
+  constexpr int BM = 32;
+  constexpr int BK = 32;
+  __shared__ __half s_w[BM][BK + 1];
+  __shared__ __half s_x[BN][BK + 1];
+  const std::int32_t tile = tiles[blockIdx.y];
+  const int expert = tile & 0xFFFF;
+  const int t_local = (tile >> 16) * BN;
+  const int bucket_begin = pad_bounds[expert];
+  const int bucket_rows = pad_bounds[expert + 1] - bucket_begin;
+  if (bucket_rows == 0) {
+    return;
+  }
+  const int tid = static_cast<int>(threadIdx.x);
+  const int col = tid >> 3;
+  const int tg = tid & 7;
+  const int r_block = static_cast<int>(blockIdx.x) * BM;
+  const int row = r_block + col;
+  const bool row_live = row < static_cast<int>(m);
+  const std::size_t expert_off = static_cast<std::size_t>(expert) * m * k;
+  float acc[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    acc[j] = 0.0F;
+  }
+  const int num_kb = static_cast<int>(k / BK);
+  for (int kb = 0; kb < num_kb; ++kb) {
+    if (tid < BM * BK / 8) {
+      const int c = tid / (BK / 8);
+      const int kq = tid % (BK / 8);
+      const bool live = r_block + c < static_cast<int>(m);
+      const __half* src_w =
+          w + expert_off +
+          static_cast<std::size_t>(live ? r_block + c : m - 1) * k + kb * BK +
+          kq * 8;
+      *reinterpret_cast<uint4*>(&s_w[c][kq * 8]) =
+          live ? *reinterpret_cast<const uint4*>(src_w) : make_uint4(0u, 0u, 0u, 0u);
+    }
+#pragma unroll
+    for (int i = 0; i < BN * BK / 8 / 256; ++i) {
+      const int idx = tid + i * 256;
+      const int tok = idx / (BK / 8);
+      const int kq = idx % (BK / 8);
+      const int c_row = t_local + tok;
+      const std::int32_t src =
+          c_row < bucket_rows ? rows_in[bucket_begin + c_row] : -1;
+      *reinterpret_cast<uint4*>(&s_x[tok][kq * 8]) =
+          src >= 0 ? *reinterpret_cast<const uint4*>(
+                         x + static_cast<std::size_t>(src) * k + kb * BK +
+                             kq * 8)
+                   : make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int kk = 0; kk < BK; ++kk) {
+      const float wv = __half2float(s_w[col][kk]);
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        const int tok = tg + j * 8;
+        if (tok >= bucket_rows) {
+          continue;
+        }
+        acc[j] += wv * __half2float(s_x[tok][kk]);
+      }
+    }
+    __syncthreads();
+  }
+  if (!row_live) {
+    return;
+  }
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const int tok = tg + j * 8;
+    const int c_row = t_local + tok;
+    if (c_row >= bucket_rows) {
+      continue;
+    }
+    const std::int32_t slot = rows_out[bucket_begin + c_row];
+    if (slot < 0) {
+      continue;
+    }
+    out[static_cast<std::size_t>(slot) * m + row] = __float2half(acc[j]);
+  }
+}
+
+bool RoutedF16GroupedGateUp(const void* gate, const void* up,
+                            const __half* x, const std::int32_t* tiles,
+                            std::uint32_t n_tiles,
+                            const std::int32_t* pad_bounds,
+                            const std::int32_t* rows_in,
+                            const std::int32_t* rows_out, __half* out,
+                            std::size_t m, std::size_t k, hipStream_t stream) {
+  if (gate == nullptr || up == nullptr || x == nullptr || tiles == nullptr ||
+      pad_bounds == nullptr || rows_in == nullptr || rows_out == nullptr ||
+      out == nullptr || m == 0 || k == 0 || k % 32 != 0 || n_tiles == 0) {
+    return false;
+  }
+  const dim3 grid(static_cast<unsigned int>((m + 31) / 32), n_tiles);
+  hipLaunchKernelGGL(RoutedF16GroupedGateUpKernel, grid, dim3(kThreads), 0,
+                     stream, static_cast<const __half*>(gate),
+                     static_cast<const __half*>(up), x, tiles, pad_bounds,
+                     rows_in, rows_out, out, m, k);
+  return true;
+}
+
+bool RoutedF16GroupedDown(const void* w, const __half* x,
+                          const std::int32_t* tiles, std::uint32_t n_tiles,
+                          const std::int32_t* pad_bounds,
+                          const std::int32_t* rows_in,
+                          const std::int32_t* rows_out, __half* out,
+                          std::size_t m, std::size_t k, hipStream_t stream) {
+  if (w == nullptr || x == nullptr || tiles == nullptr ||
+      pad_bounds == nullptr || rows_in == nullptr || rows_out == nullptr ||
+      out == nullptr || m == 0 || k == 0 || k % 32 != 0 || n_tiles == 0) {
+    return false;
+  }
+  const dim3 grid(static_cast<unsigned int>((m + 31) / 32), n_tiles);
+  hipLaunchKernelGGL(RoutedF16GroupedDownKernel, grid, dim3(kThreads), 0,
+                     stream, static_cast<const __half*>(w), x, tiles,
+                     pad_bounds, rows_in, rows_out, out, m, k);
+  return true;
+}
+
 constexpr unsigned kSsmProjectionTileTokens = 32;
 
 // The fused projection leaves each 32-token tile's first and last three
@@ -2844,7 +3086,7 @@ bool DenseF16SsmGemmImpl(const void* w, const __half* x, const float* conv_w,
                          std::uint32_t k, std::uint32_t channels,
                          std::uint32_t kernel, hipStream_t stream,
                          PassCheckpoints checkpoints, hipStream_t z_stream,
-                         hipEvent_t z_start) {
+                         hipEvent_t z_start, std::uint32_t gpu_rows) {
   // Flash-Next [16384 = 10240 qkv + 6144 z, 2560], Qwen4-35B-A3B
   // [12288 = 8192 + 4096, 2048].
   const bool geometry = AnyKnownGeometry([&](const Geometry& g) {
@@ -2854,24 +3096,42 @@ bool DenseF16SsmGemmImpl(const void* w, const __half* x, const float* conv_w,
   if (n_tokens == 0 || !geometry || kernel != kSsmConvTaps) {
     return false;
   }
+  if (gpu_rows == 0) {
+    gpu_rows = m;
+  }
+  if (gpu_rows > m || gpu_rows % 256 != 0) {
+    return false;
+  }
   // Row-tile pairs per token tile in launch order (-0.9 %).
   const unsigned token_tiles = (n_tokens + 127) / 128;
-  const unsigned qkv_tiles = z_stream != nullptr ? channels / 256 : m / 256;
-  LaunchDense<DenseKernel<kF16W, 256, 128, 2, 8, 1, 2, false, true>>(
-      dim3(token_tiles, qkv_tiles), dim3(kThreads), stream, w, x, qkvz,
-      n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
-      AttentionProjectionOutput{}, checkpoints, 0, 0, channels);
-  if (z_stream != nullptr) {
-    // Start after the QKV tiles: both GEMMs are compute bound, the
-    // recurrence that follows them is not. If the fork cannot be ordered,
-    // the Z tiles stay on `stream`.
-    if (hipEventRecord(z_start, stream) != hipSuccess ||
-        hipStreamWaitEvent(z_stream, z_start, 0) != hipSuccess)
-      z_stream = stream;
+  // gpu_rows < m: the tail rows [gpu_rows, m) belong to another device (the
+  // NPU computes the Z projection). The GPU computes only the first gpu_rows
+  // and the Z side stream is skipped. The NPU path passes gpu_rows = channels
+  // so the conv boundary below reads GPU-produced QKV rows only.
+  const bool tail_elsewhere = gpu_rows < m;
+  if (tail_elsewhere) {
     LaunchDense<DenseKernel<kF16W, 256, 128, 2, 8, 1, 2, false, true>>(
-        dim3(token_tiles, m / 256 - qkv_tiles), dim3(kThreads), z_stream, w, x,
-        qkvz, n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
-        AttentionProjectionOutput{}, checkpoints, 0, qkv_tiles, channels);
+        dim3(token_tiles, gpu_rows / 256), dim3(kThreads), stream, w, x, qkvz,
+        n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
+        AttentionProjectionOutput{}, checkpoints, 0, 0, channels);
+  } else {
+    const unsigned qkv_tiles = z_stream != nullptr ? channels / 256 : m / 256;
+    LaunchDense<DenseKernel<kF16W, 256, 128, 2, 8, 1, 2, false, true>>(
+        dim3(token_tiles, qkv_tiles), dim3(kThreads), stream, w, x, qkvz,
+        n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
+        AttentionProjectionOutput{}, checkpoints, 0, 0, channels);
+    if (z_stream != nullptr) {
+      // Start after the QKV tiles: both GEMMs are compute bound, the
+      // recurrence that follows them is not. If the fork cannot be ordered,
+      // the Z tiles stay on `stream`.
+      if (hipEventRecord(z_start, stream) != hipSuccess ||
+          hipStreamWaitEvent(z_stream, z_start, 0) != hipSuccess)
+        z_stream = stream;
+      LaunchDense<DenseKernel<kF16W, 256, 128, 2, 8, 1, 2, false, true>>(
+          dim3(token_tiles, m / 256 - qkv_tiles), dim3(kThreads), z_stream, w,
+          x, qkvz, n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
+          AttentionProjectionOutput{}, checkpoints, 0, qkv_tiles, channels);
+    }
   }
   hipLaunchKernelGGL(
       SsmConvBoundaryKernel,
@@ -2887,10 +3147,11 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                      std::uint32_t channels, std::uint32_t kernel,
                      hipStream_t stream, PassCheckpoints checkpoints,
-                     hipStream_t z_stream, hipEvent_t z_start) {
+                     hipStream_t z_stream, hipEvent_t z_start,
+                     std::uint32_t gpu_rows) {
   return DenseF16SsmGemmImpl<false>(w, x, conv_w, history, qkvz, convolved,
                                     n_tokens, m, k, channels, kernel, stream,
-                                    checkpoints, z_stream, z_start);
+                                    checkpoints, z_stream, z_start, gpu_rows);
 }
 
 bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
@@ -2899,14 +3160,16 @@ bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
                      std::uint32_t m, std::uint32_t k, std::uint32_t channels,
                      std::uint32_t kernel, hipStream_t stream,
                      PassCheckpoints checkpoints, hipStream_t z_stream,
-                     hipEvent_t z_start) {
+                     hipEvent_t z_start, std::uint32_t gpu_rows) {
   return weights_format == DenseWeights::kF16
              ? DenseF16SsmGemmImpl<true>(w, x, conv_w, history, qkvz, convolved,
                                          n_tokens, m, k, channels, kernel,
-                                         stream, checkpoints, z_stream, z_start)
-             : DenseF16SsmGemmImpl<false>(
-                   w, x, conv_w, history, qkvz, convolved, n_tokens, m, k,
-                   channels, kernel, stream, checkpoints, z_stream, z_start);
+                                         stream, checkpoints, z_stream, z_start,
+                                         gpu_rows)
+             : DenseF16SsmGemmImpl<false>(w, x, conv_w, history, qkvz,
+                                          convolved, n_tokens, m, k, channels,
+                                          kernel, stream, checkpoints, z_stream,
+                                          z_start, gpu_rows);
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

@@ -866,6 +866,46 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
+#ifdef GUFO_NPU
+  // NPU operand buffers for the shared-expert prefill offload (single bank:
+  // per group one A, one A_lo and 12 C buffers). Ported from gufo-npu-ref.
+  if (NpuGemm* npu = model.npu(); npu != nullptr) {
+    std::string npu_error;
+    const std::uint32_t groups =
+        std::clamp<std::uint32_t>(e->options_.max_batch / npu->tokens(), 1, 4);
+    bool ok = true;
+    for (std::uint32_t g = 0; g < groups && ok; ++g) {
+      const int a = npu->NewBuffer(npu->ABytes(), &npu_error);
+      const int a_lo = npu->NewBuffer(npu->ABytes(), &npu_error);
+      ok = a >= 0 && a_lo >= 0;
+      std::vector<int> cs;
+      for (std::uint32_t i = 0; i < 12 && ok; ++i) {
+        const int id = npu->NewBuffer(npu->CBytes(), &npu_error);
+        ok = id >= 0;
+        cs.push_back(id);
+      }
+      std::vector<int> cs_lo;
+      for (std::uint32_t i = 0; i < 12 && ok; ++i) {
+        const int id = npu->NewBuffer(npu->CBytes(), &npu_error);
+        ok = id >= 0;
+        cs_lo.push_back(id);
+      }
+      if (!ok) {
+        e->npu_a_.clear();
+        e->npu_a_lo_.clear();
+        e->npu_c_.clear();
+        e->npu_c_lo_.clear();
+        std::fprintf(stderr, "NPU buffers unavailable: %s\n",
+                     npu_error.c_str());
+        break;
+      }
+      e->npu_a_.push_back(a);
+      e->npu_a_lo_.push_back(a_lo);
+      e->npu_c_.insert(e->npu_c_.end(), cs.begin(), cs.end());
+      e->npu_c_lo_.insert(e->npu_c_lo_.end(), cs_lo.begin(), cs_lo.end());
+    }
+  }
+#endif
   if (model.has_mtp() || e->dflash2()) {
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
     // The draft token and its confidence (float bits), one host transfer.

@@ -815,7 +815,8 @@ private:
   /// cache); `out` then holds the gate projection, not the result.
   bool GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
                   const float* x, float* out, std::uint32_t n_tokens,
-                  const DeviceTensor* down, std::string* error_msg) const;
+                  const DeviceTensor* down, std::string* error_msg,
+                  const DeviceLayer* layer = nullptr) const;
   /// Reuse or populate the F16 activation staging buffer.
   void PrepareHalfInput(const float* x, std::uint32_t rows,
                         std::uint32_t cols) const;
@@ -875,7 +876,8 @@ private:
   bool Ple(const DeviceLayer& l, Session& s, std::uint32_t n_tokens, float* res,
            bool speculative, std::string* error_msg,
            bool embeddings_ready = false,
-           std::span<PrefillCheckpoint* const> checkpoints = {}) const;
+           std::span<PrefillCheckpoint* const> checkpoints = {},
+           std::uint32_t token_offset = 0) const;
   /// The LinearAttention stage (stages_); DefaultLinearAttention is its
   /// GGUF default.
   bool LinearAttention(const DeviceLayer& l, Session::LinearState& s,
@@ -946,6 +948,10 @@ private:
   /// Runs routed experts after the router and shared expert are ready.
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   std::uint32_t n_tokens, std::string* error_msg) const;
+  /// F16 routed experts (no quantized tile route): per-expert dense F16
+  /// GEMMs over compacted rows, then the shared MoeEpilogueRows tail.
+  bool MoeExpertsHalf(const DeviceLayer& l, const float* x, float* out,
+                      std::uint32_t n_tokens, std::string* error_msg) const;
   bool MoeBatch(const DeviceLayer& l, const float* x, float* out,
                 std::uint32_t rows, std::string* error) const;
   /// Whether a draft of `session` requesting the small head gets it.
@@ -972,6 +978,24 @@ private:
   bool DefaultMtpHead(const DeviceMixer& head, const float* res, bool token,
                       bool candidates, const Session* draft,
                       std::string* error_msg) const;
+  /// A whole projection an earlier prefetch submitted on the NPU for this
+  /// pass's first layer (two-bank prefill; c_ids are the per-group C buffer
+  /// ids in group-major order). ForwardBody waits for the ticket and
+  /// decodes the staged rows instead of running HcMix and the projection.
+  struct PreparedNpu {
+    bool valid{false};
+    bool linear{false};
+    std::uint32_t groups{0};
+    std::uint32_t slices{0};
+    const int* c_ids{nullptr};
+    /// Residual (lo) C buffers when hi+lo encoding is on (same layout).
+    const int* c_lo_ids{nullptr};
+    std::uint64_t ticket{0};
+    // Group plan: full_groups full groups of npu.tokens() rows plus one
+    // partial group of last_rows rows (run padded) when last_rows != 0.
+    std::uint32_t full_groups{0};
+    std::uint32_t last_rows{0};
+  };
   /// Enqueues one trunk batch (control and token upload through logits).
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
                    bool download_logits, bool speculative, bool sparse,
@@ -979,7 +1003,21 @@ private:
                    std::uint32_t first_layer, std::uint32_t end_layer,
                    std::string* error_msg,
                    std::span<PrefillCheckpoint* const> checkpoints = {},
-                   bool embeddings_ready = false) const;
+                   bool embeddings_ready = false, bool* normed_io = nullptr,
+                   bool* res16_io = nullptr,
+                   const PreparedNpu* prepared = nullptr,
+                   std::uint32_t token_offset = 0) const;
+  /// Two-bank prefill eligibility (GUFO_TWO_BANK + GUFO_NPU_WHOLE): the
+  /// chunk splits into two token banks advanced layer by layer so each
+  /// bank's whole NPU projection overlaps the other bank's GPU layer.
+  bool CanForwardPair(const Session& session, std::uint32_t n_tokens,
+                      std::uint32_t n_logits, std::uint32_t* nA,
+                      std::uint32_t* nB) const;
+  bool EnsureBankBScratch(std::string* error_msg) const;
+  bool ForwardPair(Session& session, std::span<const std::int32_t> tokens,
+                   std::uint32_t n_logits, float* logits,
+                   std::span<PrefillCheckpoint* const> checkpoints,
+                   std::string* error_msg) const;
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
@@ -1363,8 +1401,9 @@ private:
   mutable PlePrefetch prefetch_;
   mutable std::span<const std::int32_t> prefetch_next_;
   // Pinned host staging the launched (or captured) work reads and writes.
-  Session::Control* control_host_{nullptr};
-  std::int32_t* tokens_host_{nullptr};
+  // Mutable: two-bank prefill swaps in bank B's staging per range.
+  mutable Session::Control* control_host_{nullptr};
+  mutable std::int32_t* tokens_host_{nullptr};
   std::uint32_t* counts_host_{nullptr};
   /// Token rows the last expert-count download covers.
   mutable std::uint32_t counts_tokens_{0};
@@ -1408,6 +1447,41 @@ private:
   /// Set by GatedDense when s_.shexp_half holds the SwiGLU rows its F16
   /// down projection reads.
   mutable bool shexp_half_ready_{false};
+  /// Set by ForwardBody's prepared (two-bank) consumption when the SSM
+  /// convolution already ran from the NPU streams; DefaultLinearAttention
+  /// consumes it (projections_ready passes only) and clears it.
+  mutable bool proj_convolved_{false};
+  /// NPU GEMM operand buffers (single-bank v1): per group one A (hi), one
+  /// A_lo (residual) and kNpuSlicesMax C buffers. Empty when the NPU is off.
+  std::vector<int> npu_a_;
+  std::vector<int> npu_a_lo_;
+  std::vector<int> npu_c_;
+  /// Second C set for hi+lo residual activation encoding (two-bank
+  /// prefetch; see ForwardPair). Empty when unused.
+  std::vector<int> npu_c_lo_;
+  /// Two-bank prefill (GUFO_TWO_BANK): bank B's scratch set (row buffers
+  /// carved at max_batch/2 rows over bank A's shared buffers), its pinned
+  /// control/token staging, and its private NPU operand buffers. Allocated
+  /// lazily by EnsureBankBScratch.
+  mutable Scratch bank_b_scratch_{};
+  mutable bool bank_b_allocated_{false};
+  mutable Session::Control* bank_b_control_host_{nullptr};
+  mutable std::int32_t* bank_b_tokens_host_{nullptr};
+  mutable std::vector<int> npu_b_a_;
+  mutable std::vector<int> npu_b_a_lo_;
+  mutable std::vector<int> npu_b_c_;
+  mutable std::vector<int> npu_b_c_lo_;
+  /// Bank A's private NPU operand buffers for two-bank prefetch. Bank A
+  /// cannot use npu_a_/npu_c_: the shared-expert path reuses those buffers
+  /// between bank A's prefetch submit and its consumption wait, racing
+  /// the staged activations and outputs.
+  mutable std::vector<int> npu_pair_a_;
+  mutable std::vector<int> npu_pair_a_lo_;
+  mutable std::vector<int> npu_pair_c_;
+  mutable std::vector<int> npu_pair_c_lo_;
+  /// Device allocations CarveRowScratch took for bank_b_scratch_ (owned for
+  /// the executor's lifetime; freed only on a failed re-carve retry).
+  mutable std::vector<void*> bank_b_allocations_;
   // What s_.x_q8t / s_.x_half currently hold (input pointer, rows, cols,
   // and the half type), so a projection over the same rows skips its
   // activation pass. Cleared whenever the source buffer is rewritten.

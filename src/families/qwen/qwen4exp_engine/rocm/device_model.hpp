@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/primitives.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/npu_gemm.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
@@ -111,6 +112,20 @@ struct DeviceLayer {
   /// both are Q8_0, or both BF16 (stacked as F16); then ssm_qkv/ssm_gate are
   /// empty.
   DeviceTensor ssm_in;
+  /// NPU buffer ids of the six 1024-row slices of the z half of ssm_in (rows
+  /// 10240..16383) in block-float tile layout; empty when the NPU is off.
+  std::vector<int> npu_z;
+  /// NPU buffer ids of the 1024-row slices of the attention gate rows (four
+  /// heads each) of attn_qkv; empty when unused.
+  std::vector<int> npu_gate;
+  /// NPU buffer ids of the shared expert gate and up weights (640 rows each,
+  /// in 1024-row slices with the unused rows left unwritten); empty when
+  /// unused.
+  std::vector<int> npu_shexp;
+  /// Whole ssm_in slices (16) staged only when GUFO_NPU_WHOLE=1.
+  std::vector<int> npu_ssm_all;
+  /// Whole attn_qkv slices (13) staged only when GUFO_NPU_WHOLE=1.
+  std::vector<int> npu_qkv_all;
   /// alpha and beta rows stacked: [hidden -> 2 * v_heads] F16.
   DeviceTensor ssm_alpha_beta;
   DeviceTensor attn_q, attn_k, attn_v, attn_out, attn_q_norm, attn_k_norm,
@@ -226,7 +241,16 @@ public:
                                    std::string* error_msg);
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
+  /// The NPU GEMM engine, or null when the NPU is not in use.
+  NpuGemm* npu() const noexcept { return npu_.get(); }
+  /// Instruction program and padded token count of an NPU group of `rows`
+  /// rows (at most one full group). With the runtime-M program the group runs
+  /// at the smallest multiple of 512 that fits (at least 1024); otherwise only
+  /// a full group is served and the program id is -1.
+  int NpuProgramFor(std::uint32_t rows,
+                    std::uint32_t* run_tokens) const noexcept;
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
+  [[nodiscard]] bool stacked_parts() const noexcept { return stacked_parts_; }
   const DeviceLayer& mtp() const noexcept { return mtp_; }
   /// The heads of every trunk layer; the session state of the trunk's GDN and
   /// attention layers has this geometry.
@@ -272,6 +296,16 @@ private:
   bool has_mtp_{false};
   MixerHeads trunk_heads_;
   std::vector<void*> allocations_;
+  std::unique_ptr<NpuGemm> npu_;
+  /// Program id per padded group size / 512 (-1 when the runtime-M streams
+  /// are not loaded); index 8 is the full 4096-row group, program 0.
+  int npu_m_program_[9]{-1, -1, -1, -1, -1, -1, -1, -1, 0};
+  bool npu_m_runtime_{false};
+  /// Mixed-quant parts were stacked into ssm_in/attn_qkv at load (GSQ-RCO
+  /// IQ3 packs): their bf8 NPU weight tiles requantize too lossily for
+  /// whole-projection two-bank prefill, so the pair path stays off (the
+  /// slice and whole-token-split paths are unaffected).
+  bool stacked_parts_{false};
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};
   std::size_t max_q8_cols_{32};

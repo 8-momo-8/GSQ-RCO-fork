@@ -82,3 +82,23 @@ target_link_libraries(gufo_qwen_qwen4exp_engine PUBLIC
   hip::host
   roc::hipblas
   roc::hipblaslt)
+
+# Optional: offload dense prefill work to the XDNA2 NPU through XRT (see
+# rocm/npu_gemm.hpp; ported from gufo-npu-ref's Qwen4 two-bank prefill).
+# Exactly one of the real rocm/npu_gemm.cpp (NPU on) or the null-object
+# rocm/npu_gemm_stub.cpp (NPU off) is compiled to define the symbols.
+option(GUFO_ENABLE_NPU "Offload dense prefill work to the XDNA2 NPU" OFF)
+if (GUFO_ENABLE_NPU)
+  set(GUFO_XRT_INCLUDE_DIR "" CACHE PATH "Directory holding xrt/xrt_bo.h")
+  set(GUFO_XRT_LIB_DIR "/opt/xilinx/xrt/lib" CACHE PATH "XRT runtime libraries")
+  if (NOT EXISTS "${GUFO_XRT_INCLUDE_DIR}/xrt/xrt_bo.h")
+    message(FATAL_ERROR "GUFO_ENABLE_NPU needs GUFO_XRT_INCLUDE_DIR with xrt/xrt_bo.h")
+  endif()
+  target_sources(gufo_qwen_qwen4exp_engine PRIVATE rocm/npu_gemm.cpp)
+  target_include_directories(gufo_qwen_qwen4exp_engine PRIVATE ${GUFO_XRT_INCLUDE_DIR})
+  target_compile_definitions(gufo_qwen_qwen4exp_engine PUBLIC GUFO_NPU=1)
+  target_link_libraries(gufo_qwen_qwen4exp_engine PUBLIC
+    ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2 ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
+else()
+  target_sources(gufo_qwen_qwen4exp_engine PRIVATE rocm/npu_gemm_stub.cpp)
+endif()
