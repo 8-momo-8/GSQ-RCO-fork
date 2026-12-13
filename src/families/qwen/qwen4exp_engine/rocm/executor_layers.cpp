@@ -2913,8 +2913,14 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     }
     // Both GEMMs scattered their rows to (token, slot) order.
     if (lora)
-      pass_lora_->AddIndexedFp16(*lora, up_half, s_.down_e, slots,
-                                 {s_.ids, nullptr, nullptr}, stream_);
+      pass_lora_->AddIndexedFp16(
+          *lora, up_half, s_.down_e, slots,
+          {s_.ids,
+           nullptr,
+           nullptr,
+           LoraRegime(n_tokens),
+           {s_.routed_bounds, c.num_experts, s_.rows_slot}},
+          stream_);
     moe_lap(2);
     if (moe_timed)
       std::fprintf(stderr, "MOE rows=%u route=%.3f gated=%.3f down=%.3f ms\n",
