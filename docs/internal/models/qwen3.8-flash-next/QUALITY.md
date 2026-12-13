@@ -1,5 +1,48 @@
 # Qwen3.8 Flash-Next quality
 
+## TP=2 across two hosts, December 2026
+
+With TP=2 each rank computes half of every split block. Its precision
+contract:
+
+- Both ranks run the weight and activation encodings of one host.
+- Each rank's partial of a split block is F32, and the exchange carries it as
+  F32.
+- TP changes the order of the sums over a split block's halves, and fixes
+  MTP copy verification at its narrowest width of 8 rows on both ranks. Each rank
+  adds its own partial and the peer's, so both ranks add identical operands
+  and are bit-identical. Compare the two ranks' records with
+  `qwen38_flash_next_tp_probe --record RANK1 --compare RANK0 --exact`.
+- Against one host, outputs may differ by that summation order. On the
+  19-token prompt of `qwen38_flash_next_tp_probe` (UD-Q4_K_XL, MTP Q8_0), the
+  largest prefill logit difference is 0.85, and greedy output changes
+  formatting at token 12 of the second batch member.
+
+Against the F32 reference (`qwen38_flash_next_reference_probe`, the same
+prompt's last position):
+
+| run | max abs logit error | RMS error | KL(reference, run) | top token |
+| --- | --- | --- | --- | --- |
+| one host | 0.890 | 0.141 | 7.5e-5 | same |
+| TP=2 | 0.392 | 0.070 | 3.8e-4 | same |
+
+TP=2 halves the logit error but raises the KL divergence. This is one
+position of one prompt, measured on December 13, 2026.
+
+## GGUF text LoRA with F16 factors, December 12, 2026
+
+The [factor storage rule](../../../cli.md#text-models) stores all 192 HUIHUI-V2 tensors as F16. Two values in two tensors round to zero. Resident factors take 1,142,784 bytes, down from 2,285,568 bytes with FP32 storage. `qwen38_flash_next_text_lora_test` passes. Against the original GGUF values, the site oracle includes a rounding allowance for F32 tensors stored as F16 and reaches 0.103 and 0.103 of tolerance for HUIHUI-V2 with F32 and F16 inputs. With the adapter registered at scale zero, four greedy prompts of 96 tokens with `logprobs: 20` gave identical text, token strings and returned logprob fields to the parent build (up to 20 alternatives per position; some positions returned 17 to 19).
+
+Matched tokens, UD-Q4_K_XL with HUIHUI-V2 at scale 1 against the FP32-factor parent. One fixed history: `docs/models/qwen3.8-flash-next.md` at `d3765fac` (SHA-256 `86a3becd…5cae6`), the first 512 tokens of its tokenization, of which the first 256 are prefilled with `Session::Sync` and the next 255 fed one at a time with `Session::Evaluate` (the 512th is only predicted); the full-vocabulary logits after each prefix of 256 to 511 tokens (256 rows) are compared in float64 between an AR session of each build. The probe that does this is a few lines on `Model::RegisterLora`, `Session::InstallLora`, `Sync`, `Evaluate` and `Logits` and is not in the tree; `gpu_probe` cannot load an adapter. Each build reproduced its own logits bit for bit. The control is the FP32-factor build at scale 1.000001. One history on one adapter; it bounds nothing beyond it.
+
+| Against FP32 factors at scale 1 | KL mean | KL median | KL p99 | KL max | Top-1 agree | Same top-20 set | Max \|Δ logit\| |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| F16 storage, scale 1 | 0.00517 | 0.000612 | 0.0751 | 0.127 | 252/256 | 41/256 | 6.1 |
+| FP32 factors, scale 1.000001 | 0.00544 | 0.00068 | 0.0555 | 0.107 | 251/256 | 48/256 | 4.49 |
+| Stock (no adapter) | 0.025 | 0.00301 | 0.289 | 0.362 | 244/256 | 14/256 | 9.98 |
+
+On this history, mean KL with F16 storage was slightly below the scale control. The p99 was higher (0.0751 versus 0.0555), as was the maximum (0.127 versus 0.107). The difference from stock was about 4.8 times as large in mean KL.
+
 ## GGUF text LoRA, December 5, 2026
 
 Build `qwen38_flash_next_text_lora_test` (with `qwen38_flash_next_model_tests`).

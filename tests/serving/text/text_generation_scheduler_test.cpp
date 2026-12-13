@@ -1,6 +1,7 @@
 #include "src/serving/text/text_generation_scheduler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -33,10 +34,12 @@
 
 #include "src/cli/runner_cli.hpp"
 #include "src/formats/json/cpp/json.hpp"
+#include "src/platform/crypto/sha256.hpp"
 #include "src/platform/os/env.hpp"
 #include "src/platform/os/os_info.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/logging/trace.hpp"
+#include "src/runtime/lora/lora_leases.hpp"
 #include "src/runtime/mem/account.hpp"
 #include "src/runtime/mem/ledger.hpp"
 #include "src/runtime/model/prompt_too_long.hpp"
@@ -2550,6 +2553,79 @@ void TestOrdinaryAdapterTurnsOnRunner() {
     Expect(std::set<TextRunnerToken>(turns.begin() + i, turns.begin() + i + 6)
                    .size() == 6,
            "each ordinary round steps six distinct live rows");
+}
+
+// Steering vectors register beside LoRA files in one ID sequence; their
+// terms carry the scale alone and get their own cache identity.
+void TestSteeringSharesLoraSelection() {
+  using namespace gufo;
+  using Kind = ext::TextAdapterKind;
+  auto control = std::make_shared<FakeControl>();
+  auto runner = std::make_shared<AdapterRunner>(control);
+  server::TextLoraRegistry registry(
+      *runner, {{{"a", 1}, {"s", 2, Kind::kSteeringAblation}}, false});
+  const auto list = registry.List();
+  Expect(list.size() == 2 && list[0].kind == Kind::kLora &&
+             list[1].kind == Kind::kSteeringAblation && list[1].scale == 2,
+         "steering entries list in argument order with their kind");
+  const ext::TextLoraScale steer{1, 0.5F}, lora{0, 0.5F};
+  const auto steered = registry.Admit(std::span(&steer, 1));
+  const auto adapted = registry.Admit(std::span(&lora, 1));
+  Expect(steered && steered->terms && steered->terms->size() == 1 &&
+             steered->terms->front().multipliers.empty() &&
+             steered->terms->front().scale == 0.5F,
+         "a steering term carries its scale and no multipliers");
+  Expect(steered->identity != adapted->identity,
+         "steering and LoRA selections own distinct cache identities");
+  const auto check = [](const server::LoraSnapshot& selection,
+                        std::string_view cache, std::string_view snapshot) {
+    crypto::Sha256Hasher hash;
+    hash.Update(
+        {reinterpret_cast<const std::uint8_t*>(cache.data()), cache.size()});
+    hash.Update(std::array<std::uint8_t, 8>{});
+    hash.Update(selection->identity);
+    const server::RequestLora request(selection, nullptr);
+    Expect(std::ranges::equal(request.Selection(), hash.Finish()) &&
+               hip::PlanTags(*selection->terms).snapshot == snapshot,
+           "only selections with pairs use the factor numerics");
+    return request.Selection();
+  };
+  check(steered, "gufo-text-lora-fp32-v1", "");
+  constexpr auto cache = "gufo-text-lora-f16-v1";
+  constexpr auto snapshot = "gufo-device-lora-f16-v1";
+  check(adapted, cache, snapshot);
+  const auto mixed = [&](float pair_scale, float steer_scale) {
+    const ext::TextLoraScale scales[] = {{0, pair_scale}, {1, steer_scale}};
+    return check(registry.Admit(scales), cache, snapshot);
+  };
+  const auto both = mixed(1, 1);
+  Expect(both != mixed(0.5F, 1) && both != mixed(1, 0.5F),
+         "the mixed cache identity tracks both coefficients");
+  const ext::TextLoraScale off{1, 0};
+  Expect(!registry.Admit(std::span(&off, 1))->terms,
+         "a zero steering scale selects stock");
+  TextGenerationScheduler scheduler(
+      std::make_shared<TextRunnerPool>(runner, 2));
+  TextRequestMetadata metadata{};
+  metadata.lora = steered;
+  Expect(scheduler.Submit({1}, 4, 0.f, {}, false, std::move(metadata))
+                 .Wait()
+                 .completion_tokens == 4,
+         "a steered request completes");
+  // The fake accepts these paths; only the registry's own checks refuse them.
+  for (const char* path : {"wrong-kind", "with-ranks"}) {
+    std::string error;
+    try {
+      server::TextLoraRegistry wrong(
+          *runner, {{{path, 1, Kind::kSteeringAddition}}, false});
+    } catch (const std::invalid_argument& e) {
+      error = e.what();
+    }
+    Expect(
+        error.find("invalid steering vector registration") != std::string::npos,
+        "a steering registration of another kind or with ranks is "
+        "rejected");
+  }
 }
 
 // A caller without an adapter snapshot runs stock on a slot an adapted
