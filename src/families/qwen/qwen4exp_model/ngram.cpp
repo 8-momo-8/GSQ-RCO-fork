@@ -329,6 +329,28 @@ void NgramTable::Worker() {
     std::copy_n(jobs_.data() + next_job_, count, batch.data());
     next_job_ += count;
     lock.unlock();
+    // Large gathers are sorted by row, so each batch is an ascending span.
+    // Readahead the coalesced spans (gaps up to one page) before the reads.
+    if (count > 1 && !read_row_ && platform::kAdviseReachesOs &&
+        platform::FileValid(file_)) {
+      std::uint64_t run_start =
+          base_offset_ + std::uint64_t{batch[0].row} * row_bytes_;
+      std::uint64_t run_end = run_start + row_bytes_;
+      for (std::size_t i = 1; i < count; ++i) {
+        const std::uint64_t offset =
+            base_offset_ + std::uint64_t{batch[i].row} * row_bytes_;
+        if (offset <= run_end + kPage) {
+          run_end = std::max(run_end, offset + row_bytes_);
+        } else {
+          platform::Advise(file_, platform::AdviseHint::kWillNeed, run_start,
+                           run_end - run_start);
+          run_start = offset;
+          run_end = offset + row_bytes_;
+        }
+      }
+      platform::Advise(file_, platform::AdviseHint::kWillNeed, run_start,
+                       run_end - run_start);
+    }
     bool ok = true;
     for (std::size_t i = 0; i < count; ++i) {
       ok = ReadOne(batch[i].row, batch[i].dst, buf, batch[i].owner) && ok;
