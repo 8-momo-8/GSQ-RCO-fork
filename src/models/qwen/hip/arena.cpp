@@ -454,6 +454,7 @@ gufo::mem::StateDeclaration QwenGpuArena::DeclareState(
   const auto& shape = state.buffer(0).shape;
   (void)CheckedMultiply(CheckedMultiply(shape.segments, shape.rows),
                         shape.row_bytes);
+  (void)state.Fixed(kLoraScratchBytes);
   return state;
 }
 

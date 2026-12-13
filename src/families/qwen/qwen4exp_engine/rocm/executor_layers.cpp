@@ -24,7 +24,6 @@ bool OperatorTimesEnabled() {
   }();
   return on;
 }
-}  // namespace
 
 bool Executor::DenseNative(const DeviceTensor& w, const void* q8, float* out,
                            std::uint32_t n_tokens,
@@ -49,6 +48,11 @@ bool Executor::DenseNative(const DeviceTensor& w, const void* q8, float* out,
   return true;
 }
 
+hip::LowRankRegime LoraRegime(std::uint32_t rows) {
+  return MatrixRows(rows) ? hip::LowRankRegime::Matrix
+                          : hip::LowRankRegime::SmallRows;
+}
+}  // namespace
 bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
                      std::string* error_msg) const {
   // Dense Q4_K / IQ4_XS rows: the native copy carries 4.5 bits per weight
@@ -1644,7 +1648,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       return false;
     }
     if (lora) {
-      pass_lora_->AddFp16(*lora, out_half, out, n_tokens, stream_);
+      pass_lora_->AddFp16(*lora, out_half, out, n_tokens, LoraRegime(n_tokens),
+                          stream_);
       ++lora_half_adds_;
     }
     gdn_lap(3);
@@ -1668,7 +1673,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                        out, error_msg)
                : Dense(l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
   if (ok && lora)
-    pass_lora_->Add(*lora, s_.gdn_out, out, n_tokens, stream_);
+    pass_lora_->Add(*lora, s_.gdn_out, out, n_tokens, LoraRegime(n_tokens),
+                    stream_);
   gdn_lap(3);
   gdn_report();
   return ok;
@@ -1700,7 +1706,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
   // The output projection read the gated context rows.
   if (const auto site =
           project_output ? LoraAt(l, kLoraMixerOut) : std::nullopt)
-    pass_lora_->Add(*site, s_.ctx, out, n_tokens, stream_);
+    pass_lora_->Add(*site, s_.ctx, out, n_tokens, LoraRegime(n_tokens),
+                    stream_);
   if (project_output)
     SteerOutput(l, out, n_tokens, false);
   if (reduce_output_hook_ && project_output && &l != &model_->mtp()) {
@@ -2411,7 +2418,7 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
     }
     if (lora) {
       pass_lora_->AddFp16(*lora, s_.shexp_half, s_.shexp_out, n_tokens,
-                          stream_);
+                          LoraRegime(n_tokens), stream_);
       ++lora_half_adds_;
     }
     return true;
@@ -2419,7 +2426,8 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
   if (!Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens, error_msg))
     return false;
   if (lora)
-    pass_lora_->Add(*lora, s_.shexp_up, s_.shexp_out, n_tokens, stream_);
+    pass_lora_->Add(*lora, s_.shexp_up, s_.shexp_out, n_tokens,
+                    LoraRegime(n_tokens), stream_);
   return true;
 }
 
@@ -2435,7 +2443,9 @@ bool Executor::DefaultMoeFfn(const DeviceLayer& l,
   // The side stream runs them beside the routed experts. Any gain depends on
   // the workload: both paths read weights and can contend for DRAM. The shared
   // expert writes its own scratch and may quantize x into s_.x_q8t, so no
-  // main-stream work may use s_.x_q8t before JoinSide.
+  // main-stream work may use s_.x_q8t before JoinSide. The fork follows the
+  // mixer update and the routed path uses no dense LoRA scratch, so the
+  // shared expert can reuse the mixer's rank vector until the join.
   // Only SharedExpertOverlaps experts overlap: their kernels take stream_,
   // while the wide BF16, F16 and F32 routes go through BLAS handles bound to
   // the main stream.

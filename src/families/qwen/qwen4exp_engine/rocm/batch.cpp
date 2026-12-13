@@ -17,6 +17,8 @@ namespace {
 
 constexpr std::uint32_t kBatchSessions = 8;
 constexpr std::uint32_t kDecodeRows = 8;
+static_assert(kBatchSessions * kDecodeRows <=
+              hip::kLoraScratchFloats / hip::kLowRankMaxRank);
 static_assert(kBatchSessions * kDecodeRows <= Executor::kHookParkedRows,
               "a batched decode inside a layer hook must fit the parked rows");
 
@@ -1051,7 +1053,8 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     // The request LoRA's shared-down term runs on the shared expert's stream:
     // it reads and writes only the shared expert's rows.
     if (const auto site = LoraAt(l, kLoraSharedDown))
-      pass_lora_->Add(*site, base.shexp_up, base.shexp_out, rows, stream_);
+      pass_lora_->Add(*site, base.shexp_up, base.shexp_out, rows,
+                      hip::LowRankRegime::SmallRows, stream_);
   }
   if (overlap) {
     if (!Check(hipEventRecord(side_done_, side_stream_), error)) {
@@ -1806,7 +1809,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       // Every lane's F32 mixer rows, including a cancelled lane's zeros.
       if (const auto site = LoraAt(l, kLoraMixerOut))
         pass_lora_->Add(*site, l.linear ? base.gdn_out : base.ctx,
-                        base.block_out, rows, stream_);
+                        base.block_out, rows, hip::LowRankRegime::SmallRows,
+                        stream_);
       SteerOutput(l, base.block_out, rows, false);
       if (reduce_output_hook_ && &l != &model_->mtp() &&
           !stages_->ReduceOutput(
