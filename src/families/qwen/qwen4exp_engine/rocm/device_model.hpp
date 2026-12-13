@@ -43,6 +43,11 @@ struct DeviceTensor {
   /// is the encoding of both `native` and the model file.
   void* native{nullptr};
   core::GgmlType native_type{core::GgmlType::kF32};
+  /// The same F16 projection in 12.25 bits per weight, for one to eight token
+  /// rows (C12Weights in kernels.hpp); null where its K or its blocks do not
+  /// allow it.
+  void* c12{nullptr};
+  void* c12_side{nullptr};
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] const float* f32() const noexcept {
