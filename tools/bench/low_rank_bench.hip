@@ -74,24 +74,10 @@ T* Upload(const std::vector<T>& v) {
   return static_cast<T*>(p);
 }
 
-// Keep the FP64 reference on the values the kernel reads.
-struct Factor {
-  __half* half{};
-  float* single{};
-  void* data() const { return half ? static_cast<void*>(half) : single; }
-};
-lora::LowRankFactor View(Factor factor) {
-  return {factor.half, factor.single};
-}
-Factor UploadFactor(std::vector<float>& values, bool half_factors) {
-  if (!half_factors)
-    return {.single = Upload(values)};
-  std::vector<__half> half(values.size());
-  for (std::size_t i = 0; i < values.size(); ++i) {
-    half[i] = __float2half(values[i]);
-    values[i] = __half2float(half[i]);
-  }
-  return {.half = Upload(half)};
+// Device factor storage.
+using Factor = float;
+Factor* UploadFactor(const std::vector<float>& values) {
+  return Upload(values);
 }
 
 double Now() {
@@ -216,10 +202,10 @@ struct Dense {
   float* x32{};
   __half* x16{};
   float* y{};
-  Factor a[kSets]{}, b[kSets]{};
+  Factor *a[kSets]{}, *b[kSets]{};
   std::vector<float> hx, ha, hb;  // host x and site 0, as the kernel reads
 
-  void Fill(std::mt19937& rng, bool half_factors) {
+  void Fill(std::mt19937& rng) {
     const auto [name, in, out] = shape;
     std::normal_distribution<float> n(0.0F, 1.0F);
     hx.resize(static_cast<std::size_t>(rows) * in);
@@ -242,8 +228,8 @@ struct Dense {
         v = n(rng) * as;
       for (auto& v : fb)
         v = n(rng) * bs;
-      a[s] = UploadFactor(fa, half_factors);
-      b[s] = UploadFactor(fb, half_factors);
+      a[s] = UploadFactor(fa);
+      b[s] = UploadFactor(fb);
       if (s == 0) {
         ha = std::move(fa);
         hb = std::move(fb);
@@ -253,11 +239,11 @@ struct Dense {
   void Launch(unsigned set, hipStream_t stream) const {
     const auto [name, in, out] = shape;
     if (half)
-      lora::LaunchLowRankAddFp16(x16, View(a[set]), View(b[set]), 0.5F, y, rows,
-                                 in, out, rank, stream);
+      lora::LaunchLowRankAddFp16(x16, a[set], b[set], 0.5F, y, rows, in, out,
+                                 rank, stream);
     else
-      lora::LaunchLowRankAdd(x32, View(a[set]), View(b[set]), 0.5F, y, rows, in,
-                             out, rank, stream);
+      lora::LaunchLowRankAdd(x32, a[set], b[set], 0.5F, y, rows, in, out, rank,
+                             stream);
   }
   double Error(hipStream_t stream) const {
     const auto [name, in, out] = shape;
@@ -278,8 +264,8 @@ struct Dense {
                     static_cast<void*>(y)})
       (void)hipFree(p);
     for (unsigned s = 0; s < kSets; ++s) {
-      (void)hipFree(a[s].data());
-      (void)hipFree(b[s].data());
+      (void)hipFree(a[s]);
+      (void)hipFree(b[s]);
     }
   }
 };
@@ -288,8 +274,7 @@ struct Dense {
 // checked like the dense cells on its first 16 rows.
 bool Indexed(const Timer& timer, std::mt19937& rng, const std::string& filter,
              const std::vector<unsigned>& ranks,
-             const std::vector<unsigned>& rows_list, unsigned* cells,
-             bool half_factors) {
+             const std::vector<unsigned>& rows_list, unsigned* cells) {
   struct Stack {
     const char* name;
     unsigned in, out, experts;
@@ -317,16 +302,15 @@ bool Indexed(const Timer& timer, std::mt19937& rng, const std::string& filter,
             e = n(rng);
         for (int& id : ids)
           id = static_cast<int>(rng() % st.experts);
-        const Factor da = UploadFactor(a, half_factors),
-                     db = UploadFactor(b, half_factors);
+        Factor *da = UploadFactor(a), *db = UploadFactor(b);
         float* dx = Upload(x);
         int* di = Upload(ids);
         const std::size_t out_size = static_cast<std::size_t>(rows) * st.out;
         float* dy = Upload(std::vector<float>(out_size));
         const auto launch = [&](unsigned) {
-          lora::LaunchIndexedLowRankAdd(dx, View(da), View(db), 0.5F, dy, rows,
-                                        st.in, st.out, rank,
-                                        {di, nullptr, nullptr}, timer.stream);
+          lora::LaunchIndexedLowRankAdd(dx, da, db, 0.5F, dy, rows, st.in,
+                                        st.out, rank, {di, nullptr, nullptr},
+                                        timer.stream);
         };
         launch(0);
         std::vector<float> got(out_size);
@@ -358,8 +342,9 @@ bool Indexed(const Timer& timer, std::mt19937& rng, const std::string& filter,
                     cold * 1e6, err, passed ? "" : "\tFAIL");
         std::fflush(stdout);
         failed |= !passed;
-        for (void* p : {da.data(), db.data(), static_cast<void*>(dx),
-                        static_cast<void*>(di), static_cast<void*>(dy)})
+        for (void* p : {static_cast<void*>(da), static_cast<void*>(db),
+                        static_cast<void*>(dx), static_cast<void*>(di),
+                        static_cast<void*>(dy)})
           (void)hipFree(p);
       }
   return failed;
@@ -386,7 +371,7 @@ bool List(const std::string& text, std::vector<unsigned>* values) {
 
 int main(int argc, char** argv) {
   std::string filter;
-  bool indexed = false, half_factors = true;
+  bool indexed = false;
   Timer timer{nullptr, 0.15, true};
   std::vector<unsigned> ranks{1, 3, 16, 64}, rows_list;
   bool ok = true;
@@ -400,11 +385,7 @@ int main(int argc, char** argv) {
       timer.budget = ok ? ms[0] / 1000.0 : 0;
     } else if (arg == "--ranks" && i + 1 < argc)
       ok = List(argv[++i], &ranks);
-    else if (arg == "--factors" && i + 1 < argc) {
-      const std::string type = argv[++i];
-      half_factors = type == "f16";
-      ok = half_factors || type == "f32";
-    } else if (arg == "--rows" && i + 1 < argc)
+    else if (arg == "--rows" && i + 1 < argc)
       ok = List(argv[++i], &rows_list);
     else if (arg == "--no-cold")
       timer.cold = false;
@@ -414,12 +395,11 @@ int main(int argc, char** argv) {
       ok = false;
   }
   if (!ok) {
-    std::fprintf(
-        stderr,
-        "usage: %s [--factors f16|f32] [--filter TEXT] [--ranks 1,3,16,64] "
-        "[--rows 1,8,128,2048] [--ms N] [--no-cold] [--indexed]\n"
-        "(--indexed rows default to 8,64,1024,16384)\n",
-        argv[0]);
+    std::fprintf(stderr,
+                 "usage: %s [--filter TEXT] [--ranks 1,3,16,64] "
+                 "[--rows 1,8,128,2048] [--ms N] [--no-cold] [--indexed]\n"
+                 "(--indexed rows default to 8,64,1024,16384)\n",
+                 argv[0]);
     return 2;
   }
   if (rows_list.empty())
@@ -440,12 +420,10 @@ int main(int argc, char** argv) {
       timer.Hot([&](unsigned) { EmptyKernel<<<1, 32, 0, timer.stream>>>(); });
   std::printf("# empty kernel, back to back: %.2f us per launch\n",
               empty * 1e6);
-  std::printf("# factors: %s\n", half_factors ? "f16" : "f32");
   unsigned cells = 0;
   bool failed = false;
   if (indexed)
-    failed =
-        Indexed(timer, rng, filter, ranks, rows_list, &cells, half_factors);
+    failed = Indexed(timer, rng, filter, ranks, rows_list, &cells);
   else
     std::printf(
         "shape\tin\tout\trank\trows\tinput\thot_us\tcold_us\thot_GBps\terr\n");
@@ -461,7 +439,7 @@ int main(int argc, char** argv) {
             continue;
           ++cells;
           Dense c{shape, rank, rows, half};
-          c.Fill(rng, half_factors);
+          c.Fill(rng);
           const double err = c.Error(timer.stream);
           const bool passed = err <= kMaxError;
           const auto [hot, cold] = timer.Both(
@@ -470,7 +448,7 @@ int main(int argc, char** argv) {
           const double bytes =
               static_cast<double>(rows) * shape.in * (half ? 2 : 4) +
               static_cast<double>(rank) * (shape.in + shape.out) *
-                  (half_factors ? sizeof(__half) : sizeof(float)) +
+                  sizeof(Factor) +
               2.0 * rows * shape.out * sizeof(float);
           std::printf("%s\t%u\t%u\t%u\t%u\t%s\t%.2f\t%.2f\t%.1f\t%.2e%s\n",
                       shape.name, shape.in, shape.out, rank, rows,
