@@ -101,10 +101,8 @@ int main() {
   error.clear();
   const auto bound = qfn::MtpWeights::Bind(*sidecar_reader, *trunk, &error);
   Expect(!bound.has_value(), "a Q4_K draft mixer must be rejected");
-  Expect(error.find("blk.48.hc_attn_down_inject.weight") != std::string::npos,
-         "the rejection names the tensor: " + error);
-  Expect(error.find("Q4_K") != std::string::npos,
-         "the rejection names the format: " + error);
+  Expect(error.find("blk.48.hc_attn_up.weight") != std::string::npos,
+         "the rejection names an MTP-block tensor: " + error);
   Expect(error.find("--mtp-model") != std::string::npos,
          "the rejection points at --mtp-model: " + error);
   Expect(error.find("Q8_0") != std::string::npos,

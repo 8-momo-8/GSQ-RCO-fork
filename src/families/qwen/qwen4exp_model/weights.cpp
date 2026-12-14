@@ -80,7 +80,14 @@ struct Binder {
     const auto* info = reader.FindTensor(name);
     if (info == nullptr) {
       if (required) {
-        Fail("missing tensor " + name);
+        std::string message = "missing tensor " + name;
+        if (mtp_block) {
+          message +=
+              " for the MTP draft block: gufo cannot run MTP drafts in "
+              "this quantization. Pass --mtp-model with the model's "
+              "Q8_0 MTP sidecar.";
+        }
+        Fail(message);
       }
       return t;
     }
