@@ -195,8 +195,11 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
     // The two-bank NPU prefill programs are compiled for the GGUF's routed
     // count; changing slot counts under them would misbind. The override
     // is inert while NPU prefill is engaged.
-    const bool npu_prefill = std::getenv("GUFO_NPU_WHOLE") != nullptr ||
-                             std::getenv("GUFO_TWO_BANK") != nullptr;
+    const char* whole = std::getenv("GUFO_NPU_WHOLE");
+    const char* npu_dir = std::getenv("GUFO_NPU_DIR");
+    const bool npu_prefill =
+        whole != nullptr ? whole[0] != '\0' && whole[0] != '0'
+                         : npu_dir != nullptr && npu_dir[0] != '\0';
     if (!npu_prefill && used > 0 &&
         static_cast<std::uint32_t>(used) <= c.num_experts &&
         static_cast<std::uint32_t>(used) != c.num_experts_used) {

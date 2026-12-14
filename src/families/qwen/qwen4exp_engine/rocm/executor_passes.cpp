@@ -459,12 +459,10 @@ bool TbAttnEnabled() {
 bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
                               std::uint32_t n_logits, std::uint32_t* nA,
                               std::uint32_t* nB) const {
-  // GUFO_TWO_BANK=1 splits a prefill chunk of 8192+ tokens (a multiple of
-  // the 4096-token NPU group) into two banks. Ported from gufo-npu-ref,
-  // whose ForwardPair this mirrors.
-  const char* mode = std::getenv("GUFO_TWO_BANK");
-  if (mode == nullptr || mode[0] == '\0' || mode[0] == '0' ||
-      !NpuWholeEnabled()) {
+  // A healthy configured NPU uses two-bank prefill by default; the measured
+  // planner itself rejects short or unsupported chunks. GUFO_TWO_BANK=0
+  // restores ordinary chunking.
+  if (!NpuTwoBankEnabled()) {
     return false;
   }
   NpuGemm* npu = model_->npu();

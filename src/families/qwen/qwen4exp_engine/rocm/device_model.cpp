@@ -1545,8 +1545,12 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     // staged anything: the whole/two-bank routes run through model.npu().
     std::uint32_t whole_layers = 0;
     const char* whole_env = std::getenv("GUFO_NPU_WHOLE");
-    if (whole_env != nullptr && whole_env[0] != '\0' && whole_env[0] != '0' &&
-        npu.n() != 0) {
+    const char* npu_dir = std::getenv("GUFO_NPU_DIR");
+    const bool whole_enabled =
+        whole_env != nullptr
+            ? whole_env[0] != '\0' && whole_env[0] != '0'
+            : npu_dir != nullptr && npu_dir[0] != '\0';
+    if (whole_enabled && npu.n() != 0) {
       constexpr std::uint32_t kMaxWholeSlices = 12;
       std::uint32_t whole_ssm_layers = 0;
       for (auto& l : m->layers_) {

@@ -407,6 +407,8 @@ __global__ __launch_bounds__(256) void routed_iq_f16_kernel(
   const int expert = tile & 0xffff;
   const int t0 = (tile >> 16) * kSlots;
   const int begin = bounds[expert] + t0;
+  if (begin >= bounds[expert + 1])
+    return;  // narrow decode maps may include experts with no rows
   const int count =
       kSlots < bounds[expert + 1] - begin ? kSlots : bounds[expert + 1] - begin;
   const int live = (count + 15) / 16;

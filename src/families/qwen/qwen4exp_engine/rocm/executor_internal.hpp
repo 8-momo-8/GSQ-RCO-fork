@@ -604,16 +604,31 @@ inline void ZeroNpuPaddingRows(void* x_half, std::uint32_t n, std::uint32_t end,
                        std::size_t{end - n} * cols * sizeof(__half), stream);
 }
 
-/// GUFO_NPU_WHOLE=1 enables whole-projection NPU offload (ported from
-/// gufo-npu-ref): the NPU computes whole ssm_in / attn_qkv projections for
-/// alternating token groups while the GPU computes the rest, or for a
-/// whole two-bank prefill bank (see Executor::ForwardPair).
+/// A configured NPU enables whole-projection prefill offload by default;
+/// GUFO_NPU_WHOLE=0 opts out. The measured plan is gated to 4096+ rows and
+/// alternates token groups between the GPU and NPU (or uses ForwardPair for
+/// two-bank prefill).
 inline bool NpuWholeEnabled() {
   static const bool on = [] {
     const char* v = std::getenv("GUFO_NPU_WHOLE");
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+    if (v != nullptr)
+      return v[0] != '\0' && v[0] != '0';
+    const char* dir = std::getenv("GUFO_NPU_DIR");
+    return dir != nullptr && dir[0] != '\0';
   }();
   return on;
+}
+
+/// Two-bank prefill is the measured default when whole-projection NPU mode is
+/// available; GUFO_TWO_BANK=0 keeps the ordinary chunking policy.
+inline bool NpuTwoBankEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("GUFO_TWO_BANK");
+    if (v != nullptr)
+      return v[0] != '\0' && v[0] != '0';
+    return NpuWholeEnabled();
+  }();
+  return on && NpuWholeEnabled();
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

@@ -59,12 +59,14 @@ Three bugs were found and fixed in `executor_passes.cpp`/`executor.hpp`
    between bank A's prefetch submit and its consumption wait — a race
    the worker-thread XRT queue usually lost. Bank A now has private
    buffers (`npu_pair_*`), like bank B already had.
-Serve engages two-bank when `GUFO_TWO_BANK=1` and `GUFO_NPU_WHOLE=1`:
-the model's narrow prefill capacity widens to the 8192-token bank
-assembly (`Model::PrefillCapacity`), which is also the scheduler's pass
-width, so a serving chunk reaches `CanForwardPair`'s gate. Without the
-env pair, serve keeps the 4096-row narrow passes. Bench
-`--validate-prefill` remains the two-bank correctness evidence.
+With a healthy NPU loaded from `GUFO_NPU_DIR`, whole-projection offload and
+two-bank prefill are enabled automatically. Set `GUFO_NPU_WHOLE=0` or
+`GUFO_TWO_BANK=0` to disable either path. Two-bank mode widens the model's
+narrow prefill capacity to the 8192-token bank assembly
+(`Model::PrefillCapacity`), which is also the scheduler's pass width, so a
+serving chunk reaches `CanForwardPair`'s gate. The planner still rejects
+unsupported shapes and short chunks. Bench `--validate-prefill` remains the
+two-bank correctness evidence.
 † Ciru: XDNA provider + device plumbing built and verified in the release
 `.so`; its 30+ GPU wave-32 kernels do not lower to AIE2P yet (see below).
 
@@ -72,7 +74,7 @@ env pair, serve keeps the 4096-row narrow passes. Bench
 
 ```sh
 export LD_LIBRARY_PATH=/nix/store/f1sqyi01ryvc9gvmdlmb5m2h01p1c6f6-xrt-amdxdna-2.26-06c43a7/lib
-GUFO_NPU_DIR=~/ai/gufolab/GSQ-RCO-fork/tools/npu GUFO_NPU_WHOLE=1 GUFO_TWO_BANK=1 \
+GUFO_NPU_DIR=~/ai/gufolab/GSQ-RCO-fork/tools/npu \
   build/npu-port/gufo bench -m <gguf> -p 8192 -n 128 -r 1
 ```
 
@@ -82,14 +84,16 @@ password on file does not authenticate; it has not been needed.
 
 ## Modes (GGUF engine)
 
-1. **Slice (default with `GUFO_NPU_DIR`)** — NPU computes the z rows
+1. **Slice** — NPU computes the z rows
    (4096 of 12288) of `ssm_in` on linear layers + shared-expert gate/up.
    GPU computes QKV rows with fused conv. Overlap is within-layer.
    `GUFO_NPU_Z=0` / `GUFO_NPU_SHEXP=0` disable parts.
-2. **Whole 1-bank** (`GUFO_NPU_WHOLE=1`, <8192 tokens or pair-ineligible) —
+2. **Whole 1-bank** (default with a healthy NPU in `GUFO_NPU_DIR`, unless
+   `GUFO_NPU_WHOLE=0`; used below 8192 tokens or for pair-ineligible shapes) —
    token groups alternate GPU/NPU for whole `ssm_in`/`attn_qkv`; GDN
    convolves from `qkvz` (`convolved=false`).
-3. **Two-bank** (`GUFO_TWO_BANK=1`, needs whole) — ≥8192-token prefill chunks
+3. **Two-bank** (default with whole mode; `GUFO_TWO_BANK=0` opts out) —
+   ≥8192-token prefill chunks
    split into two token banks advanced layer-by-layer (`ForwardPair` in
    `executor_passes.cpp`). Each bank's whole projection is prefetched
    (HcMix + encode + submit) while the GPU runs the other bank's layer.
