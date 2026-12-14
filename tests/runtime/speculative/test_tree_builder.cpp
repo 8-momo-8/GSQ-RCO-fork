@@ -82,6 +82,17 @@ int main() {
       Expect(nd.parent >= 0 && static_cast<std::size_t>(nd.parent) < i,
              "decaying: parent precedes child in DFS order");
     }
+    // Every subtree must be a contiguous interval in the emitted DFS order.
+    for (std::size_t root = 1; root < t.count; ++root) {
+      const auto bit = static_cast<std::uint16_t>(1u << root);
+      std::size_t last = root;
+      for (std::size_t i = root + 1; i < t.count; ++i)
+        if (t.nodes[i].ancestors & bit)
+          last = i;
+      for (std::size_t i = root; i <= last; ++i)
+        Expect((t.nodes[i].ancestors & bit) != 0,
+               "decaying: DFS subtree is contiguous");
+    }
   }
   // Smaller budget.
   {

@@ -161,10 +161,49 @@ public:
             Leaf{leaf.prob, leaf.node, leaf.next_pos, leaf.next_cand + 1});
       }
     }
-    return Finish(tree, cand);
+    Tree ordered = DepthFirst(tree);
+    return Finish(ordered, cand);
   }
 
 private:
+  /// The best-first frontier determines which nodes fit the budget, but its
+  /// insertion order is not a DFS walk. Reorder the selected tree before
+  /// handing it to a verifier, and rebuild parent indices and ancestor masks
+  /// for the new node ids.
+  static Tree DepthFirst(const Tree& input) {
+    Tree output;
+    output.chain_expected_accepted = input.chain_expected_accepted;
+    if (input.count == 0)
+      return output;
+
+    std::array<std::size_t, kMaxNodes> order{};
+    std::size_t count = 0;
+    const auto visit = [&](auto&& self, std::size_t parent) -> void {
+      order[count++] = parent;
+      for (std::size_t i = 1; i < input.count; ++i)
+        if (input.nodes[i].parent == static_cast<std::int32_t>(parent))
+          self(self, i);
+    };
+    visit(visit, 0);
+    output.count = count;
+
+    std::array<std::int32_t, kMaxNodes> remap{};
+    for (std::size_t i = 0; i < count; ++i)
+      remap[order[i]] = static_cast<std::int32_t>(i);
+    for (std::size_t i = 0; i < count; ++i) {
+      const Node& old = input.nodes[order[i]];
+      Node& node = output.nodes[i];
+      node.token = old.token;
+      node.position = old.position;
+      node.parent = old.parent < 0 ? -1 : remap[old.parent];
+      node.ancestors = node.parent < 0
+                           ? 1
+                           : static_cast<std::uint16_t>(
+                                 output.nodes[node.parent].ancestors | (1u << i));
+    }
+    return output;
+  }
+
   // Expected accepted drafts of a tree: sum over nodes (excluding root)
   // of P(all ancestors accepted), where a node's path probability is the
   // product of candidate probabilities along the path.

@@ -35,6 +35,56 @@ or hardware-specific benchmark claims.
   the indexer. A different engine's attention kernel only matters if it
   supports this model's GDN/full-attention mix and this quantization.
 
+## Fresh Strix Halo cross-check (December 2026)
+
+Two Strix-focused llama.cpp forks provide more useful comparison data than
+generic GPU kernel libraries. Their results are not directly comparable to
+this engine: they use Vulkan or different ROCm builds, quantizations, and
+models. Treat each as a candidate implementation to profile, not a promised
+speedup.
+
+| Candidate | Reported evidence | Status here / next action |
+| --- | --- | --- |
+| Grouped decode matvecs | `halo-box/strix-llama.cpp` batches projections that reuse the same activation (for example gate/up pairs) into one launch. | We already have paired expert gate/up and fused decode mixing, but not every projection pair is grouped. Profile per-token launches and memory traffic; prioritize only a pair that appears in the trace. |
+| Fused MoE decode | The same fork fuses routing, weighted expert reduction, and the shared-expert gate on gfx1151. | Our expert dispatch and decode mixer already fuse parts of this path. Compare kernel boundaries and whether the shared branch causes a synchronization or extra activation read before attempting a larger fusion. |
+| Fused GDN decode | The fork fuses convolution, norm, gate, recurrence, and state copy for decode. | This engine already has `GdnDecodeFusedKernel`; compare its stage boundaries and register/occupancy behavior, rather than porting the feature wholesale. |
+| Adaptive speculative draft size | A Strix-focused fork reports adaptive DFlash2/MTP draft sizing; its Qwen3.8 dense DFlash2 example rises from 14.0 to 65.6 tok/s with a ROCmFPx FP4 sidecar, while its MoE MTP case is at parity with upstream. | This fork already adapts verification width and draft length. The remaining opportunity is a tree verifier that can recover alternate candidates, not another independent confidence threshold. Keep draft-format quantization separate from decoder scheduling when attributing any gain. |
+| RDNA3.5 Vulkan prefill kernels | A separate 8060S Vulkan fork reports +5–13% stock-K prefill in tested Qwen models, with generation within roughly 1.5% of upstream. It also reports long-context QSA/indexer work, but that is for a different model and its sparse-attention runtime. | Our measured 35B-A3B profile says the indexer is about 0.1% of decode kernel time, so that QSA path is not a decode target here. Vulkan prefill is worth a controlled backend comparison only if this engine's custom kernels can run on that backend. |
+| XDNA2 multi-column NPU | An independent NPU backend reports 35–51% prefill improvement over its one-column NPU configuration, but its own table shows Vulkan far faster for the 8B case and NPU decode at 0.65–1.40 tok/s. | Our NPU already partitions prefill work across available columns and its whole-projection route is gated by local measurements. The external result supports keeping the NPU on sufficiently large prefill work, not routing decode or small prompts to it. |
+
+The practical order is therefore: finish exact tree verification; then profile
+whether any ungrouped decode projection pair or MoE reduction remains material;
+then run a paired Vulkan-versus-HIP prefill test if the same model and kernel
+path are available on both. Do not spend time on generic AITER activation,
+NPU decode, or QSA/indexer rewrites without evidence from this model's trace.
+
+## Loom prefill diagnosis
+
+The local Ciru MASTERCLASS/Loom package is a useful same-SoC reference, but
+its results are not a pure backend A/B: its Qwen4 weights are repacked and
+calibrated into Wave32 G4/G3 layouts. Its reported 0-ULP claim is speculative
+output parity against its own AR path, not bit-identical quantization versus
+the original BF16 checkpoint. The package reports 94.01% top-1 agreement and
+mean KL 0.0494 against BF16 for its earlier tested release.
+
+| Loom choice | Evidence / comparison | What to test in qwen4exp |
+| --- | --- | --- |
+| Larger prefill chunks and shape specialization | Loom's `vision-dflash-1m-c8` uses 16,384-token chunks. Its `wide_prefill_capacity=4096` flips on `wide_stage` for a long prefill; that recording is constrained to one span and at least 128 rows, allowing compile-time removal of multi-span and small-row routes. Its context sweep reports about 3.75–3.99k tok/s from 2K through 16K rows. qwen4exp's recorded baseline preferred 4,096-token GGUF chunks, can take an isolated wide pass up to 14,208 rows, and has an NPU two-bank path from 8,192 rows. The current workspace has an uncommitted `PreferredPrefillChunk()` change to 8,192 rows; this has no matched Strix measurement yet. | Compare 4K, 8K, and 14K chunks for the same model, cold prompt, cache state, and concurrency. The fork already measured 32,640-row chunks as no faster and much larger in scratch memory, so the useful Loom idea is a single-span/large-row specialized recording as well as a wider chunk. |
+| G4/G3 Wave32 matrix layouts | Loom's custom G4/G3 tensors are packed for its gfx1151 Wave32 WMMA kernels. Its projection path publishes F16 activation rows directly and fuses QKV projection with convolution; the wide path overlaps Z projection with GDN scan work. | The closest port is a same-weight/shape matrix-kernel comparison, not a wholesale Loom program port. Current HIP routes already have F16 WMMA and a fused QKV/GDN prefill kernel, so first profile weight decode, activation conversion, and idle gaps in those paths. |
+| Chunked GDN | Loom uses `gdn_chunk_card` and `gdn_recur_window`, with fused convolution and concurrent Z projection. The package credits this chunked GDN path and 16K prefill tuning for its ~3.9k tok/s band. | This fork already has `GdnPrefillKernel`, fused QKV projection/convolution, and launches Z projection on a side stream while the main stream computes convolution, alpha/beta, and recurrence. Prior WY chunking and row-split rewrites regressed here. Compare per-stage timings on matched 8K/16K prompts; the remaining candidate is Loom's wide-stage shape specialization and scan scheduling, not basic Z overlap. |
+| Routed-expert prefill | Loom dispatches a dedicated F16 prefill route above 64 rows: grouped gate/up with SwiGLU, then routed down, using prebuilt expert task records and compacted token rows. The kernel supports the package's Q4_K/Q5_K expert tensors and a separate route for smaller row counts. | qwen4exp already compacts expert rows, pairs gate/up for wide Q4_K/Q5_K/Q8_0 and uses a 128-token WMMA map. Compare the dispatch threshold, routing metadata work, and weight layout on Q4_K before changing the IQ3 path; its current inline IQ dequant may be the larger format-specific cost. |
+| NPU use | Loom's current native package runs the ~3.9k tok/s prefill on GPU. Its NPU port note says provider/device plumbing exists but its GPU Wave32 kernels do not lower to XDNA AIE2P. | The speed report is not evidence that Loom is using the NPU. qwen4exp's measured NPU prefill wins remain a separate GPU+NPU route. |
+
+The strongest follow-up is a stage-by-stage paired profile at 8K and 16K
+between qwen4exp's Q4_K route and the Loom package on the same host. The
+recorded 4,357/4,627 tok/s Loom rows versus qwen4exp's 3,706/3,760 rows show a
+gap worth investigating, but the model packages use different packed weight
+layouts and calibrations, so those totals do not identify which kernel caused
+it. Inspect GDN, expert gate/up and down, dense projections, and per-chunk
+setup separately before porting code. Re-test single-span specialization
+first: unlike the 16K chunk itself, it can alter many dispatches without
+increasing the scratch arena beyond the current 14,208-row pass.
+
 ## Engine notes
 
 ### qwen4_fast and SGLang / SpecForge
@@ -116,3 +166,8 @@ Link: [ROCm AITER](https://github.com/ROCm/aiter).
 - [TensorRT-LLM speculative decoding](https://nvidia.github.io/TensorRT-LLM/advanced/speculative-decoding.html)
 - [llama.cpp speculative decoding](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md)
 - [qwen4_fast](https://github.com/chenwainuo/qwen4_fast)
+- [Strix-Halo/strix-llama.cpp](https://github.com/Strix-Halo/strix-llama.cpp)
+- [halo-box/strix-llama.cpp](https://github.com/halo-box/strix-llama.cpp)
+- [Qwen3.8 Strix Halo Vulkan fork discussion](https://github.com/ggml-org/llama.cpp/discussions/30282)
+- [AMD Quark Qwen3.6-35B-A3B Strix Halo report](https://rocm.blogs.amd.com/artificial-intelligence/quark-strix-halo/README.html)
+- [OllamaAMDNPU XDNA2 backend](https://github.com/Ian-Pratt/OllamaAMDNPU)

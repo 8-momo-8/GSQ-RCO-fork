@@ -15,6 +15,10 @@ Progress since first draft:
   per-position candidate probs, DFS output with ancestor masks;
   `qwen4exp.tree_builder` test passes. Synthetic decaying-confidence
   lattice: chain expected accepted 2.79 vs tree 3.34 (+20%).
+- The builder's best-first selection order was not itself DFS order. It now
+  reorders the selected nodes into DFS order and rebuilds parent ids and
+  ancestor masks before returning the tree. This fixes the input contract
+  needed by branch-state replay; target verification is still not wired.
 - Correction (measured later the same day): single-session decode/
   verify forwards already capture HIP graphs (`Executor::Run` in
   `executor_passes.cpp`, keyed by shape/mode/sparse/chain, positions
