@@ -226,5 +226,5 @@ either way.
 
 Practical guidance: clang23 builds are faster on prefill (+10%)
 and decode in this fork; clang24 matches upstream's toolchain.
-Pick per the table above; both build dirs currently carry clang24.
+Pick per the table above; both build dirs currently carry system clang 23 (the faster configuration, re-verified: validate-2048 RMSE 0.569711, NPU pp8192 3940).
 NPU active command: `GUFO_NPU_DIR=$PWD/tools/npu ./build/npu-port/gufo serve llm ...`
