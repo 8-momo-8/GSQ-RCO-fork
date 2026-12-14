@@ -348,8 +348,8 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
       if (!D.reader)
         throw std::runtime_error(err);
       const GgufReader& r = *D.reader;
-      const std::string arch =
-          r.GetMetadataString("general.architecture").value_or("");
+      const std::string arch(
+          r.GetMetadataString("general.architecture").value_or(""));
       if (arch != "dflash" && arch != "dflash2" && arch != "qwen3_dflash2")
         throw std::runtime_error("not a DFlash2 GGUF (general.architecture='" +
                                  arch + "', expected 'dflash')");
