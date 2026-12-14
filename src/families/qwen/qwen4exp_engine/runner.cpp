@@ -305,7 +305,8 @@ public:
     // require the validated full artifact fingerprints below.
     if (!artifact_fingerprint.empty()) {
       // A DFlash2 drafter's identity arrives as the draft fingerprint.
-      const bool dflash2 = !use_mtp_ && model_->HasDflash2();
+      const bool dflash2 =
+          (!use_mtp_ && model_->HasDflash2()) || model_->SpeculativeAuto();
       component_identity_ = Qwen4expCompatibilityIdentity(
           model_->traits(), artifact_fingerprint,
           use_mtp_ ? mtp_fingerprint : std::string{}, use_mtp_, max_context_,
@@ -932,7 +933,8 @@ std::shared_ptr<ext::TextModelRunner> CreateQwen4expTextRunner(
     std::string artifact_fingerprint, std::string draft_artifact_fingerprint,
     std::string_view artifact_scheme, std::string_view draft_scheme) {
   const bool use_mtp =
-      speculative_config.backend == ext::TextSpeculativeBackend::kMtp;
+      speculative_config.backend == ext::TextSpeculativeBackend::kMtp ||
+      speculative_config.backend == ext::TextSpeculativeBackend::kAuto;
   return std::make_shared<Qwen4expTextRunner>(
       std::move(model), max_context, use_mtp,
       speculative_config.max_draft_tokens, std::move(artifact_fingerprint),
@@ -970,10 +972,14 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                           &rope_scaling, error)) {
     return nullptr;
   }
+  const bool use_auto =
+      options.speculative.backend == ext::TextSpeculativeBackend::kAuto;
   const bool use_mtp =
-      options.speculative.backend == ext::TextSpeculativeBackend::kMtp;
+      options.speculative.backend == ext::TextSpeculativeBackend::kMtp ||
+      use_auto;
   const bool use_dflash =
-      options.speculative.backend == ext::TextSpeculativeBackend::kDFlash;
+      options.speculative.backend == ext::TextSpeculativeBackend::kDFlash ||
+      use_auto;
   if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled &&
       !use_mtp && !use_dflash) {
     if (error)
@@ -1001,6 +1007,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .mtp_model_path = use_mtp ? mtp_path : std::string{},
           .dflash_model_path =
               use_dflash ? options.speculative.draft_model_path : std::string{},
+          .speculative_auto = use_auto,
           .vision_model_path = options.vision_model_path,
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),
@@ -1106,7 +1113,10 @@ std::shared_ptr<ext::TextModelRunner> CreateQwen4expTextRunner(
   const std::uint32_t qwen4exp_native_context =
       reader->GetMetadataUint32("qwen4exp.context_length").value_or(0);
   const std::string gguf_mtp_path = traits.ResolveMtpPath(
-      *reader, options.model_path, options.speculative.draft_model_path);
+      *reader, options.model_path,
+      options.speculative.backend == ext::TextSpeculativeBackend::kAuto
+          ? std::string{}
+          : options.speculative.draft_model_path);
   const auto gguf_fingerprints = [&](const Model&, bool use_mtp,
                                      Fingerprints* ids,
                                      std::string* fingerprint_error) {

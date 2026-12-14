@@ -135,7 +135,7 @@ impl DraftOptions {
         if index != self.speculative {
             return None;
         }
-        if matches!(value, b"none" | b"off" | b"mtp" | b"dflash2" | b"dspark") {
+        if matches!(value, b"none" | b"off" | b"mtp" | b"dflash2" | b"dspark" | b"auto") {
             return Some(Ok(()));
         }
         Some(Err(match self.wording {

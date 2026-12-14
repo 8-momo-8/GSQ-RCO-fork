@@ -154,7 +154,8 @@ std::shared_ptr<Model> Model::Load(
     AssignError(error_msg, "draft token limit must be positive");
     return nullptr;
   }
-  if (!options.mtp_model_path.empty() && !options.dflash_model_path.empty()) {
+  if (!options.speculative_auto && !options.mtp_model_path.empty() &&
+      !options.dflash_model_path.empty()) {
     AssignError(error_msg, "MTP and DFlash2 drafters are exclusive");
     return nullptr;
   }
@@ -1423,6 +1424,8 @@ struct Session::PendingDecode {
   std::array<float, Dflash2::kMaxDraft> d2_top{};
   /// The session's first row in a batched pass (DecodeBatchImpl).
   std::uint32_t batch_offset{0};
+  /// PrepareDecode start, for `--speculative auto` EMA accounting.
+  std::chrono::steady_clock::time_point auto_started{};
 };
 
 bool Session::GateStops(const PendingDecode& pending) {
@@ -2005,11 +2008,32 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // planned greedy batch keeps the planned width as its cap. The controller
   // still backs off to AR.
   std::uint32_t drafts = 0;
-  const bool d2 = D2Enabled() && cap > 1;
+  const bool d2_available = D2Enabled() && cap > 1;
+  // `--speculative auto`: both drafters attached; pick per request by
+  // committed tokens/sec (sampled requests stay on DFlash2, whose
+  // rejection-sampling proposals are already batched). Unmeasured
+  // backends are tried first so both EMAs get data.
+  bool pick_d2 = true;
+  if (model_->options_.speculative_auto && d2_available && MtpEnabled() &&
+      cap > 1) {
+    if (sampler.config().uses_random_sampling()) {
+      pick_d2 = true;
+    } else if (auto_ema_d2_ == 0.0 && auto_ema_mtp_ == 0.0) {
+      pick_d2 = true;
+    } else if (auto_ema_d2_ == 0.0) {
+      pick_d2 = true;
+    } else if (auto_ema_mtp_ == 0.0) {
+      pick_d2 = false;
+    } else {
+      pick_d2 = auto_ema_d2_ >= auto_ema_mtp_;
+    }
+  }
+  const bool d2 = d2_available && pick_d2;
+  pending->auto_started = std::chrono::steady_clock::now();
   if (d2)  // propose the full block; the policy picks the width after
     drafts = std::min<std::uint32_t>(static_cast<std::uint32_t>(cap - 1),
                                      model_->options_.max_draft_tokens);
-  if (MtpEnabled() && cap > 1) {
+  if (MtpEnabled() && cap > 1 && !d2) {
     drafts = batch_drafts ? std::min<std::uint32_t>(*batch_drafts, cap - 1)
                           : draft_length_.Choose(
                                 static_cast<std::uint32_t>(cap - 1),
@@ -2572,6 +2596,23 @@ bool Session::DecodeStep(std::size_t max_tokens,
   }
   const bool ok = FinishDecode(request, pending, error_msg);
   valid_ = ok;
+  if (ok && model_->options_.speculative_auto && pending.speculative &&
+      !result->tokens.empty()) {
+    const double seconds = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() -
+                               pending.auto_started)
+                               .count();
+    const double tps = seconds > 0.0
+                           ? static_cast<double>(result->tokens.size()) /
+                                 seconds
+                           : 0.0;
+    double& ema = pending.d2_proposed ? auto_ema_d2_ : auto_ema_mtp_;
+    const bool neural =
+        pending.d2_proposed ||
+        pending.chain.size() > 1 + pending.lookup + pending.grammar_draft;
+    if (neural && tps > 0.0)
+      ema = ema == 0.0 ? tps : 0.7 * ema + 0.3 * tps;
+  }
   return ok;
 }
 

@@ -910,6 +910,9 @@ enum class TextSpeculativeBackend : std::uint8_t {
   kDFlash,
   kDSpark,
   kMtp,
+  /// Both MTP and DFlash2 attached; per-request selection by committed
+  /// tokens/sec (sampled requests stay on DFlash2).
+  kAuto,
 };
 
 enum class TextDFlashDraftPolicy : std::uint8_t {

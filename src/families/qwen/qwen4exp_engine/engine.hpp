@@ -70,6 +70,8 @@ struct ModelOptions {
   /// Optional DFlash2 draft model (incoai's Q4_K_M GGUF, dflash2.hpp); the
   /// alternative to `mtp_model_path`.
   std::string dflash_model_path;
+  /// `--speculative auto`: both drafters attached, per-request selection.
+  bool speculative_auto{false};
   /// Maximum proposals per cycle; acceptance history selects the length.
   std::uint32_t max_draft_tokens = kMaxMtpDraftTokens;
   std::string vision_model_path;
@@ -162,6 +164,9 @@ public:
   }
   [[nodiscard]] bool HasMtp() const noexcept;
   [[nodiscard]] bool HasDflash2() const noexcept { return dflash_ != nullptr; }
+  [[nodiscard]] bool SpeculativeAuto() const noexcept {
+    return options_.speculative_auto;
+  }
   /// Trunk tensors the official GGUF keeps in F32 but this artifact stores
   /// as Q8_0 (see `ExpandedQ8_0Tensors`). The official MTP sidecar ships its
   /// inject as Q8_0, so the draft block is not counted.
@@ -546,6 +551,10 @@ private:
   MtpLengthController draft_length_;
   /// Index of tokens_ for prompt lookup (single-session MTP drafts).
   speculative::PromptLookup<> lookup_;
+  /// `--speculative auto` backend selection: EMA of committed tokens/sec
+  /// per drafter (0 = unmeasured). Sampled requests always use DFlash2.
+  double auto_ema_mtp_{0.0};
+  double auto_ema_d2_{0.0};
   /// Cached position of the first `</think>` committed in the current request
   /// (at or after `lookup_`'s `request_start`), recomputed lazily from
   /// `tokens_` so snapshots need no extra state.

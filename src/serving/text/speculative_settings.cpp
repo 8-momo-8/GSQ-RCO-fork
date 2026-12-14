@@ -13,7 +13,7 @@ namespace {
 /// The host's settings for a backend no provider declares.
 ext::TextSpeculativeDefaults HostDefaults(std::string_view backend) {
   ext::TextSpeculativeDefaults defaults{.backend = std::string(backend)};
-  if (backend == "dflash2") {
+  if (backend == "dflash2" || backend == "auto") {
     defaults.draft_policies = {"fixed", "adaptive"};
   }
   return defaults;
@@ -85,6 +85,9 @@ ext::TextSpeculativeConfig SpeculativeConfigFor(
   if (backend == "mtp") {
     config.backend = ext::TextSpeculativeBackend::kMtp;
     config.draft_model_path = mtp_model_path;
+  } else if (backend == "auto") {
+    config.backend = ext::TextSpeculativeBackend::kAuto;
+    config.draft_model_path = dflash_model_path;
   } else if (backend == "dflash2") {
     config.backend = ext::TextSpeculativeBackend::kDFlash;
     config.draft_model_path = dflash_model_path;
@@ -102,7 +105,7 @@ std::string DefaultMtpModelPath(std::string_view backend,
                                 const core::GgufReader& reader,
                                 const std::string& model_path,
                                 const std::string& mtp_model_path) {
-  if (backend != "mtp" || !mtp_model_path.empty())
+  if ((backend != "mtp" && backend != "auto") || !mtp_model_path.empty())
     return mtp_model_path;
   const auto architecture = reader.GetMetadataString("general.architecture");
   if (!architecture || architecture->empty())
@@ -148,7 +151,7 @@ void RequireDraftModel(std::string_view backend,
         "MTP requires --mtp-model PATH: this GGUF carries no MTP block of "
         "its own. Pass the model's separate MTP draft GGUF.");
   }
-  throw std::invalid_argument(backend == "dflash2"
+  throw std::invalid_argument(backend == "dflash2" || backend == "auto"
                                   ? "DFlash2 requires --dflash-model"
                                   : "DSpark requires --dspark-model");
 }

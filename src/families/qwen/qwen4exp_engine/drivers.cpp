@@ -180,9 +180,10 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
     std::chrono::steady_clock::time_point load_start) {
   const std::string name(traits.display_name());
   std::string error;
+  const bool auto_backend = opt.speculative_backend == "auto";
   if (opt.force_cpu ||
       (!opt.speculative_backend.empty() && opt.speculative_backend != "mtp" &&
-       opt.speculative_backend != "dflash2") ||
+       opt.speculative_backend != "dflash2" && !auto_backend) ||
       (!opt.speculative_backend.empty() && opt.min_draft_tokens != 1)) {
     std::cerr << name
               << " requires ROCm and supports MTP and DFlash2 with "
@@ -197,12 +198,16 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
   auto model = models::qwen4exp::Model::Load(
       opt.model_path,
       {.max_context = kDefaultContext,
-       .mtp_model_path = opt.speculative_backend == "mtp"
-                             ? traits.ResolveMtpPath(reader, opt.model_path,
-                                                     opt.mtp_model_path)
-                             : "",
+       .mtp_model_path =
+           (opt.speculative_backend == "mtp" || auto_backend)
+               ? traits.ResolveMtpPath(reader, opt.model_path,
+                                       opt.mtp_model_path)
+               : "",
        .dflash_model_path =
-           opt.speculative_backend == "dflash2" ? opt.dflash_model_path : "",
+           (opt.speculative_backend == "dflash2" || auto_backend)
+               ? opt.dflash_model_path
+               : "",
+       .speculative_auto = auto_backend,
        .max_draft_tokens = opt.draft_tokens,
        .vision_model_path = opt.vision_model_path,
        .traits = &traits,
@@ -303,20 +308,23 @@ int RunQwen4expBenchmarkImpl(
   const std::size_t required_context = Qwen4expBenchContext(options);
   const bool mtp = options.speculative_backend == "mtp";
   const bool dflash = options.speculative_backend == "dflash2";
-  if (!options.speculative_backend.empty() && !mtp && !dflash) {
+  const bool auto_backend = options.speculative_backend == "auto";
+  if (!options.speculative_backend.empty() && !mtp && !dflash &&
+      !auto_backend) {
     std::cerr << "Error: " << name
-              << " supports --speculative mtp, dflash2 or off\n";
+              << " supports --speculative mtp, dflash2, auto or off\n";
     return 1;
   }
-  if (dflash && options.dflash_model_path.empty()) {
+  if ((dflash || auto_backend) && options.dflash_model_path.empty()) {
     std::cerr << "Error: --speculative dflash2 requires --dflash-model\n";
     return 1;
   }
   const std::string mtp_path =
-      mtp ? traits.ResolveMtpPath(*reader, options.model_path,
+      (mtp || auto_backend)
+          ? traits.ResolveMtpPath(*reader, options.model_path,
                                   options.mtp_model_path)
           : std::string{};
-  if (mtp && mtp_path.empty()) {
+  if ((mtp || auto_backend) && mtp_path.empty()) {
     std::cerr << "Error: --speculative mtp requires --mtp-model or a GGUF "
                  "with its MTP block\n";
     return 1;
@@ -327,7 +335,7 @@ int RunQwen4expBenchmarkImpl(
                  "benchmark for concurrent requests\n";
     return 1;
   }
-  if ((mtp || dflash) && options.min_draft_tokens != 1) {
+  if ((mtp || dflash || auto_backend) && options.min_draft_tokens != 1) {
     std::cerr << "Error: " << name
               << " MTP and DFlash2 require "
                  "--min-draft-tokens 1\n";
@@ -356,7 +364,9 @@ int RunQwen4expBenchmarkImpl(
       qfn::ModelOptions{
           .max_context = static_cast<std::uint32_t>(required_context),
           .mtp_model_path = mtp_path,
-          .dflash_model_path = dflash ? options.dflash_model_path : "",
+          .dflash_model_path =
+              (dflash || auto_backend) ? options.dflash_model_path : "",
+          .speculative_auto = auto_backend,
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
           .rope_scaling = rope_scaling,
           .traits = &traits,
