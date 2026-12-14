@@ -91,6 +91,42 @@ void TestReasoningBudgetForcesTheEnd() {
   Expect(!copy.ForcedToken(), "a restart resets the reasoning budget");
 }
 
+void TestReasoningLoopGuardForcesTheEnd() {
+  SamplingConfig config;
+  config.reasoning_budget = Budget(100000);
+  SamplerState sampler(config);
+  const std::vector<TokenId> block{4, 5, 6, 7, 4, 5, 6, 7};
+  for (int rep = 0; rep < 11; ++rep)
+    for (const TokenId token : block)
+      sampler.Accept(token);
+  Expect(!sampler.ForcedToken(),
+         "loop guard does not fire below 96 reasoning tokens");
+  for (const TokenId token : block)
+    sampler.Accept(token);
+  Expect(sampler.ForcedToken() == TokenId{3},
+         "loop guard forces the reasoning end on an exact repeating cycle");
+  // Non-repeating reasoning never fires the guard.
+  SamplerState calm(config);
+  for (TokenId token = 4; token < 4 + 300; ++token)
+    calm.Accept(token % 8 == 3 ? 6 : token);
+  Expect(!calm.ForcedToken(), "loop guard ignores non-repeating reasoning");
+  // Draw-state restore replays the guard at the same token.
+  SamplerState replay(config);
+  for (int rep = 0; rep < 11; ++rep)
+    for (const TokenId token : block)
+      replay.Accept(token);
+  auto saved = replay.SaveDrawState();
+  for (const TokenId token : block)
+    replay.Accept(token);
+  Expect(replay.ForcedToken() == TokenId{3}, "guard fires before restore");
+  replay.RestoreDrawState(saved);
+  Expect(!replay.ForcedToken(), "restore rewinds the guard tail");
+  for (const TokenId token : block)
+    replay.Accept(token);
+  Expect(replay.ForcedToken() == TokenId{3},
+         "guard refires identically after restore (seeded replay)");
+}
+
 void TestReasoningBudgetWaitsForOpener() {
   auto budget = std::make_shared<ReasoningBudget>(*Budget(2));
   budget->opener = 9;
@@ -913,6 +949,7 @@ int main() {
   TestConstrainedGreedyMatchesMaskedRow();
   TestRawLogprobs();
   TestReasoningBudgetForcesTheEnd();
+  TestReasoningLoopGuardForcesTheEnd();
   TestReasoningBudgetWaitsForOpener();
   TestEarlyEndAndNoBudget();
   TestReasoningBudgetMatchesLlamaCpp();

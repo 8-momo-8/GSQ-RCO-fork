@@ -187,16 +187,34 @@ public:
   void SetRngState(std::uint64_t state) noexcept;
   /// Publish RNG and any deferred draw without accepting tentative history.
   void CopyDrawStateFrom(const SamplerState& other) noexcept;
+  enum class ReasoningPhase : std::uint8_t {
+    kOff,
+    kWaitingOpen,
+    kCounting,
+    kWaitingUtf8,
+    kForcing,
+  };
   struct DrawState {
     std::uint64_t rng;
     std::optional<TokenId> pending;
+    // Reasoning machine + loop-guard tail, rewound with the draw state so
+    // a replayed request forces/detects at the same token (seeded replay).
+    ReasoningPhase phase{ReasoningPhase::kOff};
+    std::size_t remaining{0};
+    std::size_t forced{0};
+    std::vector<TokenId> reasoning_tail;
   };
   [[nodiscard]] DrawState SaveDrawState() const noexcept {
-    return {rng_state_, pending_sample_};
+    return {rng_state_,           pending_sample_,   reasoning_phase_,
+            reasoning_remaining_, reasoning_forced_, reasoning_tail_};
   }
   void RestoreDrawState(DrawState state) noexcept {
     rng_state_ = state.rng;
     pending_sample_ = state.pending;
+    reasoning_phase_ = state.phase;
+    reasoning_remaining_ = state.remaining;
+    reasoning_forced_ = state.forced;
+    reasoning_tail_ = std::move(state.reasoning_tail);
   }
 
   /// Starts a request: tokens initialize repetition only; generated counts
@@ -273,16 +291,12 @@ private:
   std::vector<TokenPenalty> penalty_counts_;
   std::uint64_t rng_state_{0};
   std::optional<TokenId> pending_sample_;
-  enum class ReasoningPhase : std::uint8_t {
-    kOff,
-    kWaitingOpen,
-    kCounting,
-    kWaitingUtf8,
-    kForcing,
-  };
   ReasoningPhase reasoning_phase_{ReasoningPhase::kOff};
   std::size_t reasoning_remaining_{0};
   std::size_t reasoning_forced_{0};
+  /// Recent reasoning-phase tokens (capped) for the loop guard: an exact
+  /// repeating tail cycle closes reasoning early, like a spent budget.
+  std::vector<TokenId> reasoning_tail_;
 };
 
 [[nodiscard]] std::uint64_t NextRandom(std::uint64_t* state);

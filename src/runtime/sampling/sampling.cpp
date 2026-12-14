@@ -722,8 +722,41 @@ void SamplerState::OpenReasoning() {
   const auto& budget = *config_.reasoning_budget;
   reasoning_remaining_ = budget.tokens;
   reasoning_forced_ = 0;
+  reasoning_tail_.clear();
   reasoning_phase_ =
       budget.tokens == 0 ? ReasoningPhase::kForcing : ReasoningPhase::kCounting;
+}
+
+/// Exact repeating-cycle detection on the reasoning token tail (ported
+/// from qwen4_fast's thinking-loop guard): true when the tail ends with at
+/// least max(4, ceil(96/p)) consecutive copies of a p-token block, for some
+/// period p in [6, 128]. The 2-point prefilter keeps the amortized cost
+/// near O(max period) per token.
+bool ReasoningLoopAtTail(std::span<const TokenId> tail) {
+  constexpr std::size_t kMinPeriod = 6;
+  constexpr std::size_t kMaxPeriod = 128;
+  constexpr std::size_t kMinRepeats = 4;
+  constexpr std::size_t kMinTotal = 96;
+  const std::size_t n = tail.size();
+  if (n < kMinTotal)
+    return false;
+  const TokenId last = tail[n - 1];
+  const std::size_t max_p = std::min(kMaxPeriod, n / kMinRepeats);
+  for (std::size_t p = kMinPeriod; p <= max_p; ++p) {
+    if (tail[n - 1 - p] != last || tail[n - 1 - 2 * p] != last)
+      continue;
+    const std::size_t reps = std::max(kMinRepeats, (kMinTotal + p - 1) / p);
+    if (n < p * reps)
+      continue;
+    bool matched = true;
+    for (std::size_t r = 2; r <= reps && matched; ++r)
+      for (std::size_t i = 0; i < p; ++i)
+        if (tail[n - r * p + i] != tail[n - p + i])
+          matched = false;
+    if (matched)
+      return true;
+  }
+  return false;
 }
 
 // Mirrors llama.cpp common_reasoning_budget_accept: the forcing phase advances
@@ -756,8 +789,14 @@ void SamplerState::AdvanceReasoning(TokenId token) {
   const bool complete = !budget.partial_utf8 ||
                         token >= budget.partial_utf8->size() ||
                         !(*budget.partial_utf8)[token];
-  if (reasoning_phase_ == ReasoningPhase::kCounting &&
-      --reasoning_remaining_ != 0)
+  reasoning_tail_.push_back(token);
+  if (reasoning_tail_.size() > 1024)
+    reasoning_tail_.erase(reasoning_tail_.begin(),
+                          reasoning_tail_.begin() + 512);
+  bool spent = reasoning_phase_ == ReasoningPhase::kWaitingUtf8;
+  if (reasoning_phase_ == ReasoningPhase::kCounting)
+    spent = --reasoning_remaining_ == 0 || ReasoningLoopAtTail(reasoning_tail_);
+  if (!spent)
     return;
   if (complete) {
     reasoning_phase_ = ReasoningPhase::kForcing;
