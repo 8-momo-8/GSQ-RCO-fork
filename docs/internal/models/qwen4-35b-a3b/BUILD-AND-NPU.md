@@ -254,3 +254,26 @@ depth is what makes mtp acceptance 81–85% here vs 64% at d0.
 GSQ+mtp serving 500 is a fork bug (embedding format on the MTP
 path); GSQ+pack works. Loom UD package needs a runtime matching
 its program revision; the Ciru package (same provider) works.
+
+## Aggregate c4 re-measured with the official serving bench (2026-12-14)
+
+The hand-rolled aggregate above is superseded by
+`tools/gufo/serving_bench.py` (the tool behind the canonical
+artifacts): `--prompt-file long.txt --prompt-repeat 2` (38,371-token
+prompt), `--concurrency 4 --warmup 1 --repetitions 1
+--max-tokens 256 --temperature 0`, servers `-j 4`, think off.
+All plans serial-fallback under synchronized rounds.
+
+| Config | agg_total tok/s | prefill (median) | decode (median/req) | acceptance |
+|---|--:|--:|--:|--:|
+| Fork UD pack | 3038 | 3250 | 102.8 | 77.7% |
+| Fork UD mtp | 3010 | 3256 | 91.7 | 70.3% |
+| Fork GSQ pack | 2743 | 2896 | 105.6 | 68.4% |
+| Upstream UD gguf-dflash2 | 2938 | 3093 | 111.5 | 77.6% |
+| Upstream UD mtp | 2722 | 2922 | 94.0 | 74.8% |
+
+Fork prefill is ahead here (+11% mtp, +5% dflash2 vs upstream on the
+identical prompt); upstream decode per request leads pack by ~8%.
+GSQ+mtp serving still 500s in fork (above); upstream cannot load
+GSQ. Loom UD package still fails kernel compilation on the bundled
+runtime (TARGET/034); no Loom-engine aggregate number exists here.
