@@ -168,7 +168,9 @@ public:
   Dflash2& operator=(const Dflash2&) = delete;
 
   /// Opens and uploads the drafter; `target` must outlive it. `path`: a
-  /// DFlash2 GGUF (Q4_K and Q6_K matrices).
+  /// DFlash2 GGUF (Q4_0, Q4_K, Q6_K or Q8_0 matrices) or the native DF2P
+  /// Q4_0 pack. The pack's quantized tensor bytes are uploaded without
+  /// rewriting or requantization.
   [[nodiscard]] static std::unique_ptr<Dflash2> Open(const std::string& path,
                                                      const Target& target,
                                                      std::string* error);

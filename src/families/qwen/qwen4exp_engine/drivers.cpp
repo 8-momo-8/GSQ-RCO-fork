@@ -650,6 +650,11 @@ int RunQwen4expBenchmarkImpl(
                     << " lookup_proposed=" << stats.lookup
                     << " lookup_accepted=" << stats.lookup_accepted << '\n';
           if (dflash) {
+            const double overall_acceptance =
+                stats.drafted == 0
+                    ? 0.0
+                    : 100.0 * static_cast<double>(stats.accepted) /
+                          static_cast<double>(stats.drafted);
             // The aggregate speculative counters also include tokens copied
             // by prompt lookup. Report DFlash2's neural proposals on their
             // own so this acceptance rate can be compared with other DFlash2
@@ -660,6 +665,11 @@ int RunQwen4expBenchmarkImpl(
                 proposed == 0 ? 0.0
                               : 100.0 * static_cast<double>(accepted) /
                                     static_cast<double>(proposed);
+            std::cerr << name
+                      << " speculative_acceptance_including_lookup="
+                      << stats.accepted << '/' << stats.drafted << " ("
+                      << std::fixed << std::setprecision(1)
+                      << overall_acceptance << "%)\n";
             std::cerr << name << " dflash2_acceptance=" << accepted << '/'
                       << proposed << " (" << std::fixed
                       << std::setprecision(1) << acceptance << "%)\n";

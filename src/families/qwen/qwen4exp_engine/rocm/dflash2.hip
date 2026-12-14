@@ -1275,6 +1275,59 @@ __global__ void __launch_bounds__(NW * 32)
   reduce_store<NW, NTILES, MAX_I>(acc, set.y[mi], set.m[mi], r0, nrows);
 }
 
+// Q4_0 (18 bytes per 32 values): two packed nibbles per byte, one F16 scale
+// per 32-value block. Decode to unsigned nibbles for the integer WMMA dot;
+// center them at 8 and apply the original block scale after the dot.
+template<int NW, int NTILES, int MAX_I, bool kGroups = false>
+__global__ void __launch_bounds__(NW * 32)
+    k_gemv_q4_0(Q4kSet set, int K, const v4i* __restrict__ qa,
+                const float* __restrict__ qs, const float* __restrict__ xs,
+                int nrows) {
+  const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int c16 = lane & 15, half = lane >> 4;
+  int by = blockIdx.x, mi = 0;
+  while (mi + 1 < set.n && by >= set.blocks[mi])
+    by -= set.blocks[mi++];
+  const int r0 = by * 16;
+  const int nb = K / 32;
+  const int g0 = kGroups ? static_cast<int>(blockIdx.y) * NTILES : 0;
+  const uint8_t* __restrict__ Wrow =
+      set.w[mi] + (size_t)(r0 + c16) * nb * 18;
+  float acc[NTILES][MAX_I];
+#pragma unroll
+  for (int t = 0; t < NTILES; ++t)
+#pragma unroll
+    for (int i = 0; i < MAX_I; ++i)
+      acc[t][i] = 0.f;
+  const v8i z = {0, 0, 0, 0, 0, 0, 0, 0};
+  const int mask = 0x0F0F0F0F;
+  for (int b = wave; b < nb; b += NW) {
+    const uint8_t* blk = Wrow + (size_t)b * 18;
+    const float d = __half2float(*(const __half*)blk);
+    const v4i packed = *(const v4i_a2*)(blk + 2);
+    const v4i w0 = packed & mask;
+    const v4i w1 = (packed >> 4) & mask;
+#pragma unroll
+    for (int t = 0; t < NTILES; ++t) {
+      if (kGroups && (g0 + t) * 16 >= nrows)
+        continue;
+      const size_t tb = (size_t)(g0 + t) * nb + b;
+      const v8i c0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+          true, qa[tb * 32 + c16], true, w0, z, false);
+      const v8i c1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+          true, qa[tb * 32 + c16 + 16], true, w1, z, false);
+      float sa[MAX_I], sx[MAX_I];
+      row_vals<MAX_I>(qs, tb, half, sa);
+      row_vals<MAX_I>(xs, tb, half, sx);
+#pragma unroll
+      for (int i = 0; i < MAX_I; ++i)
+        acc[t][i] += d * sa[i] * ((float)c0[i] + (float)c1[i]) -
+                     (8.f * d) * sx[i];
+    }
+  }
+  reduce_store<NW, NTILES, MAX_I>(acc, set.y[mi], set.m[mi], r0, nrows, g0);
+}
+
 // Q2_K (84 bytes per 256 values: 16 scale bytes (4-bit scale | 4-bit min << 4)
 // per 16 values, 64 bytes of 2-bit values, F16 d, F16 dmin): value
 // 128n + 32j + l (n < 2, j < 4, l < 32) is bits 2j of byte 32n + l, group
@@ -1769,7 +1822,14 @@ __global__ void __launch_bounds__(256)
                  const int* __restrict__ ids, float* out) {
   const int i = blockIdx.x, t = threadIdx.x;
   float y;
-  if (type == 8) {  // Q8_0: per 32 values, F16 d then 32 int8
+  if (type == 2) {  // Q4_0: per 32 values, F16 d then 16 packed bytes
+    const uint8_t* b = w + (size_t)ids[i] * 144;
+    const uint8_t* block = b + (t / 32) * 18;
+    const uint8_t qbyte = block[2 + (t % 16)];
+    const int q = (t % 32) < 16 ? qbyte & 0xF : qbyte >> 4;
+    const float d = __half2float(*(const __half*)block);
+    y = d * (q - 8);
+  } else if (type == 8) {  // Q8_0: per 32 values, F16 d then 32 int8
     const uint8_t* b = w + (size_t)ids[i] * 272;  // 8 blocks of 34 bytes
     const int blk = t / 32;
     const float d = __half2float(*(const __half*)(b + 34 * blk));
@@ -1822,7 +1882,7 @@ __global__ void __launch_bounds__(256)
 }
 void DequantRows256(hipStream_t s, int type, const void* w, const int* ids,
                     int n, float* out) {
-  if (type != 8 && type != 12 && type != 14)
+  if (type != 2 && type != 8 && type != 12 && type != 14)
     throw std::runtime_error("dflash2: codebook type");
   if (n <= 0)
     return;
@@ -2069,7 +2129,7 @@ void GemvK(hipStream_t s, int type, int n, const void* const* w, const int* m,
            int k, const _Float16* x, float* const* y, int nrows, void* qa,
            float* qs, float* xs, float* xs16, bool quantized,
            bool row_invariant) {
-  if (type != 8 && type != 10 && type != 12 && type != 14)
+  if (type != 2 && type != 8 && type != 10 && type != 12 && type != 14)
     throw std::runtime_error("dflash2: k-quant gemv type");
   // Past 64 rows only row-invariant Q4_K / Q6_K launches (context encoding):
   // groups of four 16-row tiles along grid y, each row as in a 64-row launch.
@@ -2096,13 +2156,29 @@ void GemvK(hipStream_t s, int type, int n, const void* const* w, const int* m,
   if (!quantized)
     k_quant_act<<<(qwarps + 7) / 8, 256, 0, s>>>(x, nrows, k, qap, qs, xs,
                                                  type == 10 ? xs16 : nullptr);
+  constexpr int Q4_0NW = 16, Q4_0WideNW = 4;
+  if (type == 2) {  // Q4_0
+    if (row_invariant && groups > 1)
+      // Wide context passes favor fewer waves per output tile; decode-sized
+      // GEMVs hide their longer per-row weight latency with eight.
+      k_gemv_q4_0<Q4_0WideNW, 4, 8, true>
+          <<<dim3(blocks, groups), Q4_0WideNW * 32, 0, s>>>(set, k, qap, qs,
+                                                            xs, nrows);
+    else
+      LaunchRows<Q4_0NW>(nrows, [&]<int W, int T, int I>() {
+        k_gemv_q4_0<W, T, I><<<blocks, W * 32, 0, s>>>(set, k, qap, qs, xs,
+                                                       nrows);
+      });
+    Chk("q4_0 gemv");
+    return;
+  }
   // gfx1151, measured at K 2560 / 4096 / 7680 (cold weights): Q4_K up to 16
   // rows keeps 8 waves per 16-row tile; wider Q4_K and every Q6_K launch
   // take 4 (64 rows: gate/up 284 -> 266 us, Q6_K down 166 -> 153 us). The
   // Q2_K head's 20 128-value units per row take 4 waves up to 8 rows (6 left
   // waves with 3 or 4 units: 448 -> 392 us) and 2 beyond (56 rows: 1947 ->
   // 1589 us).
-  constexpr int NW = 8, Q2NW = 4, Q2NWB = 2, NW4 = 8, NW4B = 4, NW6 = 4;
+  constexpr int Q2NW = 4, Q2NWB = 2, NW4 = 8, NW4B = 4, NW6 = 4;
   if (type == 8) {  // Q8_0: int8 rows, one scale per 32 values
     LaunchRows<NW6>(nrows, [&]<int W, int T, int I>() {
       k_gemv_q8_0<W, T, I><<<blocks, W * 32, 0, s>>>(set, k, qap, qs, nrows);

@@ -125,6 +125,9 @@ the same distribution.
   selects `dflash2`.
 - `--draft-tokens`, `--min-draft-tokens`, `--draft-policy`: deprecated and
   ignored; they will be removed. Each model sets how many tokens it proposes.
+- Qwen4 prompt-copy source selection can optionally vote among repeated
+  four-token continuations with `GUFO_LOOKUP_K4V=1`. Keep it off unless the
+  workload benefits; every copied token is still verified by the target.
 
 **Server scheduling and limits**
 

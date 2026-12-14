@@ -641,6 +641,12 @@ Session::Session(std::shared_ptr<Model> model,
     const char* v = std::getenv("GUFO_SAM_LOOKUP");
     return v != nullptr && std::atoi(v) != 0;
   }();
+  // Optional map-k4v style source selection for repeated continuations.
+  // Keep it off by default until the served code/prose suites show a net win.
+  lookup_k4v_enabled_ = [] {
+    const char* v = std::getenv("GUFO_LOOKUP_K4V");
+    return v != nullptr && std::atoi(v) != 0;
+  }();
 }
 
 bool Session::SyncDraftVocab(std::string* error_msg) {
@@ -1496,7 +1502,11 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
   const std::size_t gate = pending.sampled || long_match
                                ? speculative::PromptLookup<>::kSampledMinMatch
                                : speculative::PromptLookup<>::kMinMatch;
-  auto match = lookup_.Find(tokens_, pending.chain, gate, require_resume);
+  auto match = lookup_k4v_enabled_
+                   ? lookup_.FindK4V(tokens_, pending.chain, gate,
+                                     require_resume)
+                   : lookup_.Find(tokens_, pending.chain, gate,
+                                  require_resume);
   std::size_t source_indexed = lookup_.IndexedTokens();
   if (match.length == 0 && sam_enabled_ && !require_resume) {
     // Suffix-automaton fallback: longest earlier suffix over the whole

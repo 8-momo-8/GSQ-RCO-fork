@@ -552,6 +552,7 @@ private:
   /// returns no match (GUFO_SAM_LOOKUP=1). Same gates and trust policy.
   speculative::SamLookup<> sam_;
   bool sam_enabled_{false};
+  bool lookup_k4v_enabled_{false};
   /// Cached position of the first `</think>` committed in the current request
   /// (at or after `lookup_`'s `request_start`), recomputed lazily from
   /// `tokens_` so snapshots need no extra state.

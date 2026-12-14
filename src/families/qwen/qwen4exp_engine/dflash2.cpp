@@ -8,8 +8,10 @@
 #include <gufo/ext/experimental/hip_utils.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/gguf_reader.hpp>
+#include <gufo/ext/platform/mapped_file.hpp>
 #include <gufo/ext/platform/prefault.hpp>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -54,10 +56,97 @@ struct Mat {
   int type = 0;  // ggml type
 };
 
+struct PackTensor {
+  const void* data = nullptr;
+  std::size_t bytes = 0;
+  std::uint64_t elements = 0;
+  GgmlType type{};
+};
+
+struct DflashPack {
+  std::unique_ptr<::gufo::platform::ReadOnlyMappedFile> mapping;
+  core::GgufMappedRegion region{};
+  std::unordered_map<std::string, std::string> config;
+  std::unordered_map<std::string, PackTensor> tensors;
+};
+
+std::uint32_t ReadLe32(const std::uint8_t* p) {
+  return std::uint32_t{p[0]} | (std::uint32_t{p[1]} << 8) |
+         (std::uint32_t{p[2]} << 16) | (std::uint32_t{p[3]} << 24);
+}
+
+DflashPack OpenDflashPack(const std::string& path) {
+  DflashPack out;
+  out.mapping = std::make_unique<::gufo::platform::ReadOnlyMappedFile>(
+      ::gufo::platform::ReadOnlyMappedFile::Open(path));
+  const auto* bytes = out.mapping->data();
+  const std::size_t size = out.mapping->size();
+  if (!out.mapping->valid() || size < 12 || std::memcmp(bytes, "DF2P", 4) ||
+      ReadLe32(bytes + 4) != 1)
+    throw std::runtime_error("invalid DFlash2 pack header");
+  const std::size_t header_size = ReadLe32(bytes + 8);
+  if (header_size > size - 12)
+    throw std::runtime_error("DFlash2 pack header exceeds file size");
+  const std::size_t data_offset = 12 + header_size;
+  const std::string_view header(reinterpret_cast<const char*>(bytes + 12),
+                                header_size);
+  std::istringstream lines{std::string(header)};
+  std::string line;
+  while (std::getline(lines, line)) {
+    std::istringstream fields(line);
+    std::string tag, name, type;
+    fields >> tag >> name;
+    if (tag == "cfg") {
+      std::string value;
+      std::getline(fields >> std::ws, value);
+      if (!name.empty())
+        out.config.emplace(std::move(name), std::move(value));
+    } else if (tag == "t") {
+      std::uint64_t d0 = 0, d1 = 0, offset = 0, tensor_bytes = 0;
+      if (!(fields >> type >> d0 >> d1 >> offset >> tensor_bytes) ||
+          d0 == 0 || d1 == 0 || offset > size - data_offset ||
+          tensor_bytes > size - data_offset - offset)
+        throw std::runtime_error("invalid DFlash2 pack tensor record");
+      GgmlType ggml_type;
+      if (type == "q4_0")
+        ggml_type = GgmlType::kQ4_0;
+      else if (type == "f32")
+        ggml_type = GgmlType::kF32;
+      else
+        throw std::runtime_error("unsupported DFlash2 pack tensor type " +
+                                 type);
+      const std::uint64_t elements = d0 * d1;
+      const std::uint64_t expected =
+          ggml_type == GgmlType::kQ4_0 ? (elements / 32) * 18
+                                       : elements * sizeof(float);
+      if (elements / d0 != d1 || expected != tensor_bytes ||
+          (ggml_type == GgmlType::kQ4_0 && elements % 32 != 0))
+        throw std::runtime_error("DFlash2 pack tensor size mismatch: " + name);
+      PackTensor tensor{bytes + data_offset + offset,
+                        static_cast<std::size_t>(tensor_bytes), elements,
+                        ggml_type};
+      if (!out.tensors.emplace(std::move(name), tensor).second)
+        throw std::runtime_error("duplicate DFlash2 pack tensor");
+    } else if (tag == "end") {
+      break;
+    } else if (!line.empty() && line.find_first_not_of(" \t\r") !=
+                                    std::string::npos) {
+      throw std::runtime_error("unknown DFlash2 pack header record");
+    }
+  }
+  out.region = {.data = bytes,
+                .size = size,
+                .file_descriptor = out.mapping->PlatformHandle(),
+                .source_path = path};
+  return out;
+}
+
 }  // namespace
 
 struct Dflash2::Impl {
   std::unique_ptr<GgufReader> reader;
+  std::unique_ptr<::gufo::platform::ReadOnlyMappedFile> pack_mapping;
+  core::GgufMappedRegion pack_region{};
   std::unique_ptr<::gufo::hip::WeightUpload> upload;
   Target target{};
   d2::Shape sh{};  // the drafter's widths (a d2::kShapes entry)
@@ -157,7 +246,7 @@ struct Dflash2::Impl {
             const _Float16* x16, float* const* y, int rows, bool ready = false,
             bool row_invariant = false) {
     bool quantized = ready;
-    for (const int type : {8, 12, 14}) {
+    for (const int type : {2, 8, 12, 14}) {
       const void* p[d2::kMaxGemvMats] = {};
       int mm[d2::kMaxGemvMats] = {};
       float* yy[d2::kMaxGemvMats] = {};
@@ -183,6 +272,49 @@ struct Dflash2::Impl {
   d2::KqOut Kq() { return {.qa = qa, .qs = qs, .xs = xs}; }
 };
 
+namespace {
+std::string PackTensorName(std::string_view name) {
+  if (name == "enc.output_norm.weight")
+    return "hidden_norm.weight";
+  if (name == "output_norm.weight")
+    return "norm.weight";
+  if (name == "selector_hidden.weight")
+    return "candidate_selector.hidden_projection.weight";
+  if (name == "selector_predecessor.weight")
+    return "candidate_selector.predecessor_codebook";
+  if (name == "selector_successor.weight")
+    return "candidate_selector.successor_codebook";
+  if (!name.starts_with("blk."))
+    return std::string(name);
+  const std::size_t split = name.find('.', 4);
+  if (split == std::string_view::npos)
+    return std::string(name);
+  const std::string_view layer = name.substr(4, split - 4);
+  const std::string_view tail = name.substr(split + 1);
+  static constexpr std::pair<std::string_view, std::string_view> names[] = {
+      {"attn_norm.weight", "input_layernorm.weight"},
+      {"ffn_norm.weight", "post_attention_layernorm.weight"},
+      {"attn_q_norm.weight", "self_attn.q_norm.weight"},
+      {"attn_k_norm.weight", "self_attn.k_norm.weight"},
+      {"attn_q.weight", "self_attn.q_proj.weight"},
+      {"attn_k.weight", "self_attn.k_proj.weight"},
+      {"attn_v.weight", "self_attn.v_proj.weight"},
+      {"attn_output.weight", "self_attn.o_proj.weight"},
+      {"ffn_gate.weight", "mlp.gate_proj.weight"},
+      {"ffn_up.weight", "mlp.up_proj.weight"},
+      {"ffn_down.weight", "mlp.down_proj.weight"},
+      {"attn_conv_base", "attention_conv.base_kernel"},
+      {"ffn_conv_base", "mlp_conv.base_kernel"},
+      {"attn_conv_proj.weight", "attention_conv.kernel_projection.weight"},
+      {"ffn_conv_proj.weight", "mlp_conv.kernel_projection.weight"},
+  };
+  for (const auto& [from, to] : names)
+    if (tail == from)
+      return "layers." + std::string(layer) + "." + std::string(to);
+  return std::string(name);
+}
+}  // namespace
+
 Dflash2::Dflash2(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Dflash2::~Dflash2() = default;
 
@@ -192,6 +324,16 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
   try {
     auto ip = std::make_unique<Impl>();
     Impl& D = *ip;
+    std::unordered_map<std::string, PackTensor> pack_tensors;
+    std::unordered_map<std::string, std::string> pack_config;
+    const bool is_pack = std::string_view(path).ends_with(".pack");
+    if (is_pack) {
+      DflashPack pack = OpenDflashPack(path);
+      pack_tensors = std::move(pack.tensors);
+      pack_config = std::move(pack.config);
+      D.pack_mapping = std::move(pack.mapping);
+      D.pack_region = std::move(pack.region);
+    }
     // The drafter's hyperparameters.
     struct Spec {
       int layers = 0, block = 0, conv_kernel = 0, conv_group = 0, rank = 0,
@@ -200,7 +342,7 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
       Feature feature = Feature::kStreamMean;
       int mask = -1;
     } spec;
-    {
+    if (!is_pack) {
       std::string err;
       D.reader = GgufReader::OpenFile(path, &err);
       if (!D.reader)
@@ -249,6 +391,41 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
       D.causal = r.GetMetadataBool("dflash.attention.causal").value_or(false);
       if (const auto mask = r.GetMetadataUint32("tokenizer.ggml.mask_token_id"))
         spec.mask = static_cast<int>(*mask);
+    } else {
+      auto cfg = [&](const char* key) -> const std::string& {
+        const auto it = pack_config.find(key);
+        if (it == pack_config.end())
+          throw std::runtime_error(std::string("missing DFlash2 pack config ") +
+                                   key);
+        return it->second;
+      };
+      auto dim = [&](const char* key) { return std::stoi(cfg(key)); };
+      D.sh = {.embd = dim("hidden"),
+              .heads = dim("heads"),
+              .kv_heads = dim("kv_heads"),
+              .ff = dim("inter")};
+      spec.layers = dim("layers");
+      spec.block = dim("block");
+      spec.conv_kernel = dim("conv_kernel");
+      spec.conv_group = dim("conv_group");
+      spec.rank = dim("rank");
+      spec.top_k = dim("top_k");
+      spec.window = dim("window");
+      spec.mask = dim("mask_token");
+      D.theta = std::stof(cfg("rope_theta"));
+      D.eps = std::stof(cfg("eps"));
+      // This RadixArk pack was trained on the target's mixed HC reads and
+      // uses causal block attention, matching its BF16/GGUF checkpoint.
+      spec.feature = Feature::kMixedRead;
+      D.causal = true;
+      std::istringstream taps(cfg("taps"));
+      std::string tap;
+      while (std::getline(taps, tap, ','))
+        spec.target_layers.push_back(std::stoll(tap) + 1);
+      if (dim("head_dim") != d2::kHead)
+        throw std::runtime_error("unsupported DFlash2 pack head dimension");
+      if (dim("vocab") != target.vocab)
+        throw std::runtime_error("DFlash2 pack vocabulary does not match target");
     }
     const d2::Shape& sh = D.sh;
     const int E = sh.embd;
@@ -282,35 +459,56 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     D.target = target;
     D.head_rows = target.vocab;
     std::size_t total = 0;
+    const auto regions =
+        D.reader ? D.reader->GetMappedRegions()
+                 : std::span<const core::GgufMappedRegion>(&D.pack_region, 1);
     auto copy = [&](const void* src, std::size_t bytes, void* dst) {
       std::string e;
       if (!D.upload)
-        D.upload =
-            ::gufo::hip::WeightUpload::Create(D.reader->GetMappedRegions(), &e);
+        D.upload = ::gufo::hip::WeightUpload::Create(regions, &e);
       if (!D.upload || !D.upload->CopyMapped(src, bytes, dst, &e))
         throw std::runtime_error("weight upload: " + e);
     };
-    auto upload = [&](const GgufTensorInfo& t) -> const void* {
-      void* p = D.Alloc<char>(t.size_bytes);
-      copy(t.data, t.size_bytes, p);
-      total += t.size_bytes;
+    struct WeightInfo {
+      const void* data;
+      std::size_t bytes;
+      std::uint64_t elements;
+      GgmlType type;
+    };
+    auto find = [&](std::string_view n) -> std::optional<WeightInfo> {
+      if (D.reader) {
+        const GgufTensorInfo* t = D.reader->FindTensor(n);
+        if (t == nullptr)
+          return std::nullopt;
+        return WeightInfo{t->data, t->size_bytes, t->ElementCount(), t->type};
+      }
+      const auto it = pack_tensors.find(PackTensorName(n));
+      if (it == pack_tensors.end())
+        return std::nullopt;
+      const PackTensor& t = it->second;
+      return WeightInfo{t.data, t.bytes, t.elements, t.type};
+    };
+    auto upload = [&](const WeightInfo& t) -> const void* {
+      void* p = D.Alloc<char>(t.bytes);
+      copy(t.data, t.bytes, p);
+      total += t.bytes;
       return p;
     };
     auto f32 = [&](std::string_view n, std::uint64_t e) -> const float* {
-      const GgufTensorInfo* t = D.reader->FindTensor(n);
-      if (t == nullptr || t->type != GgmlType::kF32 || t->ElementCount() != e)
+      const auto t = find(n);
+      if (!t || t->type != GgmlType::kF32 || t->elements != e)
         throw std::runtime_error("unexpected tensor " + std::string(n));
       return static_cast<const float*>(upload(*t));
     };
     auto mat = [&](std::string_view n, std::uint64_t rows, std::uint64_t cols) {
-      const GgufTensorInfo* t = D.reader->FindTensor(n);
-      if (t == nullptr)
+      const auto t = find(n);
+      if (!t)
         throw std::runtime_error("missing tensor " + std::string(n));
-      if ((t->type != GgmlType::kQ4_K && t->type != GgmlType::kQ6_K &&
-           t->type != GgmlType::kQ8_0) ||
-          t->ElementCount() != rows * cols)
+      if ((t->type != GgmlType::kQ4_0 && t->type != GgmlType::kQ4_K &&
+           t->type != GgmlType::kQ6_K && t->type != GgmlType::kQ8_0) ||
+          t->elements != rows * cols)
         throw std::runtime_error("unexpected tensor " + std::string(n) +
-                                 " (Q4_K, Q6_K or Q8_0 rows)");
+                                 " (Q4_0, Q4_K, Q6_K or Q8_0 rows)");
       return Mat{upload(*t), static_cast<int>(t->type)};
     };
     const std::uint64_t V = static_cast<std::uint64_t>(target.vocab);
@@ -405,7 +603,7 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
           "mask");
     d2::EmbedRow(nullptr, sh, target.token_embd, D.d_anchor, D.mask);
     Check(hipDeviceSynchronize(), "mask");
-    for (const auto& region : D.reader->GetMappedRegions())
+    for (const auto& region : regions)
       ::gufo::platform::ReleaseMappedPages(region.data, region.size);
     std::unique_ptr<Dflash2> out(new Dflash2(std::move(ip)));
     out->weight_bytes_ = total;

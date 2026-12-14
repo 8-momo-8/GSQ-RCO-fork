@@ -2317,16 +2317,6 @@ bool RoutedIqType(GgmlType type) {
          type == GgmlType::kIQ2_S || type == GgmlType::kIQ3_XXS ||
          type == GgmlType::kIQ3_S;
 }
-/// GUFO_IQ_WMMA_SMALL=1 routes decode-width IQ experts through the 64-slot
-/// F16 tiles as well (weight bytes read once per expert, dequantized by the
-/// matrix-core kernels) instead of the MMQ vector path.
-bool IqSmallWidthTiles() {
-  static const bool on = [] {
-    const char* value = std::getenv("GUFO_IQ_WMMA_SMALL");
-    return value != nullptr && std::atoi(value) != 0;
-  }();
-  return on;
-}
 }  // namespace
 
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
@@ -2347,8 +2337,7 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   // F16 loaders in kernels_gemm.hip.cpp); no requantization either way.
   const bool f16 =
       gate == GgmlType::kF16 && up == gate && down == GgmlType::kF16;
-  const bool rows_ok = ExpertMatrixRows(n_tokens) ||
-                       (iq_gate && n_tokens > 0 && IqSmallWidthTiles());
+  const bool rows_ok = ExpertMatrixRows(n_tokens);
   return rows_ok &&
          (gate == GgmlType::kQ4_K || gate == GgmlType::kQ5_K || q8_0 ||
           iq_gate || f16) &&

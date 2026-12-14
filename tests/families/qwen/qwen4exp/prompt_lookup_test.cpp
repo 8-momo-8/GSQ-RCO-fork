@@ -68,6 +68,31 @@ void CheckLongestWins() {
           "the longest-matching occurrence was not chosen");
 }
 
+// K4V ranks continuations by repeated four-token votes rather than always
+// choosing the newest source. The target still verifies the selected copy.
+void CheckK4VContinuationVote() {
+  const auto context = Range(100, 16);
+  const std::vector<std::int32_t> common = {1000, 1001, 1002, 1003};
+  const std::vector<std::int32_t> rare = {2000, 2001, 2002, 2003};
+  std::vector<std::int32_t> committed;
+  for (const auto& continuation : {common, common, rare}) {
+    committed.insert(committed.end(), context.begin(), context.end());
+    committed.insert(committed.end(), continuation.begin(),
+                     continuation.end());
+  }
+  committed.insert(committed.end(), context.begin(), context.end());
+  Lookup lookup;
+  lookup.Extend(committed);
+  const auto recent = lookup.Find(committed, {}, 12);
+  Require(recent.length == context.size() &&
+              committed[recent.start] == rare.front(),
+          "ordinary lookup no longer prefers the newest equal match");
+  const auto voted = lookup.FindK4V(committed, {}, 12);
+  Require(voted.length == context.size() &&
+              committed[voted.start] == common.front(),
+          "K4V did not prefer the repeated continuation");
+}
+
 // The nearest repeated passage ends at a message boundary. Rejecting that
 // source must find an earlier complete continuation, without changing the
 // default lookup policy used by Flash-Next.
@@ -558,6 +583,7 @@ int main() {
   try {
     CheckCopy();
     CheckLongestWins();
+    CheckK4VContinuationVote();
     CheckFilteredContinuation();
     CheckIncremental();
     CheckRewrite();
