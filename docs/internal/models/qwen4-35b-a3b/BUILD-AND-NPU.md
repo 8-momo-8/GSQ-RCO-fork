@@ -228,3 +228,29 @@ Practical guidance: clang23 builds are faster on prefill (+10%)
 and decode in this fork; clang24 matches upstream's toolchain.
 Pick per the table above; both build dirs currently carry system clang 23 (the faster configuration, re-verified: validate-2048 RMSE 0.569711, NPU pp8192 3940).
 NPU active command: `GUFO_NPU_DIR=$PWD/tools/npu ./build/npu-port/gufo serve llm ...`
+
+## Aggregate c4 @ ~44k prompt, prompt lookup (2026-12-14)
+
+Four concurrent clients (`-j 4` sessions), identical 43,841-token
+repetitive prompt (shared-prefix cache active), 256 output tokens,
+temp 0, think off. Wall includes queueing; agg_total = (prompt +
+completion tokens)/wall.
+
+| Config | Wall | agg_total | agg_decode | Plan | Draft acc |
+|---|---|---|---|---|---|
+| Fork UD mtp | 50.4s | 3500 | 20.3 | serial-fallback | 214/252 (85%) |
+| Fork UD pack | 16.8s | 10513 | 61.0 | batched-w4 | ~88–99% |
+| Fork GSQ pack | 19.6s | 8997 | 45.1 | batched-w4 | 65–99% |
+| Fork GSQ mtp | — | — | — | — | HTTP 500: unsupported embedding format |
+| Upstream UD mtp | 53.3s | 3307 | 19.2 | serial | 211/259 (81%) |
+| Upstream UD gguf-dflash2 | 62.1s | 2839 | 16.5 | serial | ~76% |
+| Upstream GSQ | — | — | — | — | model rejected (no provider) |
+| Loom UD (GUFO provider) | — | — | — | — | package kernel compile fails (TARGET/034 in head_q6_k.loom vs bundled runtime) |
+
+Notes: mtp serving is serial-fallback in both GUFOs at c4 (users
+queue); fork dflash2 (pack) batches (`batched-w4`) and reuses the
+full prefix cache, hence the aggregate lead. Prompt lookup at this
+depth is what makes mtp acceptance 81–85% here vs 64% at d0.
+GSQ+mtp serving 500 is a fork bug (embedding format on the MTP
+path); GSQ+pack works. Loom UD package needs a runtime matching
+its program revision; the Ciru package (same provider) works.
