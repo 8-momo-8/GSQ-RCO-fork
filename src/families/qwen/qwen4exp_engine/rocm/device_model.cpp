@@ -1494,10 +1494,14 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
                             npu.Device(dst_id), nullptr);
       }
     };
+    // Z-projection NPU staging re-encodes stored weights into F16/BF16
+    // tiles; measured on UD-Q4_K_XL it raised validate-prefill RMSE by
+    // ~15% and slowed pp2048, so it is opt-in (GUFO_NPU_Z=1) only.
     const char* z_env = std::getenv("GUFO_NPU_Z");
-    const std::uint32_t z_rows = (z_env == nullptr || z_env[0] != '0')
-                                     ? MixerHeads::All(m->config_).SsmValueDim()
-                                     : 0;
+    const std::uint32_t z_rows =
+        (z_env != nullptr && z_env[0] != '\0' && z_env[0] != '0')
+            ? MixerHeads::All(m->config_).SsmValueDim()
+            : 0;
     const std::uint32_t k_z_slices =
         (npu.n() != 0 && z_rows != 0 && z_rows % npu.n() == 0)
             ? z_rows / npu.n()

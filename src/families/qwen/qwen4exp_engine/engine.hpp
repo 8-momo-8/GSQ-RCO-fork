@@ -29,8 +29,6 @@
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
-#include "src/runtime/speculative/sam_lookup.hpp"
-#include "src/runtime/speculative/tree_builder.hpp"
 
 namespace gufo::hip {
 class DeviceLoraModel;
@@ -548,11 +546,6 @@ private:
   MtpLengthController draft_length_;
   /// Index of tokens_ for prompt lookup (single-session MTP drafts).
   speculative::PromptLookup<> lookup_;
-  /// Suffix-automaton fallback finder, consulted only when PromptLookup
-  /// returns no match (GUFO_SAM_LOOKUP=1). Same gates and trust policy.
-  speculative::SamLookup<> sam_;
-  bool sam_enabled_{false};
-  bool lookup_k4v_enabled_{false};
   /// Cached position of the first `</think>` committed in the current request
   /// (at or after `lookup_`'s `request_start`), recomputed lazily from
   /// `tokens_` so snapshots need no extra state.

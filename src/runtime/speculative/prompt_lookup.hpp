@@ -247,18 +247,6 @@ public:
         require_resume);
   }
 
-  /// As Find(), but when several recent occurrences match, prefer the
-  /// continuation shared by the most matching occurrences (four tokens,
-  /// like a small map-k4v shortlist). Exact target verification remains the
-  /// authority on every copied token.
-  [[nodiscard]] Match FindK4V(std::span<const TokenId> committed,
-                              std::span<const TokenId> tail,
-                              std::size_t minimum = kMinMatch,
-                              bool require_resume = false) const {
-    return Find(committed, tail, minimum,
-                [](std::size_t) { return true; }, require_resume, true);
-  }
-
   /// A backend may reject a source whose continuation crosses message framing.
   /// Keep searching earlier matches instead of repeatedly proposing the same
   /// rejected boundary. The ordinary Flash-Next policy accepts every source.
@@ -266,8 +254,7 @@ public:
   [[nodiscard]] Match Find(std::span<const TokenId> committed,
                            std::span<const TokenId> tail, std::size_t minimum,
                            AcceptSource accept_source,
-                           bool require_resume = false,
-                           bool vote_continuation = false) const {
+                           bool require_resume = false) const {
     const std::size_t context = committed.size() + tail.size();
     const std::size_t available =
         request_start_ == kNoResume
@@ -285,43 +272,10 @@ public:
     for (std::size_t i = 0; i < kKeyTokens; ++i) {
       key_tokens[i] = at(context - kKeyTokens + i);
     }
-    // Preserve the default hot path: it scans occurrences once and returns
-    // immediately without the K4V candidate array or voting pass.
-    if (!vote_continuation) {
-      Match best{};
-      std::uint32_t end = head_.Find(Key(std::span<const TokenId>(key_tokens)));
-      for (std::size_t n = 0; n < kMaxCandidates && end != kNone;
-           ++n, end = prev_[end]) {
-        std::size_t length = kKeyTokens;
-        while (length < max_match && end > length &&
-               committed[end - length - 1] == at(context - length - 1)) {
-          ++length;
-        }
-        const bool resumes = resume_ != kNoResume &&
-                             end + kResumeBack >= resume_ &&
-                             end <= resume_ + kResumeWindow;
-        const bool allowed =
-            require_resume
-                ? resumes && length >= minimum
-                : length >= minimum ||
-                      (resumes && length >= kResumeMinMatch);
-        if (end < prev_.size() && length > best.length && allowed &&
-            accept_source(end)) {
-          best = {end, length};
-        }
-      }
-      return best;
-    }
-    struct Candidate {
-      Match match{};
-      std::uint32_t end{0};
-    };
-    std::array<Candidate, kMaxCandidates> candidates{};
-    std::size_t candidate_count = 0;
+    Match best{};
     std::uint32_t end = head_.Find(Key(std::span<const TokenId>(key_tokens)));
-    for (std::size_t n = 0; n < kMaxCandidates && end != kNone; ++n) {
-      // An occurrence ending at `end` proposes committed[end...]. The key
-      // itself matched; extend backwards against the context.
+    for (std::size_t n = 0; n < kMaxCandidates && end != kNone;
+         ++n, end = prev_[end]) {
       std::size_t length = kKeyTokens;
       while (length < max_match && end > length &&
              committed[end - length - 1] == at(context - length - 1)) {
@@ -330,68 +284,17 @@ public:
       const bool resumes = resume_ != kNoResume &&
                            end + kResumeBack >= resume_ &&
                            end <= resume_ + kResumeWindow;
-      // Skipping a sampled neural proposal needs both an established copy
-      // and a full match. The short resume gate only appends copies after
-      // a neural proposal has already extended the context.
       const bool allowed =
           require_resume
               ? resumes && length >= minimum
-              : length >= minimum || (resumes && length >= kResumeMinMatch);
-      const bool eligible = end < prev_.size() && allowed &&
-                            accept_source(end);
-      if (eligible && candidate_count < candidates.size()) {
-        candidates[candidate_count++] = {
-            .match = {end, length}, .end = end};
-      }
-      end = prev_[end];
-    }
-    if (candidate_count == 0)
-      return {};
-
-    // llama.cpp's map-k4v keeps a small set of continuations per key and
-    // prefers the continuation repeated most often. Here the existing
-    // occurrence chain is that set: compare four-token continuations among
-    // the same recent, context-matching sources. Ties still prefer the
-    // longest context match, then the freshest occurrence. This is only a
-    // draft choice; the target verifies every copied token.
-    std::size_t best = 0;
-    std::size_t best_votes = 0;
-    for (std::size_t i = 0; i < candidate_count; ++i) {
-      const std::size_t continuation = candidates[i].end;
-      const std::size_t available = committed.size() - continuation;
-      constexpr std::size_t kVoteTokens = 4;
-      std::size_t votes = 0;
-      if (available >= kVoteTokens) {
-        votes = 1;
-        for (std::size_t j = 0; j < candidate_count; ++j) {
-          if (i == j)
-            continue;
-          const std::size_t other = candidates[j].end;
-          const std::size_t other_available = committed.size() - other;
-          if (other_available < kVoteTokens)
-            continue;
-          bool same = true;
-          for (std::size_t k = 0; k < kVoteTokens; ++k) {
-            if (committed[continuation + k] != committed[other + k]) {
-              same = false;
-              break;
-            }
-          }
-          votes += same ? 1 : 0;
-        }
-      }
-      const auto& current = candidates[i].match;
-      const auto& incumbent = candidates[best].match;
-      if (i == 0 || votes > best_votes ||
-          (votes == best_votes &&
-           (current.length > incumbent.length ||
-            (current.length == incumbent.length &&
-             candidates[i].end > candidates[best].end)))) {
-        best = i;
-        best_votes = votes;
+              : length >= minimum ||
+                    (resumes && length >= kResumeMinMatch);
+      if (end < prev_.size() && length > best.length && allowed &&
+          accept_source(end)) {
+        best = {end, length};
       }
     }
-    return candidates[best].match;
+    return best;
   }
 
 private:

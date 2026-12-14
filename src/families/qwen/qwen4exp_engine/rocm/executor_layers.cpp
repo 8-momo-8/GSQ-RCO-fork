@@ -24,16 +24,6 @@ bool OperatorTimesEnabled() {
   }();
   return on;
 }
-/// GUFO_DENSE_WIDENED=1 forces the Q8_0 copies of the dense Q4_K / IQ4_XS
-/// weights (the route every decode row took before DeviceTensor::native), so
-/// the two encodings can be compared on one binary.
-bool NativeDenseEnabled() {
-  static const bool on = [] {
-    const char* value = std::getenv("GUFO_DENSE_WIDENED");
-    return value == nullptr || std::atoi(value) == 0;
-  }();
-  return on;
-}
 }  // namespace
 
 bool Executor::DenseNative(const DeviceTensor& w, const void* q8, float* out,
@@ -64,7 +54,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
   // Dense Q4_K / IQ4_XS rows: the native copy carries 4.5 bits per weight
   // against the Q8_0 copy's 8.5, and its own GEMV decodes it.
   const bool native_rows =
-      NativeDenseEnabled() && w.native != nullptr && !MatrixRows(q.n) &&
+      w.native != nullptr && !MatrixRows(q.n) &&
       w.cols == q.k &&
       (w.native_type == GgmlType::kQ4_K || w.native_type == GgmlType::kIQ4_XS);
   if (native_rows && q.data != nullptr) {
@@ -298,7 +288,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     }
     return true;
   }
-  if (NativeDenseEnabled() && w.native != nullptr && !MatrixRows(n_tokens) &&
+  if (w.native != nullptr && !MatrixRows(n_tokens) &&
       w.cols % 256 == 0 &&
       (w.native_type == GgmlType::kQ4_K ||
        w.native_type == GgmlType::kIQ4_XS)) {

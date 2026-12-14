@@ -348,8 +348,11 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
       if (!D.reader)
         throw std::runtime_error(err);
       const GgufReader& r = *D.reader;
-      if (r.GetMetadataString("general.architecture").value_or("") != "dflash")
-        throw std::runtime_error("not a DFlash GGUF");
+      const std::string arch =
+          r.GetMetadataString("general.architecture").value_or("");
+      if (arch != "dflash" && arch != "dflash2" && arch != "qwen3_dflash2")
+        throw std::runtime_error("not a DFlash2 GGUF (general.architecture='" +
+                                 arch + "', expected 'dflash')");
       if (r.FindTensor("selector_hidden.weight") == nullptr)
         throw std::runtime_error("not a DFlash2 GGUF (no candidate selector)");
       auto dim = [&](const char* k) {
@@ -1052,18 +1055,11 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req) {
   float* out_conf = reinterpret_cast<float*>(out_tok + hr);
   int* out_ids = reinterpret_cast<int*>(out_conf + hr);
   unsigned* out_mass = reinterpret_cast<unsigned*>(out_ids + hr * d2::kTopK);
-  // GUFO_D2_TREE: also copy candidate ids/masses for greedy requests so
-  // the host tree builder can be evaluated (diagnostic; see
-  // TREE_VERIFY_DESIGN.md).
-  static const bool tree_candidates = [] {
-    const char* v = std::getenv("GUFO_D2_TREE");
-    return v != nullptr && std::atoi(v) != 0;
-  }();
   bool any_candidates = false;
   for (int g = 0; g < ns; ++g)
     any_candidates =
         any_candidates ||
-        ((req[g].sampled || req[g].constrained || tree_candidates) &&
+        ((req[g].sampled || req[g].constrained) &&
          req[g].n > 0);
   Check(hipMemcpyAsync(out_tok, D.d_tok, hr * 4, hipMemcpyDeviceToHost, s),
         "drafts");
@@ -1085,7 +1081,7 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req) {
       rq.tokens[j] = out_tok[o + j];
       rq.confidence[j] = out_conf[o + j];
       rq.top[j] = rq.confidence[j];  // greedy draws the top candidate
-      if (rq.sampled || rq.constrained || tree_candidates) {
+      if (rq.sampled || rq.constrained) {
         std::memcpy(rq.ids[j].data(), out_ids + (o + j) * d2::kTopK,
                     d2::kTopK * 4);
         std::memcpy(rq.mass[j].data(), out_mass + (o + j) * d2::kTopK,

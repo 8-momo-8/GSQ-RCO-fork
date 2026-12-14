@@ -633,20 +633,6 @@ Session::Session(std::shared_ptr<Model> model,
               Dflash2Calibration{Dflash2ChainPrior()},
               Dflash2Rate{d2_costs_}})) {
   logits_.resize(model_->VocabSize());
-  // Opt-in (GUFO_SAM_LOOKUP=1): default-on measured harmful in
-  // repetitive contexts (depth-32768 tg 226 -> 116 tok/s even as
-  // fallback-only; see EXPERIMENTS.md). PromptLookup alone is the
-  // better default copy source.
-  sam_enabled_ = [] {
-    const char* v = std::getenv("GUFO_SAM_LOOKUP");
-    return v != nullptr && std::atoi(v) != 0;
-  }();
-  // Optional map-k4v style source selection for repeated continuations.
-  // Keep it off by default until the served code/prose suites show a net win.
-  lookup_k4v_enabled_ = [] {
-    const char* v = std::getenv("GUFO_LOOKUP_K4V");
-    return v != nullptr && std::atoi(v) != 0;
-  }();
 }
 
 bool Session::SyncDraftVocab(std::string* error_msg) {
@@ -719,8 +705,6 @@ void Session::ResetImpl(bool reuse_scratch) {
   tokens_.clear();
   ForgetDraftVocab();
   lookup_.Clear();
-  if (sam_enabled_)
-    sam_.Clear();
   ResetThinkCloseCache();
   hidden_base_ = 0;
   draft_length_.Reset();
@@ -963,8 +947,6 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   tokens_ = std::move(tokens);
   ForgetDraftVocab();
   lookup_.Restore(header.lookup);
-  if (sam_enabled_)
-    sam_.Restore();
   ResetThinkCloseCache();
   logits_ = std::move(logits);
   hidden_base_ = info.position - info.hidden_rows;
@@ -1502,26 +1484,9 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
   const std::size_t gate = pending.sampled || long_match
                                ? speculative::PromptLookup<>::kSampledMinMatch
                                : speculative::PromptLookup<>::kMinMatch;
-  auto match = lookup_k4v_enabled_
-                   ? lookup_.FindK4V(tokens_, pending.chain, gate,
-                                     require_resume)
-                   : lookup_.Find(tokens_, pending.chain, gate,
-                                  require_resume);
-  std::size_t source_indexed = lookup_.IndexedTokens();
-  if (match.length == 0 && sam_enabled_ && !require_resume) {
-    // Suffix-automaton fallback: longest earlier suffix over the whole
-    // indexed source, under the same gate. Fallback-only by design: a
-    // longer-match competition with PromptLookup measured harmful —
-    // in repetitive contexts the automaton's freshest-occurrence
-    // continuations flood the chain with rejected copies (445 proposed
-    // / 60 accepted at depth 32768, 50 tok/s, vs PromptLookup alone
-    // 110/110 accepted, 226 tok/s, same workload).
-    const auto sm = sam_.Find(tokens_, pending.chain, gate);
-    if (sm.length >= gate) {
-      match = speculative::PromptLookup<>::Match{sm.start, sm.length};
-      source_indexed = sam_.IndexedTokens();
-    }
-  }
+  auto match =
+      lookup_.Find(tokens_, pending.chain, gate, require_resume);
+  const std::size_t source_indexed = lookup_.IndexedTokens();
   if (match.length == 0) {
     return false;
   }
@@ -1874,35 +1839,6 @@ void Session::D2Append(PendingDecode& pending, const Dflash2::Request& rq,
     if (stop_at_eos && model_->IsStopToken(token))
       break;
   }
-  // GUFO_D2_TREE diagnostic: build the best-first tree over this cycle's
-  // candidate lattice and log expected accepted drafts vs the chain.
-  // Verification still uses the chain; this measures the headroom a
-  // tree-aware verify would capture (TREE_VERIFY_DESIGN.md).
-  {
-    static const bool tree_log = [] {
-      const char* v = std::getenv("GUFO_D2_TREE");
-      return v != nullptr && std::atoi(v) != 0;
-    }();
-    if (tree_log && !tokens_.empty() && rq.n > 0) {
-      std::vector<speculative::TreeBuilder<>::Position> positions;
-      positions.reserve(static_cast<std::size_t>(rq.n));
-      for (int j = 0; j < rq.n; ++j) {
-        speculative::TreeBuilder<>::Position p;
-        p.count = Dflash2::kTopK;
-        for (int c = 0; c < Dflash2::kTopK; ++c) {
-          p.ids[c] = rq.ids[j][c];
-          p.probs[c] =
-              static_cast<float>(rq.mass[j][c]) / static_cast<float>(1U << 24);
-        }
-        positions.push_back(p);
-      }
-      const auto tree =
-          speculative::TreeBuilder<>::Build(tokens_.back(), positions);
-      std::fprintf(stderr, "[d2tree] chain=%.3f tree=%.3f nodes=%zu\n",
-                   tree.chain_expected_accepted, tree.expected_accepted,
-                   tree.count);
-    }
-  }
   pending.width = pending.chain.size();
   // copies may continue a fully drafted chain
   if (pending.chain.size() < pending.lookup_cap &&
@@ -2145,8 +2081,6 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // A request's first speculative step copies nothing (see
   // speculative::PromptLookup<>).
   pending->lookup_cap = lookup_.Step(base) ? cap : 0;
-  if (sam_enabled_)
-    (void)sam_.Step(base);
   if (pending->lookup_cap != 0) {
     if (sampled) {
       // Sampled requests normally index only their starting prompt. Once the
@@ -2160,18 +2094,11 @@ bool Session::PrepareDecode(const DecodeRequest& request,
           source_end > request_start) {
         lookup_.Extend(std::span<const std::int32_t>(tokens_).first(source_end),
                        false);
-        if (sam_enabled_)
-          sam_.Extend(std::span<const std::int32_t>(tokens_).first(source_end),
-                      false);
       } else {
         lookup_.Extend(tokens_, true);
-        if (sam_enabled_)
-          sam_.Extend(tokens_, true);
       }
     } else {
       lookup_.Extend(tokens_, false);
-      if (sam_enabled_)
-        sam_.Extend(tokens_, false);
     }
   }
   // A session decoding alone may verify a copy wider than the MTP
@@ -2733,8 +2660,6 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
         if constexpr (std::is_same_v<Request, DecodeRequest>) {
           r.sampler->RestoreDrawState(draws[i]);
           session.lookup_.Restore(lookup_states[i]);
-          if (session.sam_enabled_)
-            session.sam_.Restore();
         }
         try {
           if constexpr (std::is_same_v<Request, DecodeRequest>)
