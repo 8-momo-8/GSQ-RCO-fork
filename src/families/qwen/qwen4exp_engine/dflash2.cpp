@@ -887,7 +887,7 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req) {
       rq.tokens[j] = out_tok[o + j];
       rq.confidence[j] = out_conf[o + j];
       rq.top[j] = rq.confidence[j];  // greedy draws the top candidate
-      if (rq.sampled || rq.constrained) {
+      if (rq.sampled || rq.constrained || tree_candidates) {
         std::memcpy(rq.ids[j].data(), out_ids + (o + j) * d2::kTopK,
                     d2::kTopK * 4);
         std::memcpy(rq.mass[j].data(), out_mass + (o + j) * d2::kTopK,

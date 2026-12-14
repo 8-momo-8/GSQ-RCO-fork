@@ -6,14 +6,11 @@ tested; verification kernels not yet built. Motivated by the
 static verify graphs, measured against this fork on Strix Halo (gfx1151).
 
 Progress since first draft:
-- Measured headroom (December 14): with `GUFO_D2_TREE=1` the builder
-  runs on live API traffic (canonical temp0 + adaptive suite temp1,
-  687 speculative cycles logged): mean expected accepted drafts per
-  cycle chain 1.112 vs tree 1.239 (+11.4%; +6.0% tokens/cycle
-  including the anchor). Verification still uses the chain; the
-  kernel build below captures at most that ~6% at equal verify cost,
-  plus reduced per-cycle host serialization. Judge the build's risk
-  against that ceiling.
+- The December 14 tree-headroom measurement is invalid and must be rerun:
+  the greedy diagnostic copied candidate IDs/masses back from the GPU but
+  failed to copy them into the request consumed by the tree builder. The
+  chain-vs-tree numbers below that measurement reported are not evidence.
+  The diagnostic copy is fixed in `dflash2.cpp`.
 - `src/runtime/speculative/tree_builder.hpp`: best-first builder over
   per-position candidate probs, DFS output with ancestor masks;
   `qwen4exp.tree_builder` test passes. Synthetic decaying-confidence
