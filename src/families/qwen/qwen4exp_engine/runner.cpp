@@ -1038,24 +1038,37 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   // encode: a DFlash2 disk cache is keyed by the drafter artifact too.
   if (!options.disk_cache.directory.empty() && use_dflash &&
       ids.draft.empty()) {
-    std::string open_error;
-    const auto reader = core::GgufReader::OpenFile(
-        options.speculative.draft_model_path, &open_error);
-    if (!reader) {
-      if (error)
-        *error =
-            name + " DFlash2 disk cache fingerprinting failed: " + open_error;
-      return nullptr;
+    const std::string& draft_path = options.speculative.draft_model_path;
+    if (draft_path.ends_with(".pack")) {
+      // DF2P pack drafters have no GGUF identity; fingerprint by content.
+      try {
+        ids.draft = crypto::Sha256FileHex(draft_path);
+      } catch (const std::exception& e) {
+        if (error)
+          *error =
+              name + " DFlash2 disk cache fingerprinting failed: " + e.what();
+        return nullptr;
+      }
+      ids.draft_scheme = "df2p-sha256";
+    } else {
+      std::string open_error;
+      const auto reader = core::GgufReader::OpenFile(draft_path, &open_error);
+      if (!reader) {
+        if (error)
+          *error =
+              name + " DFlash2 disk cache fingerprinting failed: " + open_error;
+        return nullptr;
+      }
+      try {
+        ids.draft = core::GgufIdentityHex(*reader);
+      } catch (const std::exception& e) {
+        if (error)
+          *error =
+              name + " DFlash2 disk cache fingerprinting failed: " + e.what();
+        return nullptr;
+      }
+      ids.draft_scheme = ext::kGgufIdentityScheme;
     }
-    try {
-      ids.draft = core::GgufIdentityHex(*reader);
-    } catch (const std::exception& e) {
-      if (error)
-        *error =
-            name + " DFlash2 disk cache fingerprinting failed: " + e.what();
-      return nullptr;
-    }
-    ids.draft_scheme = ext::kGgufIdentityScheme;
   }
   auto runner = std::make_shared<Qwen4expTextRunner>(
       std::move(model), max_context, use_mtp,
