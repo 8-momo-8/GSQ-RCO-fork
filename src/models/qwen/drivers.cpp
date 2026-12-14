@@ -72,13 +72,67 @@ BenchStats ComputeStats(const std::vector<double>& values) {
   return {.mean = mean, .stddev = std::sqrt(variance)};
 }
 
+// Deterministic coherent corpus, tiled to length (previous arithmetic
+// token cycle and word-salad variants let greedy generation degenerate
+// into echoing a short period, inflating speculative acceptance far
+// beyond serving workloads; see the qwen4exp driver for details).
 std::vector<tokenization::TokenId> MakeBenchmarkTokens(
-    std::size_t count, std::size_t start_pos = 0) {
-  std::vector<tokenization::TokenId> tokens(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    tokens[i] =
-        static_cast<tokenization::TokenId>(((start_pos + i) % 1000) + 100);
-  }
+    std::size_t count, std::size_t start_pos,
+    const tokenization::QwenTokenizer& tokenizer) {
+  static constexpr std::string_view kCorpus =
+      "High-performance kernels on an integrated GPU are usually bound by "
+      "memory bandwidth rather than arithmetic throughput. Each decode "
+      "step streams the active weights once, so the achievable rate is "
+      "the effective bandwidth divided by the bytes read per token. "
+      "Small matrices suffer from launch latency and wave quantization: a "
+      "kernel that reads only a few hundred kilobytes cannot saturate the "
+      "device, and hundreds of such launches per token add up. Fusing "
+      "producers with their consumers, staging shared activations in fast "
+      "on-chip memory, and keeping reduction orders unchanged are the "
+      "standard remedies, each verified against the unfused reference.\n"
+      "\n"
+      "The committee published its quarterly report on Tuesday. Revenue "
+      "grew modestly while operating expenses stayed flat, and the board "
+      "asked management to explain the slower growth in overseas markets. "
+      "A detailed breakdown follows in the appendix, including regional "
+      "sales, return rates, and the revised forecast for the coming year.\n"
+      "\n"
+      "```cpp\n"
+      "std::vector<float> softmax(std::span<const float> logits) {\n"
+      "  const float peak = *std::max_element(logits.begin(), logits.end());\n"
+      "  std::vector<float> result(logits.size());\n"
+      "  double total = 0.0;\n"
+      "  for (std::size_t i = 0; i < logits.size(); ++i) {\n"
+      "    result[i] = std::exp(logits[i] - peak);\n"
+      "    total += result[i];\n"
+      "  }\n"
+      "  for (float& value : result) value = static_cast<float>(value / "
+      "total);\n"
+      "  return result;\n"
+      "}\n"
+      "```\n"
+      "\n"
+      "The hiking trail climbs steadily from the river valley to the "
+      "ridge, passing through pine forest for the first two miles before "
+      "opening onto exposed rock. Walkers should carry enough water for "
+      "the entire ascent, since the only spring marked on the map ran dry "
+      "last summer. From the summit the whole valley is visible, including "
+      "the village church tower and the silver line of the river bending "
+      "north toward the sea.\n"
+      "\n"
+      "{\"status\": \"ready\", \"sessions\": 4, \"context\": 1048576, "
+      "\"provider\": \"local\"}\n"
+      "\n"
+      "To make the sauce, melt butter in a heavy pan over medium heat, "
+      "add the garlic and cook until fragrant, then pour in the cream and "
+      "simmer gently for five minutes. Season with salt, black pepper, and "
+      "a pinch of nutmeg. Toss with hot pasta and plenty of grated cheese, "
+      "and serve immediately while the sauce still clings to every strand.\n";
+  const auto corpus = tokenizer.Encode(kCorpus);
+  std::vector<tokenization::TokenId> tokens;
+  tokens.reserve(count);
+  for (std::size_t i = 0; i < count; ++i)
+    tokens.push_back(corpus[(start_pos + i) % corpus.size()]);
   return tokens;
 }
 
@@ -99,7 +153,8 @@ bool ValidatePrefill(hip::QwenGpuExecutor& executor,
     return false;
   }
 
-  const auto prompt_tokens = MakeBenchmarkTokens(prompt_length);
+  const auto prompt_tokens =
+      MakeBenchmarkTokens(prompt_length, 0, executor.GetTokenizer());
 
   executor.Reset();
   tokenization::TokenId sequential_token = 0;
@@ -470,7 +525,8 @@ int RunQwenBenchmarkImpl(
 
   // Warmup run
   {
-    const auto warmup_tokens = MakeBenchmarkTokens(32);
+    const auto warmup_tokens =
+        MakeBenchmarkTokens(32, 0, gpu_exec->GetTokenizer());
     gpu_exec->Reset();
     (void)gpu_exec->ForwardPromptBatch(warmup_tokens);
     HIP_CHECK(hipDeviceSynchronize());
@@ -526,7 +582,8 @@ int RunQwenBenchmarkImpl(
       }
       HIP_CHECK(hipDeviceSynchronize());
       const auto depth_tokens =
-          MakeBenchmarkTokens(depth - preparation_start, preparation_start);
+          MakeBenchmarkTokens(depth - preparation_start, preparation_start,
+                              gpu_exec->GetTokenizer());
       const auto preparation_begin = std::chrono::steady_clock::now();
       const bool compute_next_token = !opt.n_gens.empty();
       if (!depth_tokens.empty()) {
@@ -590,7 +647,8 @@ int RunQwenBenchmarkImpl(
     };
 
     for (const std::size_t p_len : opt.n_prompts) {
-      const auto prompt_tokens = MakeBenchmarkTokens(p_len, depth);
+      const auto prompt_tokens =
+          MakeBenchmarkTokens(p_len, depth, gpu_exec->GetTokenizer());
 
       const auto prefill = [&] {
         if (dflash_verifier) {
@@ -673,8 +731,8 @@ int RunQwenBenchmarkImpl(
         tokenization::TokenId speculative_current_token = 0;
         std::uint32_t speculative_current_pos = 0;
         if (spec_verifier) {
-          speculative_sequence =
-              MakeBenchmarkTokens(depth > 0 ? depth : std::size_t{16});
+          speculative_sequence = MakeBenchmarkTokens(
+              depth > 0 ? depth : std::size_t{16}, 0, gpu_exec->GetTokenizer());
           speculative_current_token =
               dflash_verifier && depth > 0
                   ? prepared_next_token
@@ -694,7 +752,8 @@ int RunQwenBenchmarkImpl(
             greedy_current_token = prepared_next_token;
             greedy_current_pos = static_cast<std::uint32_t>(depth);
           } else {
-            const auto prompt = MakeBenchmarkTokens(16);
+            const auto prompt =
+                MakeBenchmarkTokens(16, 0, gpu_exec->GetTokenizer());
             greedy_current_token = gpu_exec->ForwardPromptBatch(prompt);
             greedy_current_pos = static_cast<std::uint32_t>(prompt.size());
           }

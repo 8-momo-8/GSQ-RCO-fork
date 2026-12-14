@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -255,11 +256,32 @@ int RunRunnerChat(const ext::TextPromptOptions& opt,
 
 void RunBenchSession(server::TextGenerationBackend& backend,
                      const ext::TextBenchOptions& opt, std::ostream& out) {
-  // A prompt of exactly `tokens` tokens, from repeated text.
+  // A prompt of exactly `tokens` tokens, from seeded varied sentences.
+  // (A single repeated sentence made speculative acceptance near-perfect
+  // and tg unrepresentative of serving workloads.)
   const auto prompt_of = [&](std::size_t tokens) {
+    static constexpr std::string_view kSentences[] = {
+        "The deployment pipeline handles retries with exponential backoff. ",
+        "Quarterly revenue grew while operating costs stayed flat. ",
+        "The kernel launches one thread block per row of the matrix. ",
+        "She opened the gate and walked into the garden before dawn. ",
+        "{\"id\": 42, \"status\": \"ready\", \"count\": 17} ",
+        "The committee requested a detailed report on market conditions. ",
+        "for (std::size_t i = 0; i < n; ++i) sum += values[i]; ",
+        "The river bends north past the mountain ridge at dawn. ",
+        "Customers reported an error after the second deployment. ",
+        "return std::optional<Tensor>(std::move(buffer)); ",
+        "The temperature outside rose slowly through the afternoon. ",
+        "SELECT id, title FROM docs WHERE score > 0.5 ORDER BY score; ",
+        "The buffer pool evicts the least recently used page first. ",
+        "A stable sort preserves the order of equal elements. ",
+        "The orchestra tuned their instruments before the concert. ",
+        "Gradient clipping prevents the loss from exploding suddenly. ",
+    };
+    std::mt19937 rng(20261214U);
     std::string text;
     while (backend.count_tokens(text) < tokens)
-      text += " the quick brown fox jumps over the lazy dog";
+      text += kSentences[rng() % std::size(kSentences)];
     while (!text.empty() && backend.count_tokens(text) > tokens)
       text.pop_back();
     return text;

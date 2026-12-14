@@ -73,16 +73,6 @@ BenchStats ComputeStats(const std::vector<double>& values) {
   return {.mean = mean, .stddev = std::sqrt(variance)};
 }
 
-std::vector<tokenization::TokenId> MakeBenchmarkTokens(
-    std::size_t count, std::size_t start_pos = 0) {
-  std::vector<tokenization::TokenId> tokens(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    tokens[i] =
-        static_cast<tokenization::TokenId>(((start_pos + i) % 1000) + 100);
-  }
-  return tokens;
-}
-
 std::string MakeTestName(std::string_view prefix, std::size_t count,
                          std::size_t depth) {
   std::string result = std::string(prefix) + std::to_string(count);
@@ -385,21 +375,89 @@ int RunQwen4expBenchmarkImpl(
               << " context=" << required_context << '\n';
   }
 
-  // Repeat a fixed token pattern for reproducible timing. It uses far fewer
-  // distinct PLE rows than varied requests.
+  // Deterministic coherent corpus, tiled to the requested length.
+  // Reproducible across runs and machines. (The previous fixed
+  // two-sentence tiling made tg unrepresentative: the model only
+  // continues a ~20-token period, so draft/lookup acceptance nears
+  // 100% — GSQ bench-text tg measured 215-235 tok/s where serving
+  // measures ~93. Prefill cost is text-independent; acceptance is not.
+  // A seeded word salad was also tried: greedy generation from a
+  // gibberish seed degenerates into echoing the seed, with the same
+  // inflated acceptance.) The corpus period is ~1.6k tokens, far
+  // beyond lookup windows, and generation from its start is ordinary
+  // coherent continuation.
   std::vector<std::int32_t> tokens;
+  tokens.reserve(required_context);
   {
-    const auto pattern = model->Tokenize(
-        "The quick brown fox jumps over the lazy dog. "
-        "Strix Halo executes this deterministic benchmark sequence. ");
-    if (pattern.empty()) {
-      std::cerr << "Error: benchmark token pattern is empty\n";
+    static constexpr std::string_view kCorpus =
+        "High-performance kernels on an integrated GPU are usually bound by "
+        "memory bandwidth rather than arithmetic throughput. Each decode "
+        "step streams the active weights once, so the achievable rate is "
+        "the effective bandwidth divided by the bytes read per token. "
+        "Small matrices suffer from launch latency and wave quantization: a "
+        "kernel that reads only a few hundred kilobytes cannot saturate the "
+        "device, and hundreds of such launches per token add up. Fusing "
+        "producers with their consumers, staging shared activations in fast "
+        "on-chip memory, and keeping reduction orders unchanged are the "
+        "standard remedies, each verified against the unfused reference.\n"
+        "\n"
+        "The committee published its quarterly report on Tuesday. Revenue "
+        "grew modestly while operating expenses stayed flat, and the board "
+        "asked management to explain the slower growth in overseas markets. "
+        "A detailed breakdown follows in the appendix, including regional "
+        "sales, return rates, and the revised forecast for the coming year. "
+        "Shareholders welcomed the dividend increase but pressed for a "
+        "clearer plan to reduce debt before the annual meeting.\n"
+        "\n"
+        "```cpp\n"
+        "std::vector<float> softmax(std::span<const float> logits) {\n"
+        "  const float peak = *std::max_element(logits.begin(), "
+        "logits.end());\n"
+        "  std::vector<float> result(logits.size());\n"
+        "  double total = 0.0;\n"
+        "  for (std::size_t i = 0; i < logits.size(); ++i) {\n"
+        "    result[i] = std::exp(logits[i] - peak);\n"
+        "    total += result[i];\n"
+        "  }\n"
+        "  for (float& value : result) value = static_cast<float>(value / "
+        "total);\n"
+        "  return result;\n"
+        "}\n"
+        "```\n"
+        "\n"
+        "The hiking trail climbs steadily from the river valley to the "
+        "ridge, passing through pine forest for the first two miles before "
+        "opening onto exposed rock. Walkers should carry enough water for "
+        "the entire ascent, since the only spring marked on the map ran dry "
+        "last summer. From the summit the whole valley is visible, including "
+        "the village church tower and the silver line of the river bending "
+        "north toward the sea.\n"
+        "\n"
+        "{\"status\": \"ready\", \"sessions\": 4, \"context\": 1048576, "
+        "\"decode_tokens_per_second\": 86.6, \"prefill_tokens_per_second\": "
+        "3328, \"acceptance\": 0.625, \"provider\": \"local\"}\n"
+        "\n"
+        "To make the sauce, melt butter in a heavy pan over medium heat, "
+        "add the garlic and cook until fragrant, then pour in the cream and "
+        "simmer gently for five minutes. Season with salt, black pepper, and "
+        "a pinch of nutmeg. Toss with hot pasta and plenty of grated cheese, "
+        "and serve immediately while the sauce still clings to every strand. "
+        "Leftovers keep for two days in the refrigerator and reheat best in "
+        "a covered pan with a splash of milk.\n"
+        "\n"
+        "When the train finally pulled into the station, the platform was "
+        "already crowded with commuters holding paper cups and folded "
+        "newspapers. Maria checked the departure board twice, then bought a "
+        "ticket for the evening service and found a bench near the window. "
+        "Outside, rain had begun to blur the neon signs across the street, "
+        "and the announcements echoed faintly under the vaulted roof.\n";
+    const auto corpus = model->Tokenize(kCorpus);
+    if (corpus.empty()) {
+      std::cerr << "Error: benchmark corpus tokenized empty\n";
       return 1;
     }
-    tokens.resize(required_context);
-    for (std::size_t i = 0; i < tokens.size(); ++i) {
-      tokens[i] = pattern[i % pattern.size()];
-    }
+    for (std::size_t i = 0; i < required_context; ++i)
+      tokens.push_back(corpus[i % corpus.size()]);
   }
 
   if (options.validate_prefill_tokens != 0) {
@@ -559,6 +617,14 @@ int RunQwen4expBenchmarkImpl(
                                    std::chrono::steady_clock::now() - start)
                                    .count();
         runs.push_back(static_cast<double>(generation_length) / seconds);
+        if (mtp || dflash) {
+          const auto stats = session->Statistics();
+          std::cerr << name << " tg depth=" << depth
+                    << " drafted=" << stats.drafted
+                    << " accepted=" << stats.accepted
+                    << " lookup_proposed=" << stats.lookup
+                    << " lookup_accepted=" << stats.lookup_accepted << '\n';
+        }
         if (options.verbose) {
           const auto stats = session->Statistics();
           std::cerr
