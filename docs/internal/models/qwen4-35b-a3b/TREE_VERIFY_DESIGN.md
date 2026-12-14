@@ -85,7 +85,14 @@ Fork adaptation, in dependency order:
    state management is new. PLE conv state per node is small
    (`ple_anc`). Verify walk on host picks the longest accepted path;
    commit truncates states to that path (existing chain rollback
-   machinery, generalized to a path).
+   machinery, generalized to a path). Kernel hooks verified against
+   the current code: the GDN scan's `keep` path already reconstructs a
+   state from the full snapshot at `rows[0]` plus per-token operand
+   rows, which is exactly branch reconstruction over ancestor operands;
+   conv snapshots give per-node windows the same way. Attention is
+   the hard blocker: K/V appends land at absolute position slots, so
+   siblings at one depth would overwrite each other — tree rows need
+   per-node KV scratch plus ancestor-only visibility.
 3. **Suffix graft.** When SAM/PromptLookup has a candidate continuation,
    insert its first tokens as tree branches (or replace the
    lowest-expected-value leaves), instead of only appending after the
