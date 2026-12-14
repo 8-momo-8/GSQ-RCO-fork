@@ -1854,6 +1854,35 @@ void Session::D2Append(PendingDecode& pending, const Dflash2::Request& rq,
     if (stop_at_eos && model_->IsStopToken(token))
       break;
   }
+  // GUFO_D2_TREE diagnostic: build the best-first tree over this cycle's
+  // candidate lattice and log expected accepted drafts vs the chain.
+  // Verification still uses the chain; this measures the headroom a
+  // tree-aware verify would capture (TREE_VERIFY_DESIGN.md).
+  {
+    static const bool tree_log = [] {
+      const char* v = std::getenv("GUFO_D2_TREE");
+      return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (tree_log && !tokens_.empty() && rq.n > 0) {
+      std::vector<speculative::TreeBuilder<>::Position> positions;
+      positions.reserve(static_cast<std::size_t>(rq.n));
+      for (int j = 0; j < rq.n; ++j) {
+        speculative::TreeBuilder<>::Position p;
+        p.count = Dflash2::kTopK;
+        for (int c = 0; c < Dflash2::kTopK; ++c) {
+          p.ids[c] = rq.ids[j][c];
+          p.probs[c] =
+              static_cast<float>(rq.mass[j][c]) / static_cast<float>(1U << 24);
+        }
+        positions.push_back(p);
+      }
+      const auto tree =
+          speculative::TreeBuilder<>::Build(tokens_.back(), positions);
+      std::fprintf(stderr, "[d2tree] chain=%.3f tree=%.3f nodes=%zu\n",
+                   tree.chain_expected_accepted, tree.expected_accepted,
+                   tree.count);
+    }
+  }
   pending.width = pending.chain.size();
   // copies may continue a fully drafted chain
   if (pending.chain.size() < pending.lookup_cap &&

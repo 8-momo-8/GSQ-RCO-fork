@@ -30,6 +30,7 @@
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
 #include "src/runtime/speculative/sam_lookup.hpp"
+#include "src/runtime/speculative/tree_builder.hpp"
 
 namespace gufo::hip {
 class DeviceLoraModel;

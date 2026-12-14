@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <gufo/ext/experimental/hip_utils.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
@@ -852,10 +854,19 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req) {
   float* out_conf = reinterpret_cast<float*>(out_tok + hr);
   int* out_ids = reinterpret_cast<int*>(out_conf + hr);
   unsigned* out_mass = reinterpret_cast<unsigned*>(out_ids + hr * d2::kTopK);
+  // GUFO_D2_TREE: also copy candidate ids/masses for greedy requests so
+  // the host tree builder can be evaluated (diagnostic; see
+  // TREE_VERIFY_DESIGN.md).
+  static const bool tree_candidates = [] {
+    const char* v = std::getenv("GUFO_D2_TREE");
+    return v != nullptr && std::atoi(v) != 0;
+  }();
   bool any_candidates = false;
   for (int g = 0; g < ns; ++g)
-    any_candidates = any_candidates ||
-                     ((req[g].sampled || req[g].constrained) && req[g].n > 0);
+    any_candidates =
+        any_candidates ||
+        ((req[g].sampled || req[g].constrained || tree_candidates) &&
+         req[g].n > 0);
   Check(hipMemcpyAsync(out_tok, D.d_tok, hr * 4, hipMemcpyDeviceToHost, s),
         "drafts");
   Check(hipMemcpyAsync(out_conf, D.d_conf, hr * 4, hipMemcpyDeviceToHost, s),
