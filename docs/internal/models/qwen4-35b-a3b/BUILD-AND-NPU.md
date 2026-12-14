@@ -152,3 +152,50 @@ the fork-wide wide-verify rounding caveat).
 `GUFO_NPU_DIR=$PWD/tools/npu`, speculative `mtp` or
 `dflash2`+`.pack`, no other GUFO_* env. Prefill ≥4096 tokens gets
 the NPU overlap; everything else is the merged upstream GPU path.
+
+## Ciru MASTERCLASS vs UD on this machine (2026-12-14)
+
+The Ciru package (`~/ai/ciru-masterclass`, HF `ciruai/Qwen4-35B-A3B-Ciru-MASTERCLASS`)
+is a **Loom package**: its GGUFs use custom G4 storage (`output.weight`
+rejected by the qwen4exp loader: "Invalid GGUF tensor shape or
+unsupported storage type"). It runs in GUFO only through the Loom
+provider (`--model ~/ai/ciru-masterclass`, preset via
+`GUFO_LOOM_PRESET`); no conversion was attempted. UD below is the
+native `UD-Q4_K_XL` GGUF on the qwen4exp engine.
+
+Identical API prompts (explain/code/prose, temp 0, 256 output tokens,
+wall-clock decode incl. prefill, this machine):
+
+| Config | explain | code | prose | pooled |
+|---|---|---|---|---|
+| Ciru Loom, `vision-dflash-1m-c8` | 137.9 | 161.4 | 159.3 | **150.2** |
+| Ciru Loom, `vision-mtp-1m-c8` | 134.6 | 154.0 | 131.5 | 141.6 |
+| UD GUFO, dflash2 `.pack` | 94.1 | 135.1 | 88.4 | 102.2 |
+| UD GUFO, mtp | 79.7 | 98.0 | 84.0 | 86.6 |
+
+(Ciru prose stopped at 95 tokens; UD answers spend tokens on
+reasoning, so treat pooled gaps as directional, ±10%.)
+
+Published matched-suite numbers (strix.jreb.nl, 13 Dec 2026, mean of
+six prompts, 128 output tokens, HTTP):
+
+| Engine/config | Decode | Prefill | KLD vs BF16 |
+|---|---|---|---|
+| Ciru MASTERCLASS DFlash2 (Loom) | 163.2 | 3870 | 0.1834+ |
+| Ciru MASTERCLASS MTP-3 (Loom) | 162.6 | 3694 | 0.1834+ |
+| Loom UD-Q4_K_XL DFlash2 | 147.3 | 3915 | 0.1022+ |
+| Gufo UD-Q4_K_XL DFlash2 | 119.1 | 3382 | 0.1158 |
+| Gufo UD-Q4_K_XL MTP | 118.7 | 3270 | 0.1158 |
+| Gufo UD-Q4_K_XL AR | 56.8 | 3394 | 0.1158 |
+
+Verdict: on decode we trail Ciru-on-Loom by ~1.4× on their suite
+(119 vs 163) and ~1.5× on ours (102 pack vs 150), consistent across
+both workloads. The gap is engine+package (Loom kernels, Ciru G4
+weights, its burst-gated drafter), not our flags: our UD numbers
+here match the published Gufo rows' ranking. On prefill we are
+competitive: GPU-only pp8192 3789 and NPU two-bank 3966–4018
+(bench corpus) vs published Gufo 3270–3394 and Ciru-Loom 3870–4020
+(their prompts prefill ≤4500 tok, so compare loosely). On quality
+(KLD vs canonical BF16) Gufo UD (0.1158) sits between Loom UD
+(0.1022+) and Ciru (0.1834+): Ciru's 0-ULP claim is parity against
+its own AR, not against BF16.
