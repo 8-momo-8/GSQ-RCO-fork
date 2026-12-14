@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <gufo/ext/prompt_lookup.hpp>
+#include "src/runtime/speculative/sam_lookup.hpp"
 #include <gufo/ext/sampling.hpp>
 #include <gufo/ext/session_mode.hpp>
 #include <gufo/ext/text.hpp>
@@ -546,6 +547,10 @@ private:
   MtpLengthController draft_length_;
   /// Index of tokens_ for prompt lookup (single-session MTP drafts).
   speculative::PromptLookup<> lookup_;
+  /// Suffix-automaton fallback finder, consulted only when PromptLookup
+  /// returns no match (GUFO_SAM_LOOKUP=1). Same gates and trust policy.
+  speculative::SamLookup<> sam_;
+  bool sam_enabled_{false};
   /// Cached position of the first `</think>` committed in the current request
   /// (at or after `lookup_`'s `request_start`), recomputed lazily from
   /// `tokens_` so snapshots need no extra state.

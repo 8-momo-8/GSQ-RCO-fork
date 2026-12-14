@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -184,6 +185,18 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
 
   c.num_experts = r.U32(key("expert_count"));
   c.num_experts_used = r.U32(key("expert_used_count"));
+  // GUFO_EXPERTS_USED: diagnostic override of the routed experts per token.
+  // Verification stays exact for the configured graph; the token stream
+  // changes (this is a model-behaviour knob, not a kernel scheduling one),
+  // so continuation-cache identities must differ, which they do: the field
+  // is part of Config equality and fingerprinting.
+  if (const char* forced = std::getenv("GUFO_EXPERTS_USED")) {
+    const int used = std::atoi(forced);
+    if (used > 0 && static_cast<std::uint32_t>(used) <= c.num_experts &&
+        static_cast<std::uint32_t>(used) != c.num_experts_used) {
+      c.num_experts_used = static_cast<std::uint32_t>(used);
+    }
+  }
   c.expert_ff = r.U32(key("expert_feed_forward_length"));
   c.shared_expert_ff = r.U32(key("expert_shared_feed_forward_length"));
 

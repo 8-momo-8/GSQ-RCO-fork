@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <gufo/ext/gguf_reader.hpp>
 #include <optional>
 #include <string>
@@ -194,12 +195,24 @@ struct Config {
   /// Validated checks; they differ in width, layer count, head counts and
   /// experts.
   [[nodiscard]] std::optional<Geometry> MatchGeometry() const noexcept {
+    // GUFO_EXPERTS_USED (diagnostic): the MoE kernels are generic in the
+    // routed count (router k and slot buffers are runtime-sized), so a
+    // config whose only mismatch is num_experts_used still runs the same
+    // instantiations. The override is honoured only when the env value
+    // reproduces this config's num_experts_used exactly.
+    bool used_override = false;
+    if (const char* forced = std::getenv("GUFO_EXPERTS_USED")) {
+      const int used = std::atoi(forced);
+      used_override = used > 0 &&
+                      static_cast<std::uint32_t>(used) == num_experts_used &&
+                      num_experts_used <= num_experts;
+    }
     for (const Geometry& g : kKnownGeometries) {
       if (num_layers == g.layers && hidden_size == g.hidden &&
           hc_low_rank == g.hc_rank && num_heads == g.heads &&
           ssm_num_v_heads == g.ssm_v_heads && num_experts == g.experts &&
-          num_experts_used == g.experts_used && expert_ff == g.expert_ff &&
-          shared_expert_ff == g.expert_ff &&
+          (num_experts_used == g.experts_used || used_override) &&
+          expert_ff == g.expert_ff && shared_expert_ff == g.expert_ff &&
           (ple_layer < 0 || ple_head_dim == g.ple_head_dim)) {
         return g;
       }
