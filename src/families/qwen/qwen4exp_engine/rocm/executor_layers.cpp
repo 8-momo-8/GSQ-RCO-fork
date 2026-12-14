@@ -2604,6 +2604,14 @@ void Executor::PrefetchStep() const {
   PrefetchRangesKernelLaunch(ranges, kStepPrefetchBlocks, step_stream_);
 }
 
+bool Executor::Drained(const char* what, std::string* error_msg) const {
+  return Check(hipStreamSynchronize(stream_), what, error_msg);
+}
+
+bool Executor::HasSharedInputLora(const DeviceLayer&) const noexcept {
+  return false;  // no shared gate/up adapter slots in this fork (see header)
+}
+
 void Executor::JoinPrefetch() const {
   if (!prefetch_pending_)
     return;
