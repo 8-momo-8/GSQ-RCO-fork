@@ -310,3 +310,30 @@ request than fork UD (149 vs 109 median) with ~8% faster chunk
 prefill; fork UD compensates under 4-way parallelism via batched
 plans (aggregate generated 23.3k tok in 167s wall incl. tool gaps)
 and far higher draft acceptance (63–75% vs 19%).
+
+## Hard long tasks x4 parallel: fork vs Loom (2026-12-14)
+
+Same four tasks (read a ~29k-token generated module in chunks, then
+analysis / dedup-generator / test-suite / migration-guide with
+programmatic verification) run as 4 concurrent OpenCode subagents
+on each engine. Exact server-log numbers:
+
+| | Fork x4 (UD auto+NPU) | Loom x4 (Ciru, dflash preset) |
+|---|---|---|
+| Requests | 85 | 65 |
+| Tokens generated | 32,716 | 89,007 (more verbose) |
+| Wall (first→last request) | 207s | 636s |
+| Generated rate (wall) | ~158 tok/s | ~140 tok/s |
+| Per-request decode (median) | 56.4 | 148.3 |
+| Draft acceptance | 64.9% | 17.8% |
+| Big-chunk prefill (median) | 3245 tok/s | 3561 tok/s |
+| Plans | batched-w2/w3/w4 (85/85) | serial-c1 (65/65) |
+
+Caveats: Loom subagents generated 2.7x more tokens (longer reports,
+extra verification scripts), so wall times are not identical work.
+Loom via GUFO runs sessions=1 (the c8 preset exhausts resources at
+-j 4), so its four subagents serialize despite the preset's internal
+rows; fork batches them genuinely. Standalone loom-serve was not
+tested here. Per-token decode speed still favors Loom/Ciru by ~2.6x
+at equal concurrency of one; at four concurrent agents fork's
+batching closes the wall-clock gap (158 vs 140 tok/s generated).
