@@ -46,40 +46,23 @@ __launch_bounds__(32 * token_waves, 1) static __global__
   const int blocks_per_row = ncols_x / QK8_0;
   const int row_offset = row * blocks_per_row;
   const int kqs = vdr * (lane % (qi / vdr));
-  const auto* wrow = static_cast<const block_q8_0*>(weights);
-  const auto* grow = static_cast<const block_q8_0*>(gate);
   float sum[ncols_dst] = {};
   float gate_sum[ncols_dst] = {};
   for (int kbx = lane / (qi / vdr); kbx < blocks_per_row;
        kbx += blocks_per_iter) {
-    const block_q8_0* w = wrow + row_offset + kbx;
-    int v[VDR_Q8_0_Q8_1_MMVQ];
-    int gv[VDR_Q8_0_Q8_1_MMVQ];
-#pragma unroll
-    for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i)
-      v[i] = get_int_b2(w->qs, kqs + i);
-    const block_q8_0* g = w;
-    if constexpr (has_gate) {
-      g = grow + row_offset + kbx;
-#pragma unroll
-      for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i)
-        gv[i] = get_int_b2(g->qs, kqs + i);
-    }
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
       // The last wave may contain fewer than eight inputs. Its inactive
       // columns reuse a valid row; their results are never stored.
       const int token =
           ragged ? min(first_token + j, int(valid_tokens) - 1) : first_token + j;
-      const block_q8_1* y = input + token * stride_col_y + kbx;
-      int u[VDR_Q8_0_Q8_1_MMVQ];
-#pragma unroll
-      for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i)
-        u[i] = get_int_b4(y->qs, kqs + i);
-      sum[j] = Q8BlockDot(sum[j], v, u, w->d, __low2half(y->ds));
-      if constexpr (has_gate)
-        gate_sum[j] =
-            Q8BlockDot(gate_sum[j], gv, u, g->d, __low2half(y->ds));
+      sum[j] += vec_dot_q8_0_q8_1(
+          weights, input + token * stride_col_y + kbx,
+          row_offset + kbx, kqs);
+      if constexpr (has_gate) {
+        gate_sum[j] += vec_dot_q8_0_q8_1(
+            gate, input + token * stride_col_y + kbx, row_offset + kbx, kqs);
+      }
     }
   }
   if constexpr (scatter) {
