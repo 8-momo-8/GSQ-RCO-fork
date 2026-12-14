@@ -1320,6 +1320,47 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   return true;
 }
 
+bool Executor::HasMixerInputLora(const DeviceLayer& l) const noexcept {
+  if (!pass_lora_)
+    return false;
+  return l.linear ? LoraAt(l, kLoraSsmQkv) || LoraAt(l, kLoraSsmGate)
+                  : LoraAt(l, kLoraAttnQ) || LoraAt(l, kLoraAttnK) ||
+                        LoraAt(l, kLoraAttnV);
+}
+
+// Each pair writes its own GGUF columns. A stacked matrix projection
+// leaves its input in x_half; packed verification always reads F32 rows.
+void Executor::AddMixerInputs(const DeviceLayer& l, const float* x,
+                              std::uint32_t rows,
+                              hip::LowRankRegime regime) const {
+  if (!pass_lora_)
+    return;
+  const auto& stack = l.linear ? l.ssm_in : l.attn_qkv;
+  const auto pitch = stack.empty() ? 0U : stack.rows;
+  const bool half = pitch && regime == hip::LowRankRegime::Matrix &&
+                    rows <= scratch_rows_ && DenseF16Route(stack, rows);
+  const auto add = [&](LoraSlot slot, float* out) {
+    if (const auto site = LoraAt(l, slot)) {
+      if (half) {
+        pass_lora_->AddFp16(*site, s_.x_half, out, rows, regime, stream_,
+                            pitch);
+        ++lora_half_adds_;
+      } else {
+        pass_lora_->Add(*site, x, out, rows, regime, stream_, pitch);
+      }
+    }
+  };
+  if (l.linear) {
+    add(kLoraSsmQkv, pitch ? s_.qkvz : s_.qkv);
+    add(kLoraSsmGate, pitch ? s_.qkvz + l.heads.SsmConvChannels() : s_.z);
+  } else {
+    const auto qg = 2 * l.heads.AttentionQDim();
+    add(kLoraAttnQ, s_.qg);
+    add(kLoraAttnK, pitch ? s_.qg + qg : s_.k);
+    add(kLoraAttnV, pitch ? s_.qg + qg + l.heads.AttentionKvDim() : s_.v);
+  }
+}
+
 bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                                       Session::LinearState& s, const float* x,
                                       float* out, std::uint32_t n_tokens,
@@ -1377,7 +1418,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
     // Wide prefill convolves QKV in the projection's LDS tile. The raw
     // boundary rows remain available for the rolling history update.
     if (!projections_ready && !speculative && WideProjections(n_tokens) &&
-        n_tokens <= options_.max_batch && DenseF16Route(l.ssm_in, n_tokens)) {
+        n_tokens <= options_.max_batch && DenseF16Route(l.ssm_in, n_tokens) &&
+        !HasMixerInputLora(l)) {
       PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
       PassCheckpoints pass_cp;
       pass_cp.count = checkpoint.count;
@@ -1571,6 +1613,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
     }
   }
   gdn_lap(0);
+  if (!projections_ready && !convolved)
+    AddMixerInputs(l, x, n_tokens, LoraRegime(n_tokens));
   if (project_output)
     Prefetch(n_tokens, &l.hc_ffn.down, kPrefetchMixerBytes, &l.ssm_out,
              kPrefetchOutputBytes);
@@ -1761,7 +1805,8 @@ bool Executor::DefaultAttention(
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
         l.attn_qkv.rows == (2 * heads.attn + 4) * 256 &&
         l.attn_qkv.cols == c.hidden_size && c.MatchGeometry().has_value() &&
-        heads.attn_kv == 2 && heads.attn_dim == 256 && c.rotary_dim == 64;
+        heads.attn_kv == 2 && heads.attn_dim == 256 && c.rotary_dim == 64 &&
+        !HasMixerInputLora(l);
     // NPU whole-attention-projection offload (GUFO_NPU_WHOLE=1, ported
     // from gufo-npu-ref): like the whole ssm_in path, odd token groups run
     // whole on the NPU while the GPU computes the even groups; the result
@@ -1866,9 +1911,10 @@ bool Executor::DefaultAttention(
         return false;
       }
     } else {
-      if (!projections_ready &&
-          !Dense(l.attn_qkv, x, s_.qg, n_tokens, error_msg)) {
-        return false;
+      if (!projections_ready) {
+        if (!Dense(l.attn_qkv, x, s_.qg, n_tokens, error_msg))
+          return false;
+        AddMixerInputs(l, x, n_tokens, LoraRegime(n_tokens));
       }
       prepared = PrepareAttention(
           s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
@@ -1900,6 +1946,8 @@ bool Executor::DefaultAttention(
          !Dense(l.attn_v, xq, s_.v, error_msg))) {
       return false;
     }
+    if (!projections_ready)
+      AddMixerInputs(l, x, n_tokens, LoraRegime(n_tokens));
     UnpackQGate(s_.qg, 2 * heads.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
                 nullptr, n_tokens, heads.attn, heads.attn_dim, 0, stream_);
   }

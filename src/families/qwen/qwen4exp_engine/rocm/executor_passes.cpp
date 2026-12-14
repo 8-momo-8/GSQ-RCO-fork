@@ -1592,7 +1592,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                              !(options_.dflash2_mixed && DflashLayer(il)) &&
                              DenseF16Route(l.ssm_in, n) &&
                              l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                             l.ssm_alpha_beta.cols == l.ssm_in.cols;
+                             l.ssm_alpha_beta.cols == l.ssm_in.cols &&
+                             !HasMixerInputLora(l);
       mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
       begin_stage();
       const bool mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed,
