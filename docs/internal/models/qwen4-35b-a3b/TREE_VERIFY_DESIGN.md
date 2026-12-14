@@ -1,8 +1,29 @@
 # Tree verification and whole-step graph capture — design spike
 
-Status: spike (December 2026). No code yet. Motivated by the
+Status: spike (December 2026). Step 1 (host tree builder) implemented and
+tested; verification kernels not yet built. Motivated by the
 `chenwainuo/qwen4_fast` CUDA engine's Wave-24 Lattice-DDTree selector and
 static verify graphs, measured against this fork on Strix Halo (gfx1151).
+
+Progress since first draft:
+- `src/runtime/speculative/tree_builder.hpp`: best-first builder over
+  per-position candidate probs, DFS output with ancestor masks;
+  `qwen4exp.tree_builder` test passes. Synthetic decaying-confidence
+  lattice: chain expected accepted 2.79 vs tree 3.34 (+20%).
+- Whole-step graph capture blocker identified: decode positions are
+  kernel arguments, so a captured graph replays stale positions unless
+  node parameters are updated per step (the reference CUDA graphs do
+  this; no HIP equivalent is built here). Capture also cannot cross
+  the side-stream fork in the prefill SSM convolution path.
+- HC-output activation quantize fusion assessed: 40 launches/token
+  (~3% of decode) but the epilogue-variant × consumer matrix
+  (inject/HcMix variants × GEMV/GDN/F16 consumers, both models) makes
+  it a multi-day change; deferred.
+- NPU constraint: two-bank NPU prefill programs are compiled for the
+  GGUF routed count. Tree verification and graph capture touch only
+  the GPU decode/verify forward; prefill (including NPU two-bank and
+  the DFlash2 captures through it) is unaffected. `GUFO_EXPERTS_USED`
+  is inert while GUFO_NPU_WHOLE/GUFO_TWO_BANK is set (config.cpp).
 
 ## Baseline facts (this host, December 2026)
 

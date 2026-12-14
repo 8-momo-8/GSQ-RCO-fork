@@ -83,6 +83,14 @@ set_tests_properties(qwen4exp.prompt_lookup PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_prompt_lookup_test)
 
+add_executable(qwen4exp_tree_builder_test tree_builder_test.cpp)
+target_include_directories(qwen4exp_tree_builder_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_tree_builder_test PRIVATE gufo_core)
+add_test(NAME qwen4exp.tree_builder COMMAND qwen4exp_tree_builder_test)
+set_tests_properties(qwen4exp.tree_builder PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_tree_builder_test)
+
 # TP=2 weight partition and RDMA GID selection (HIP-free).
 add_executable(qwen4exp_tp_partition_test tp_partition_test.cpp)
 target_include_directories(qwen4exp_tp_partition_test PRIVATE ${PROJECT_SOURCE_DIR})

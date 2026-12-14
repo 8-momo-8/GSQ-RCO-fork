@@ -192,7 +192,13 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
   // is part of Config equality and fingerprinting.
   if (const char* forced = std::getenv("GUFO_EXPERTS_USED")) {
     const int used = std::atoi(forced);
-    if (used > 0 && static_cast<std::uint32_t>(used) <= c.num_experts &&
+    // The two-bank NPU prefill programs are compiled for the GGUF's routed
+    // count; changing slot counts under them would misbind. The override
+    // is inert while NPU prefill is engaged.
+    const bool npu_prefill = std::getenv("GUFO_NPU_WHOLE") != nullptr ||
+                             std::getenv("GUFO_TWO_BANK") != nullptr;
+    if (!npu_prefill && used > 0 &&
+        static_cast<std::uint32_t>(used) <= c.num_experts &&
         static_cast<std::uint32_t>(used) != c.num_experts_used) {
       c.num_experts_used = static_cast<std::uint32_t>(used);
     }
