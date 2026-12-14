@@ -456,8 +456,9 @@ int RunQwen4expBenchmarkImpl(
       std::cerr << "Error: benchmark corpus tokenized empty\n";
       return 1;
     }
+    const std::size_t corpus_tokens = corpus.size();
     for (std::size_t i = 0; i < required_context; ++i)
-      tokens.push_back(corpus[i % corpus.size()]);
+      tokens.push_back(corpus[i % corpus_tokens]);
   }
 
   if (options.validate_prefill_tokens != 0) {
@@ -591,14 +592,36 @@ int RunQwen4expBenchmarkImpl(
                 ? gufo::core::SessionMode::kAutoregressive
                 : gufo::core::SessionMode::kSpeculative,
             static_cast<std::uint32_t>(required_context), &error);
-        if (!session ||
-            !session->Sync(std::span(tokens).first(prefix_length), &error)) {
+        // Seed generation with a novel question at the depth tail, not
+        // mid-tile: after a tiled depth prefix the model echoes the
+        // corpus tile verbatim (lookup floods the chain with tile
+        // continuations, 459 proposals per 128 tokens at depth 32768
+        // vs 13-20 through the API), which says nothing about serving
+        // acceptance. A question tail makes the generation an ordinary
+        // answer conditioned on the long context.
+        std::vector<std::int32_t> prefix(tokens.begin(),
+                                         tokens.begin() + prefix_length);
+        if (depth > 0) {
+          const auto question = model->Tokenize(
+              "\nQuestion: Explain how speculative decoding uses a small "
+              "draft model to propose several tokens at once, and why "
+              "verification by the target model keeps the output exact. "
+              "Answer: ");
+          if (!question.empty()) {
+            const std::size_t tail =
+                std::min({question.size(), depth, prefix.size()});
+            std::copy_n(question.end() - static_cast<std::ptrdiff_t>(tail),
+                        tail,
+                        prefix.end() - static_cast<std::ptrdiff_t>(tail));
+          }
+        }
+        if (!session || !session->Sync(std::span(prefix), &error)) {
           std::cerr << "Error preparing generation: " << error << '\n';
           return 1;
         }
         std::vector<std::int32_t> generated;
-        const std::vector<sampling::TokenId> history(
-            tokens.begin(), tokens.begin() + prefix_length);
+        const std::vector<sampling::TokenId> history(prefix.begin(),
+                                                      prefix.end());
         sampling::SamplerState sampler(options.sampling, history);
         const auto start = std::chrono::steady_clock::now();
         while (generated.size() < generation_length) {
@@ -616,7 +639,9 @@ int RunQwen4expBenchmarkImpl(
         const double seconds = std::chrono::duration<double>(
                                    std::chrono::steady_clock::now() - start)
                                    .count();
-        runs.push_back(static_cast<double>(generation_length) / seconds);
+        // A final speculative step can emit fewer or more tokens than the
+        // remaining request budget. Measure the actual output count.
+        runs.push_back(static_cast<double>(generated.size()) / seconds);
         if (mtp || dflash) {
           const auto stats = session->Statistics();
           std::cerr << name << " tg depth=" << depth
@@ -624,6 +649,21 @@ int RunQwen4expBenchmarkImpl(
                     << " accepted=" << stats.accepted
                     << " lookup_proposed=" << stats.lookup
                     << " lookup_accepted=" << stats.lookup_accepted << '\n';
+          if (dflash) {
+            // The aggregate speculative counters also include tokens copied
+            // by prompt lookup. Report DFlash2's neural proposals on their
+            // own so this acceptance rate can be compared with other DFlash2
+            // engines and workloads.
+            const auto proposed = stats.drafted - stats.lookup;
+            const auto accepted = stats.accepted - stats.lookup_accepted;
+            const double acceptance =
+                proposed == 0 ? 0.0
+                              : 100.0 * static_cast<double>(accepted) /
+                                    static_cast<double>(proposed);
+            std::cerr << name << " dflash2_acceptance=" << accepted << '/'
+                      << proposed << " (" << std::fixed
+                      << std::setprecision(1) << acceptance << "%)\n";
+          }
         }
         if (options.verbose) {
           const auto stats = session->Statistics();
