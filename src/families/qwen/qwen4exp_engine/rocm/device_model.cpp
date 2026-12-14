@@ -1704,10 +1704,15 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
       }
       whole_layers = whole_ssm_layers + whole_qkv_layers;
     }
+    // Shared-expert NPU staging measured no prefill gain on UD-Q4_K_XL
+    // (+0.2% alone) at a clear validate-prefill divergence cost, so it is
+    // opt-in (GUFO_NPU_SHEXP=1) only, like the z staging above.
     const char* shexp_env = std::getenv("GUFO_NPU_SHEXP");
+    const bool shexp_enabled = shexp_env != nullptr && shexp_env[0] != '\0' &&
+                               shexp_env[0] != '0';
     std::uint32_t shexp_layers = 0;
     for (auto& l : m->layers_) {
-      if ((shexp_env != nullptr && shexp_env[0] == '0') ||
+      if (!shexp_enabled ||
           l.shexp_gate.data == nullptr || l.shexp_up.data == nullptr ||
           l.shexp_gate.type != core::GgmlType::kQ8_0 ||
           l.shexp_up.type != core::GgmlType::kQ8_0 ||
