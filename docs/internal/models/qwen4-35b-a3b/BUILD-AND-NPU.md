@@ -277,3 +277,36 @@ identical prompt); upstream decode per request leads pack by ~8%.
 GSQ+mtp serving still 500s in fork (above); upstream cannot load
 GSQ. Loom UD package still fails kernel compilation on the bundled
 runtime (TARGET/034); no Loom-engine aggregate number exists here.
+
+## Real-life agent test (OpenCode subagents, 2026-12-14)
+
+Actual OpenCode subagents (general agent, tools enabled) against
+local servers; exact per-request prefill/decode from server logs.
+
+**Fork single** (UD, auto+NPU, LRU task then long analysis task):
+LRU task 5 requests, 1422 tok, decode median 133.9, draft acc
+74.8%, ~6.5k cached tok/turn. Long task (read 2105-line file in
+chunks, write 1435-word analysis): 18 requests, 6194 tok, big-chunk
+prefill 3287–3535 tok/s, decode median 108.8 (max 172.4 on
+lookup-heavy writes), draft acc 63.4%, cache grew to 38.5k tokens.
+
+**Fork 4x parallel long** (big2 analysis, big3 duplicates, big4 API
+catalog, big1 tests; loop tail of one agent excluded): 67 requests,
+23,291 tok generated in 167s wall, per-request decode median 69.1
+(4 sharing), draft acc 66.4%, big prefills 3100–3400 tok/s each,
+plans mostly batched-w2/w3/w4. One agent looped 165 requests
+(12,474 tok) re-verifying a finished file until nudged — greedy
+tool-call repetition self-sustained by lookup copies; not caught
+by the reasoning-loop guard (which watches reasoning tokens only).
+
+**Loom single** (Ciru package, dflash preset, same long task shape):
+13 requests, 11,468 tok (2339-word analysis — more verbose),
+big-chunk prefill 3526–3833 tok/s, decode median 149.0 / mean 152.0
+(max 216.7), draft acc 18.8% (8461/45105 — wide proposals, low
+acceptance, fast rounds), cache to 39.9k tokens. No loop.
+
+Reading: on long agent tasks Loom/Ciru decodes ~35% faster per
+request than fork UD (149 vs 109 median) with ~8% faster chunk
+prefill; fork UD compensates under 4-way parallelism via batched
+plans (aggregate generated 23.3k tok in 167s wall incl. tool gaps)
+and far higher draft acceptance (63–75% vs 19%).
