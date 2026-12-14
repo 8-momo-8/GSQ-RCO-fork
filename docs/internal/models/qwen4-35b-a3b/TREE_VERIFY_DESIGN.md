@@ -10,11 +10,15 @@ Progress since first draft:
   per-position candidate probs, DFS output with ancestor masks;
   `qwen4exp.tree_builder` test passes. Synthetic decaying-confidence
   lattice: chain expected accepted 2.79 vs tree 3.34 (+20%).
-- Whole-step graph capture blocker identified: decode positions are
-  kernel arguments, so a captured graph replays stale positions unless
-  node parameters are updated per step (the reference CUDA graphs do
-  this; no HIP equivalent is built here). Capture also cannot cross
-  the side-stream fork in the prefill SSM convolution path.
+- Correction (measured later the same day): single-session decode/
+  verify forwards already capture HIP graphs (`Executor::Run` in
+  `executor_passes.cpp`, keyed by shape/mode/sparse/chain, positions
+  read from the device control block). The earlier "kernarg position"
+  blocker does not apply to this path. Remaining gaps: the batched
+  `ForwardBatchImpl` and wide-copy paths do not capture, and sampled
+  decode still idles ~27% GPU-busy between speculative cycles
+  (propose sync + host acceptance walk), which graphs cannot remove —
+  only fewer cycles (tree verification) or device-side acceptance can.
 - HC-output activation quantize fusion assessed: 40 launches/token
   (~3% of decode) but the epilogue-variant × consumer matrix
   (inject/HcMix variants × GEMV/GDN/F16 consumers, both models) makes
@@ -92,19 +96,19 @@ claim (Gate A discipline).
 
 ## Whole-step graph capture (the launch lever)
 
-Ceiling from measurement: ~9% of decode wall is diffuse launch gaps on
-IQ3 (less on Q4_K_XL, whose kernels are longer). Fork precedents:
-`Dflash2::Propose` captures per-session graphs keyed by shape
-(graph cache ≤ 32 entries, `dflash2.cpp`); the verify/AR forward in
-`rocm/batch.cpp` ends in `hipStreamSynchronize` (capture boundary),
-allocates nothing per step (hipMalloc only at init), but
-`executor_layers.cpp` forks a side stream in one path — capture needs
-event fork/join or the global capture mode, plus per-(session, width,
-mode) keying like the propose cache and invalidation on scratch
-reallocation. Plan: capture the single-session AR forward first
-(fixed 1-row buffers), A/B `gufo bench` tg128, then DFlash2 verify
-rows by width. Fall back to direct launches on any capture failure;
-never capture across the host sampling sync.
+Correction: this already exists for the single-session forward.
+`Executor::Run` (`executor_passes.cpp`) captures decode/verify passes
+per session keyed by (rows, n_logits, speculative, sparse, chain),
+with positions/blocks read from the device control block and tokens
+from pinned host buffers updated before each replay; propose graphs
+are the parallel mechanism in `dflash2.cpp`. Measured propose-graph
+misses: 6 per 256-token sampled run — no capture thrash. Remaining
+uncaptured paths: `ForwardBatchImpl` (multi-session batches, wide
+copies via `ForwardWide`). Extending capture there follows the same
+key/fallback pattern; expected gain is bounded by the measured
+diffuse launch gaps (~9% greedy), while sampled decode's ~27% idle
+is per-cycle host synchronization (propose sync + acceptance walk),
+which capture does not address — see tree verification.
 
 ## Non-goals
 
