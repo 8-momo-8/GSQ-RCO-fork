@@ -199,3 +199,32 @@ competitive: GPU-only pp8192 3789 and NPU two-bank 3966–4018
 (KLD vs canonical BF16) Gufo UD (0.1158) sits between Loom UD
 (0.1022+) and Ciru (0.1834+): Ciru's 0-ULP claim is parity against
 its own AR, not against BF16.
+
+## Same-clang A/B (2026-12-14, ROCm AMD clang 24 vs system clang 23)
+
+Both build dirs rebuilt with ROCm clang (`/opt/rocm/lib/llvm/bin/clang++`,
+24.0.0git) — the same compiler as the upstream binary built for
+comparison — to isolate the fork-vs-upstream decode gap. API bench
+(3 prompts, think-off, GGUF drafter, warmup-discarded, 2 alternating
+rounds); AR step speed identical (61.7 vs 61.5 tok/s).
+
+| Binary | Pooled decode | explain/code/prose |
+|---|---|---|
+| Upstream + clang24 | 118.3 | 110.5 / 150.8 / 98.6 |
+| Fork + clang24 | 112.5 | 104.0 / 142.6 / 95.3 |
+| Fork + clang23 (earlier) | 115.9 | 110.5 / 142.2 / 95.6 |
+
+Draft acceptance and rounds are identical fork-vs-upstream, so the
+residual ~5% pooled gap is per-round step time in fork-specific
+executor paths, not acceptance and not explained by the grouped
+Q8_0 kernel rounding form (reverting that hunk changed nothing).
+Prefill under clang24: GPU pp8192 3429, NPU two-bank 3747 (+9.3%)
+vs clang23 GPU 3789 / NPU 3966–4018. Validate-2048 RMSE: clang23
+0.5697, clang24 0.6527 (upstream clang24: 0.6746) — divergence
+metric only; AR greedy outputs are compiler-specific but coherent
+either way.
+
+Practical guidance: clang23 builds are faster on prefill (+10%)
+and decode in this fork; clang24 matches upstream's toolchain.
+Pick per the table above; both build dirs currently carry clang24.
+NPU active command: `GUFO_NPU_DIR=$PWD/tools/npu ./build/npu-port/gufo serve llm ...`
