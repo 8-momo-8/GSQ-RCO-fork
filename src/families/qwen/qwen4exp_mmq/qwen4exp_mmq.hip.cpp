@@ -406,7 +406,11 @@ static int moe_vector_projection(int weight_type, const void* W,
       is_iq_expert_format(type);
   const int max_gated_rows =
       type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? MMVQ_MAX_ROUTED_BATCH
+      : type == GGML_TYPE_Q8_0                         ? MMVQ_MAX_Q8_0_GATED_BATCH
                                                        : MMVQ_MAX_BATCH_SIZE;
+  // Over MMVQ_MAX_BATCH_SIZE rows Q8_0 keeps the grouped launch's groups.
+  const bool split_groups = n_tokens > MMVQ_MAX_BATCH_SIZE &&
+                            type != GGML_TYPE_Q8_0;
   if (gated && (n_tokens > max_gated_rows || n_expert_used > 32 ||
                 !gated_type)) {
     fprintf(stderr,
@@ -438,7 +442,7 @@ static int moe_vector_projection(int weight_type, const void* W,
       routes ? 0
       : by_expert ? (3 * size_t(n_tokens) + 1) * sizeof(int32_t)
       : gated && n_tokens > 1
-          ? (n_tokens > MMVQ_MAX_BATCH_SIZE
+          ? (split_groups
                  ? 2 * sizeof(int32_t) + 2 * size_t(n_tokens) * n_expert_used *
                                              sizeof(MoeBatchGroup)
                  : size_t(mmvq_moe_group_ints(n_tokens, n_expert_used)) *
@@ -493,7 +497,7 @@ static int moe_vector_projection(int weight_type, const void* W,
 
   const int input_stride = ne10_padded / QK8_1;
   if (gated) {
-    if (n_tokens > MMVQ_MAX_BATCH_SIZE && !routes &&
+    if (split_groups && !routes &&
         hipMemsetAsync(groups, 0, 2 * sizeof(int32_t), stream) != hipSuccess)
       return -2;
     mul_mat_vec_moe_gated(W, W_b, type, input, ids, groups, out_f32, K, M,
