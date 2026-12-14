@@ -626,9 +626,10 @@ Session::Session(std::shared_ptr<Model> model,
               Dflash2Calibration{Dflash2ChainPrior()},
               Dflash2Rate{d2_costs_}})) {
   logits_.resize(model_->VocabSize());
+  // Retained by default (EXPERIMENTS.md, Dec 14); GUFO_SAM_LOOKUP=0 opts out.
   sam_enabled_ = [] {
     const char* v = std::getenv("GUFO_SAM_LOOKUP");
-    return v != nullptr && std::atoi(v) != 0;
+    return v == nullptr || std::atoi(v) != 0;
   }();
 }
 
@@ -702,7 +703,8 @@ void Session::ResetImpl(bool reuse_scratch) {
   tokens_.clear();
   ForgetDraftVocab();
   lookup_.Clear();
-  if (sam_enabled_) sam_.Clear();
+  if (sam_enabled_)
+    sam_.Clear();
   ResetThinkCloseCache();
   hidden_base_ = 0;
   draft_length_.Reset();
@@ -945,7 +947,8 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   tokens_ = std::move(tokens);
   ForgetDraftVocab();
   lookup_.Restore(header.lookup);
-  if (sam_enabled_) sam_.Restore();
+  if (sam_enabled_)
+    sam_.Restore();
   ResetThinkCloseCache();
   logits_ = std::move(logits);
   hidden_base_ = info.position - info.hidden_rows;
@@ -1485,12 +1488,16 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
                                : speculative::PromptLookup<>::kMinMatch;
   auto match = lookup_.Find(tokens_, pending.chain, gate, require_resume);
   std::size_t source_indexed = lookup_.IndexedTokens();
-  if (match.length == 0 && sam_enabled_ && !require_resume) {
-    // Suffix-automaton fallback: longest earlier suffix over the whole
-    // indexed source, under the same gate. The copy budget below caps by
-    // the automaton's indexed prefix, exactly as for PromptLookup.
+  if (sam_enabled_ && !require_resume) {
+    // Suffix-automaton candidate: longest earlier suffix over the whole
+    // indexed source, under the same gate. It wins over the 3-gram index
+    // when its match is strictly longer (the index examines only the
+    // most recent occurrences of the trailing key). The copy budget
+    // below caps by the automaton's indexed prefix, as for PromptLookup.
+    // Resume copies keep PromptLookup's source: the automaton's freshest
+    // occurrence does not track where a verified copy left off.
     const auto sm = sam_.Find(tokens_, pending.chain, gate);
-    if (sm.length >= gate) {
+    if (sm.length > match.length) {
       match = speculative::PromptLookup<>::Match{sm.start, sm.length};
       source_indexed = sam_.IndexedTokens();
     }
@@ -2089,7 +2096,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // A request's first speculative step copies nothing (see
   // speculative::PromptLookup<>).
   pending->lookup_cap = lookup_.Step(base) ? cap : 0;
-  if (sam_enabled_) (void)sam_.Step(base);
+  if (sam_enabled_)
+    (void)sam_.Step(base);
   if (pending->lookup_cap != 0) {
     if (sampled) {
       // Sampled requests normally index only their starting prompt. Once the
@@ -2108,11 +2116,13 @@ bool Session::PrepareDecode(const DecodeRequest& request,
                       false);
       } else {
         lookup_.Extend(tokens_, true);
-        if (sam_enabled_) sam_.Extend(tokens_, true);
+        if (sam_enabled_)
+          sam_.Extend(tokens_, true);
       }
     } else {
       lookup_.Extend(tokens_, false);
-      if (sam_enabled_) sam_.Extend(tokens_, false);
+      if (sam_enabled_)
+        sam_.Extend(tokens_, false);
     }
   }
   // A session decoding alone may verify a copy wider than the MTP
@@ -2674,7 +2684,8 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
         if constexpr (std::is_same_v<Request, DecodeRequest>) {
           r.sampler->RestoreDrawState(draws[i]);
           session.lookup_.Restore(lookup_states[i]);
-          if (session.sam_enabled_) session.sam_.Restore();
+          if (session.sam_enabled_)
+            session.sam_.Restore();
         }
         try {
           if constexpr (std::is_same_v<Request, DecodeRequest>)

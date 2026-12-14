@@ -63,7 +63,8 @@ int main() {
     bool branched = false;
     for (std::size_t i = 1; i < t.count; ++i)
       for (std::size_t j = i + 1; j < t.count; ++j)
-        if (t.nodes[i].parent == t.nodes[j].parent) branched = true;
+        if (t.nodes[i].parent == t.nodes[j].parent)
+          branched = true;
     Expect(branched, "decaying: tree branches");
     Expect(t.expected_accepted > t.chain_expected_accepted,
            "decaying: tree beats chain in expectation");
@@ -71,7 +72,8 @@ int main() {
       const auto& nd = t.nodes[i];
       bool ok = false;
       for (std::size_t j = 0; j < pos[nd.position - 1].count; ++j)
-        if (pos[nd.position - 1].ids[j] == nd.token) ok = true;
+        if (pos[nd.position - 1].ids[j] == nd.token)
+          ok = true;
       Expect(ok, "decaying: node token is a candidate at its position");
       std::uint16_t expect = static_cast<std::uint16_t>(1u << i);
       for (std::int32_t p = nd.parent; p >= 0; p = t.nodes[p].parent)
@@ -84,7 +86,8 @@ int main() {
   // Smaller budget.
   {
     std::vector<TB::Position> pos;
-    for (int i = 0; i < 7; ++i) pos.push_back(Pos({i, i + 50}, {0.9f, 0.1f}));
+    for (int i = 0; i < 7; ++i)
+      pos.push_back(Pos({i, i + 50}, {0.9f, 0.1f}));
     const auto t = TB::Build(0, pos, 4);
     Expect(t.count == 4, "budget 4 respected");
   }
@@ -95,6 +98,7 @@ int main() {
     const auto t2 = TB::Build(7, {Pos({5}, {0.0f})});
     Expect(t2.count == 1, "zero-probability position dropped");
   }
-  if (failures == 0) std::cout << "tree_builder: all tests pass\n";
+  if (failures == 0)
+    std::cout << "tree_builder: all tests pass\n";
   return failures == 0 ? 0 : 1;
 }

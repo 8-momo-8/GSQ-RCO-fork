@@ -602,7 +602,7 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                   a.type == GgmlType::kIQ3_S;
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
       (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
-      a.type == GgmlType::kQ6_K || a.type == GgmlType::kQ8_0 || iq)) {
+       a.type == GgmlType::kQ6_K || a.type == GgmlType::kQ8_0 || iq)) {
     // The shared expert quantized the same rows (or their producer did).
     const void* ready = ReadyQ8(x, n_tokens, a.cols);
     if ((ready != nullptr
@@ -1270,26 +1270,34 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       // convolves the QKV rows itself (convolved stays false). Whole token
       // groups only, and never with checkpoints (the fused epilogue's
       // snapshot rows are skipped). Falls back below on any failure.
-      if (NpuWholeEnabled() && npu != nullptr && npu->Healthy() &&
-          npu->tokens() != 0 && npu->n() != 0 && !l.npu_ssm_all.empty() &&
-          l.npu_ssm_all.size() <= 12 &&
+      NpuWholePlan whole_plan;
+      if (checkpoint.count == 0 && NpuWholeEnabled() && npu != nullptr &&
+          npu->Healthy() && npu->tokens() != 0 && npu->n() != 0 &&
+          !l.npu_ssm_all.empty() && l.npu_ssm_all.size() <= 12 &&
           l.npu_ssm_all.size() * npu->n() == l.ssm_in.rows &&
-          l.ssm_in.cols == npu->k() && n_tokens % npu->tokens() == 0) {
-        const std::uint32_t group_tokens = npu->tokens();
-        const std::uint32_t groups = n_tokens / group_tokens;
+          l.ssm_in.cols == npu->k() &&
+          PlanNpuWhole(*model_, *npu, n_tokens, npu_a_.size(), &whole_plan)) {
+        const std::uint32_t groups = whole_plan.chunks;
         const std::uint32_t slices = l.npu_ssm_all.size();
         const std::uint32_t m = l.ssm_in.rows;
         const std::uint32_t k = l.ssm_in.cols;
-        if (groups >= 2 && groups <= npu_a_.size()) {
+        // Odd chunks run on the NPU while the GPU computes the even ones
+        // beside them (the planner guarantees at least two chunks).
+        const auto on_npu = [](std::uint32_t g) { return (g & 1u) != 0; };
+        {
+          ZeroNpuPaddingRows(s_.x_half, n_tokens, whole_plan.end, k, stream_);
           bool submitted = true;
-          for (std::uint32_t g = 1; g < groups && submitted; g += 2) {
+          for (std::uint32_t g = 0; g < groups && submitted; ++g) {
+            if (!on_npu(g))
+              continue;
             const __half* src = static_cast<const __half*>(s_.x_half) +
-                                static_cast<std::size_t>(g) * group_tokens * k;
-            NpuEncodeActivations(src, k, group_tokens, npu->k(), 0, npu->k(),
-                                 npu->Device(npu_a_[g]), stream_);
-            submitted = npu->Submit(stream_, npu_a_[g], l.npu_ssm_all.data(),
-                                    npu_c_.data() + std::size_t{g} * 12,
-                                    static_cast<int>(slices));
+                                std::size_t{whole_plan.offset[g]} * k;
+            NpuEncodeActivations(src, k, whole_plan.run[g], npu->k(), 0,
+                                 npu->k(), npu->Device(npu_a_[g]), stream_);
+            submitted =
+                npu->Submit(stream_, npu_a_[g], l.npu_ssm_all.data(),
+                            npu_c_.data() + std::size_t{g} * 12,
+                            static_cast<int>(slices), whole_plan.program[g]);
           }
           if (!submitted) {
             npu->MarkFailed();
@@ -1297,20 +1305,25 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
             const std::uint64_t ticket = npu->Ticket();
             const __half* x_half = static_cast<const __half*>(s_.x_half);
             bool gemm_ok = true;
-            for (std::uint32_t g = 0; g < groups && gemm_ok; g += 2) {
+            for (std::uint32_t g = 0; g < groups && gemm_ok; ++g) {
+              if (on_npu(g))
+                continue;
               gemm_ok =
                   DenseF16Gemm(WeightsOf(l.ssm_in), l.ssm_in.data,
-                               x_half + std::size_t{g} * group_tokens * k,
-                               s_.qkvz + std::size_t{g} * group_tokens * m,
-                               group_tokens, m, k, stream_);
+                               x_half + std::size_t{whole_plan.offset[g]} * k,
+                               s_.qkvz + std::size_t{whole_plan.offset[g]} * m,
+                               whole_plan.rows[g], m, k, stream_);
             }
             if (gemm_ok && npu->Wait(stream_, ticket)) {
-              for (std::uint32_t g = 1; g < groups; ++g) {
+              for (std::uint32_t g = 0; g < groups; ++g) {
+                if (!on_npu(g))
+                  continue;
                 for (std::uint32_t i = 0; i < slices; ++i) {
                   NpuDecodeOutput(
                       npu->Staged(stream_, npu_c_[std::size_t{g} * 12 + i]),
-                      s_.qkvz + std::size_t{g} * group_tokens * m, group_tokens,
-                      npu->n(), m, i * npu->n(), false, stream_);
+                      s_.qkvz + std::size_t{whole_plan.offset[g]} * m,
+                      whole_plan.run[g], npu->n(), m, i * npu->n(), false,
+                      stream_);
                 }
               }
               whole_done = true;
@@ -1630,27 +1643,33 @@ bool Executor::DefaultAttention(
         WideProjections(n_tokens) && n_tokens <= options_.max_batch &&
         DenseF16Route(l.attn_qkv, n_tokens)) {
       NpuGemm* npu = model_ != nullptr ? model_->npu() : nullptr;
+      NpuWholePlan whole_plan;
       if (npu != nullptr && npu->Healthy() && npu->tokens() != 0 &&
           npu->n() != 0 && !l.npu_qkv_all.empty() &&
           l.npu_qkv_all.size() <= 12 &&
           l.npu_qkv_all.size() * npu->n() == l.attn_qkv.rows &&
-          l.attn_qkv.cols == npu->k() && n_tokens % npu->tokens() == 0) {
-        const std::uint32_t group_tokens = npu->tokens();
-        const std::uint32_t groups = n_tokens / group_tokens;
+          l.attn_qkv.cols == npu->k() &&
+          PlanNpuWhole(*model_, *npu, n_tokens, npu_a_.size(), &whole_plan)) {
+        const std::uint32_t groups = whole_plan.chunks;
         const std::uint32_t slices = l.npu_qkv_all.size();
         const std::uint32_t m = l.attn_qkv.rows;
         const std::uint32_t k = l.attn_qkv.cols;
-        if (groups >= 2 && groups <= npu_a_.size()) {
+        const auto on_npu = [](std::uint32_t g) { return (g & 1u) != 0; };
+        {
           PrepareHalfInput(x, n_tokens, k);
+          ZeroNpuPaddingRows(s_.x_half, n_tokens, whole_plan.end, k, stream_);
           bool submitted = true;
-          for (std::uint32_t g = 1; g < groups && submitted; g += 2) {
+          for (std::uint32_t g = 0; g < groups && submitted; ++g) {
+            if (!on_npu(g))
+              continue;
             const __half* src = static_cast<const __half*>(s_.x_half) +
-                                static_cast<std::size_t>(g) * group_tokens * k;
-            NpuEncodeActivations(src, k, group_tokens, npu->k(), 0, npu->k(),
-                                 npu->Device(npu_a_[g]), stream_);
-            submitted = npu->Submit(stream_, npu_a_[g], l.npu_qkv_all.data(),
-                                    npu_c_.data() + std::size_t{g} * 12,
-                                    static_cast<int>(slices));
+                                std::size_t{whole_plan.offset[g]} * k;
+            NpuEncodeActivations(src, k, whole_plan.run[g], npu->k(), 0,
+                                 npu->k(), npu->Device(npu_a_[g]), stream_);
+            submitted =
+                npu->Submit(stream_, npu_a_[g], l.npu_qkv_all.data(),
+                            npu_c_.data() + std::size_t{g} * 12,
+                            static_cast<int>(slices), whole_plan.program[g]);
           }
           if (!submitted) {
             npu->MarkFailed();
@@ -1658,19 +1677,25 @@ bool Executor::DefaultAttention(
             const std::uint64_t ticket = npu->Ticket();
             const __half* x_half = static_cast<const __half*>(s_.x_half);
             bool gemm_ok = true;
-            for (std::uint32_t g = 0; g < groups && gemm_ok; g += 2) {
-              gemm_ok = DenseF16Gemm(WeightsOf(l.attn_qkv), l.attn_qkv.data,
-                                     x_half + std::size_t{g} * group_tokens * k,
-                                     s_.qg + std::size_t{g} * group_tokens * m,
-                                     group_tokens, m, k, stream_);
+            for (std::uint32_t g = 0; g < groups && gemm_ok; ++g) {
+              if (on_npu(g))
+                continue;
+              gemm_ok =
+                  DenseF16Gemm(WeightsOf(l.attn_qkv), l.attn_qkv.data,
+                               x_half + std::size_t{whole_plan.offset[g]} * k,
+                               s_.qg + std::size_t{whole_plan.offset[g]} * m,
+                               whole_plan.rows[g], m, k, stream_);
             }
             if (gemm_ok && npu->Wait(stream_, ticket)) {
-              for (std::uint32_t g = 1; g < groups; ++g) {
+              for (std::uint32_t g = 0; g < groups; ++g) {
+                if (!on_npu(g))
+                  continue;
                 for (std::uint32_t i = 0; i < slices; ++i) {
                   NpuDecodeOutput(
                       npu->Staged(stream_, npu_c_[std::size_t{g} * 12 + i]),
-                      s_.qg + std::size_t{g} * group_tokens * m, group_tokens,
-                      npu->n(), m, i * npu->n(), false, stream_);
+                      s_.qg + std::size_t{whole_plan.offset[g]} * m,
+                      whole_plan.run[g], npu->n(), m, i * npu->n(), false,
+                      stream_);
                 }
               }
               whole_done = true;
@@ -2022,8 +2047,7 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                  stream_);
   if (ExpertMatrixRows(n_tokens)) {
     counts_tokens_ = n_tokens;
-    if (
-        !Check(hipMemcpyAsync(counts_host_, s_.expert_counts,
+    if (!Check(hipMemcpyAsync(counts_host_, s_.expert_counts,
                               c.num_experts * sizeof(std::uint32_t),
                               hipMemcpyDeviceToHost, stream_),
                "expert counts download", error_msg) ||
@@ -2312,11 +2336,10 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const GgmlType down = l.ffn_down_exps.type;
   // Q8_0 gate/up (UD-Q8_K_XL, llama.cpp's Q8_0 conversion) pair only on
   // the 128-token tiles of wide prefill (RoutedPairQ8F16Kernel).
-  const bool q8_0 =
-      (WideProjections(n_tokens) && gate == GgmlType::kQ8_0 &&
-       up == GgmlType::kQ8_0) ||
-      (prefill_phase && gate == GgmlType::kQ8_0 &&
-       up == GgmlType::kQ8_0 && down == GgmlType::kQ8_0);
+  const bool q8_0 = (WideProjections(n_tokens) && gate == GgmlType::kQ8_0 &&
+                     up == GgmlType::kQ8_0) ||
+                    (prefill_phase && gate == GgmlType::kQ8_0 &&
+                     up == GgmlType::kQ8_0 && down == GgmlType::kQ8_0);
   // IQ weights decode to F16 inside the routed kernels (RoutedIqF16Gemm), so
   // the GSQ-RCO builds keep their expert tensors and their prefill tiles.
   const bool iq_gate = up == gate && RoutedIqType(gate);
@@ -2372,9 +2395,8 @@ bool Executor::MoeExpertsHalf(const DeviceLayer& l, const float* x, float* out,
     // every expert with a fixed tile grid sized from the slot count. The
     // kernels early-out on empty buckets, and every launch argument is
     // shape-derived only, so decode graph capture stays valid.
-    const std::uint32_t per_expert =
-        static_cast<std::uint32_t>(std::max<std::size_t>(
-            1, (slots + 127) / 128));
+    const std::uint32_t per_expert = static_cast<std::uint32_t>(
+        std::max<std::size_t>(1, (slots + 127) / 128));
     n_tiles = c.num_experts * per_expert;
     if (n_tiles > tiles_host_capacity_) {
       AssignError(error_msg, "F16 narrow tile map overflows its staging");
@@ -2396,12 +2418,12 @@ bool Executor::MoeExpertsHalf(const DeviceLayer& l, const float* x, float* out,
   auto* up_half = reinterpret_cast<__half*>(s_.up_e);
   if (!RoutedF16GroupedGateUp(l.ffn_gate_exps.data, l.ffn_up_exps.data, x_half,
                               tiles_ptr, n_tiles, s_.routed_bounds,
-                              s_.rows_token, s_.rows_slot, up_half,
-                              c.expert_ff, c.hidden_size, stream_) ||
+                              s_.rows_token, s_.rows_slot, up_half, c.expert_ff,
+                              c.hidden_size, stream_) ||
       !RoutedF16GroupedDown(l.ffn_down_exps.data, up_half, tiles_ptr, n_tiles,
                             s_.routed_bounds, s_.rows_slot, s_.rows_slot,
-                            reinterpret_cast<__half*>(s_.down_e),
-                            c.hidden_size, c.expert_ff, stream_)) {
+                            reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
+                            c.expert_ff, stream_)) {
     AssignError(error_msg, "F16 grouped expert GEMM failed");
     return false;
   }

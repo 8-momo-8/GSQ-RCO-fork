@@ -536,6 +536,74 @@ inline bool PlanNpuGroups(const DeviceModel& model, const NpuGemm& npu,
   return true;
 }
 
+/// Chunk plan for whole-projection NPU offload: the token range is split
+/// into at least two chunks (even chunks on the GPU, odd on the NPU) so
+/// the devices overlap; a single 4096-token group running wholly on the
+/// NPU measured slower than the HIP projection at n=2048 (2,938 vs
+/// 3,706 tok/s) because nothing else could proceed beside it. Chunks are
+/// 512-row multiples of at most 4096 rows; NPU chunks resolve through
+/// DeviceModel::NpuProgramFor (runtime-M partial programs, min 1024).
+/// Returns false (caller falls back) for n < 4096 or unsatisfiable splits:
+/// measured pp2048/pp4096 whole-offload was neutral-to-negative vs the
+/// z-offload path, while pp8192+ (with two-bank) gained 7-10%.
+struct NpuWholePlan {
+  std::array<std::uint32_t, 16> offset{};
+  std::array<std::uint32_t, 16> rows{};
+  std::array<std::uint32_t, 16> run{};
+  std::array<int, 16> program{};
+  std::uint32_t chunks{0};
+  std::uint32_t end{0};  // padded end row of the last chunk
+};
+
+inline bool PlanNpuWhole(const DeviceModel& model, const NpuGemm& npu,
+                         std::uint32_t n, std::size_t buffers,
+                         NpuWholePlan* plan) {
+  *plan = {};
+  if (n < 4096 || npu.tokens() == 0)
+    return false;
+  std::uint32_t chunks = (n + npu.tokens() - 1) / npu.tokens();
+  if (chunks < 2)
+    chunks = 2;
+  if (chunks > buffers || chunks > plan->offset.size())
+    return false;
+  const std::uint32_t chunk = (n / chunks / 512) * 512;
+  if (chunk == 0 || chunk > npu.tokens())
+    return false;
+  std::uint32_t offset = 0;
+  for (std::uint32_t g = 0; g < chunks; ++g) {
+    const std::uint32_t rows = std::min(chunk, n - offset);
+    if (rows == 0 || rows > npu.tokens())
+      return false;
+    plan->offset[g] = offset;
+    plan->rows[g] = rows;
+    if ((g & 1u) != 0) {
+      std::uint32_t run = 0;
+      const int program = model.NpuProgramFor(rows, &run);
+      if (program < 0 || run == 0)
+        return false;
+      plan->run[g] = run;
+      plan->program[g] = program;
+    } else {
+      plan->run[g] = rows;
+    }
+    offset += rows;
+    plan->end = offset;
+    if ((g & 1u) != 0)
+      plan->end = plan->offset[g] + plan->run[g];
+    ++plan->chunks;
+  }
+  return plan->chunks >= 2 && offset == n;
+}
+
+/// Zeroes the F16 activation rows past the last valid row up to `end`.
+inline void ZeroNpuPaddingRows(void* x_half, std::uint32_t n, std::uint32_t end,
+                               std::uint32_t cols, hipStream_t stream) {
+  if (end <= n)
+    return;
+  (void)hipMemsetAsync(static_cast<__half*>(x_half) + std::size_t{n} * cols, 0,
+                       std::size_t{end - n} * cols * sizeof(__half), stream);
+}
+
 /// GUFO_NPU_WHOLE=1 enables whole-projection NPU offload (ported from
 /// gufo-npu-ref): the NPU computes whole ssm_in / attn_qkv projections for
 /// alternating token groups while the GPU computes the rest, or for a

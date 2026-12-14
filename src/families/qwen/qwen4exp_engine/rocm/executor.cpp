@@ -887,8 +887,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // per group one A, one A_lo and 12 C buffers). Ported from gufo-npu-ref.
   if (NpuGemm* npu = model.npu(); npu != nullptr) {
     std::string npu_error;
+    // At least two groups: whole-projection offload splits prompts of
+    // 2048+ tokens into two chunks so the NPU and GPU overlap (a single
+    // group on the NPU alone measured slower than the HIP projection).
     const std::uint32_t groups =
-        std::clamp<std::uint32_t>(e->options_.max_batch / npu->tokens(), 1, 4);
+        std::clamp<std::uint32_t>(e->options_.max_batch / npu->tokens(), 2, 4);
     bool ok = true;
     for (std::uint32_t g = 0; g < groups && ok; ++g) {
       const int a = npu->NewBuffer(npu->ABytes(), &npu_error);

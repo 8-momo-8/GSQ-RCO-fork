@@ -28,9 +28,9 @@ namespace gufo::speculative {
 /// extend what was indexed restarts the index. Freshest occurrence per
 /// equivalence class is tracked so continuations come from the latest
 /// verbatim repeat.
-template <typename TokenId = std::int32_t>
+template<typename TokenId = std::int32_t>
 class SamLookup {
- public:
+public:
   struct Match {
     std::size_t start{0};   ///< source start in committed coordinates
     std::size_t length{0};  ///< matched context tokens
@@ -50,7 +50,8 @@ class SamLookup {
 
   /// Same contract as PromptLookup::Step: false on a request's first step.
   [[nodiscard]] bool Step(std::size_t position) {
-    if (request_start_ != kNoState) return true;
+    if (request_start_ != kNoState)
+      return true;
     request_start_ = position;
     return false;
   }
@@ -65,8 +66,8 @@ class SamLookup {
       committed = committed.first(std::min(committed.size(), request_start_));
     }
     if (committed.size() < indexed_.size() ||
-        (!indexed_.empty() && committed[indexed_.size() - 1] !=
-                                  indexed_.back())) {
+        (!indexed_.empty() &&
+         committed[indexed_.size() - 1] != indexed_.back())) {
       ClearIndex();
     }
     for (std::size_t i = indexed_.size(); i < committed.size(); ++i) {
@@ -88,8 +89,8 @@ class SamLookup {
     std::int32_t v = 0;
     std::size_t l = 0;
     for (std::size_t i = context - window; i < context; ++i) {
-      const TokenId c = i < committed.size() ? committed[i]
-                                             : tail[i - committed.size()];
+      const TokenId c =
+          i < committed.size() ? committed[i] : tail[i - committed.size()];
       while (v != 0 && states_[v].next.find(c) == states_[v].next.end()) {
         v = states_[v].link;
         l = static_cast<std::size_t>(states_[v].len);
@@ -105,7 +106,8 @@ class SamLookup {
     }
     while (v > 0 && l >= minimum) {
       std::size_t ep = states_[v].endpos;
-      if (ep >= context || ep == 0) ep = states_[v].prev_endpos;
+      if (ep >= context || ep == 0)
+        ep = states_[v].prev_endpos;
       if (ep > 0 && ep < context && ep >= l && ep <= indexed_.size()) {
         return Match{.start = ep - l, .length = l};
       }
@@ -115,7 +117,7 @@ class SamLookup {
     return {};
   }
 
- private:
+private:
   static constexpr std::size_t kNoState = static_cast<std::size_t>(-1);
 
   void ClearIndex() {
@@ -158,15 +160,16 @@ class SamLookup {
         // substrings whose latest occurrence ends where q's did.
         while (p != -1) {
           auto it = states_[p].next.find(c);
-          if (it == states_[p].next.end() || it->second != q) break;
+          if (it == states_[p].next.end() || it->second != q)
+            break;
           it->second = clone;
           p = states_[p].link;
         }
         states_[q].link = states_[cur].link = clone;
       }
     }
-    for (std::int32_t u = states_[cur].link;
-         u > 0 && states_[u].endpos < pos; u = states_[u].link) {
+    for (std::int32_t u = states_[cur].link; u > 0 && states_[u].endpos < pos;
+         u = states_[u].link) {
       states_[u].prev_endpos = states_[u].endpos;
       states_[u].endpos = pos;
     }

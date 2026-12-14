@@ -592,7 +592,8 @@ std::vector<cache::RestoredRows> ContinuationAdapter::BeginSharedRestore(
   state.session->valid_ = false;
   // The restore rewrites the tokens in place, not through RestoreSnapshot.
   state.session->lookup_.Clear();
-  if (state.session->sam_enabled_) state.session->sam_.Clear();
+  if (state.session->sam_enabled_)
+    state.session->sam_.Clear();
   state.session->tokens_.resize(target);
   state.session->ForgetDraftVocab();
   state.session->logits_.resize(model_->VocabSize());
@@ -1118,7 +1119,8 @@ bool ContinuationAdapter::Validate(
   }
   session.draft_length_ = policy;
   session.lookup_.Restore(metadata.lookup);
-  if (session.sam_enabled_) session.sam_.Restore();
+  if (session.sam_enabled_)
+    session.sam_.Restore();
   session.draft_token_ = 0;
   session.stats_ = {};
   session.valid_ = true;

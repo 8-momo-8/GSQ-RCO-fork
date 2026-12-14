@@ -28,17 +28,17 @@ namespace gufo::speculative {
 /// Output is DFS-ordered with ancestor masks, ready for a tree-aware
 /// verification forward. Model-generic: inputs are candidate ids and
 /// probabilities only.
-template <typename TokenId = std::int32_t>
+template<typename TokenId = std::int32_t>
 class TreeBuilder {
- public:
+public:
   static constexpr std::size_t kMaxNodes = 8;
   static constexpr std::size_t kMaxPositions = 7;
   static constexpr std::size_t kMaxCandidates = 16;
 
   struct Node {
     TokenId token{0};
-    std::int32_t parent{-1};   // -1 for the anchor (root)
-    std::size_t position{0};   // draft position (0 = anchor slot)
+    std::int32_t parent{-1};     // -1 for the anchor (root)
+    std::size_t position{0};     // draft position (0 = anchor slot)
     std::uint16_t ancestors{0};  // bitmask of ancestors incl. self, DFS ids
   };
 
@@ -78,10 +78,12 @@ class TreeBuilder {
       double sum = 0.0;
       for (std::size_t j = 0; j < positions[i].count; ++j)
         sum += std::max(0.0f, positions[i].probs[j]);
-      if (sum <= 0.0) continue;
+      if (sum <= 0.0)
+        continue;
       for (std::size_t j = 0; j < positions[i].count; ++j) {
         const double p = std::max(0.0f, positions[i].probs[j]) / sum;
-        if (p > 0.0) cand[i].push_back(Cand{positions[i].ids[j], p});
+        if (p > 0.0)
+          cand[i].push_back(Cand{positions[i].ids[j], p});
       }
       std::sort(cand[i].begin(), cand[i].end(),
                 [](const Cand& a, const Cand& b) { return a.p > b.p; });
@@ -89,7 +91,8 @@ class TreeBuilder {
 
     tree.nodes[0] = Node{anchor, -1, 0, 1};
     tree.count = 1;
-    if (budget <= 1 || cand.empty()) return Finish(tree, cand);
+    if (budget <= 1 || cand.empty())
+      return Finish(tree, cand);
 
     // Frontier entries: (path probability, node index, next position).
     // Best-first expansion: repeatedly extend the highest-probability
@@ -107,7 +110,8 @@ class TreeBuilder {
     {
       double run = 1.0, total = 0.0;
       for (const auto& cs : cand) {
-        if (cs.empty()) break;
+        if (cs.empty())
+          break;
         run *= cs[0].p;
         total += run;
       }
@@ -132,7 +136,8 @@ class TreeBuilder {
           best = i;
         }
       }
-      if (best_score <= 0.0) break;
+      if (best_score <= 0.0)
+        break;
       Leaf leaf = open[best];
       open.erase(open.begin() + static_cast<std::ptrdiff_t>(best));
       if (leaf.next_pos >= cand.size() ||
@@ -144,27 +149,26 @@ class TreeBuilder {
       node.token = c.id;
       node.parent = static_cast<std::int32_t>(leaf.node);
       node.position = leaf.next_pos + 1;
-      node.ancestors =
-          static_cast<std::uint16_t>(tree.nodes[leaf.node].ancestors |
-                                     (1u << tree.count));
+      node.ancestors = static_cast<std::uint16_t>(
+          tree.nodes[leaf.node].ancestors | (1u << tree.count));
       const std::size_t new_index = tree.count++;
       const double path_prob = leaf.prob * c.p;
       // The extended leaf stays open for its next position; the branching
       // alternatives at this position remain via a sibling leaf.
       open.push_back(Leaf{path_prob, new_index, leaf.next_pos + 1, 0});
       if (leaf.next_cand + 1 < cand[leaf.next_pos].size()) {
-        open.push_back(Leaf{leaf.prob, leaf.node, leaf.next_pos,
-                            leaf.next_cand + 1});
+        open.push_back(
+            Leaf{leaf.prob, leaf.node, leaf.next_pos, leaf.next_cand + 1});
       }
     }
     return Finish(tree, cand);
   }
 
- private:
+private:
   // Expected accepted drafts of a tree: sum over nodes (excluding root)
   // of P(all ancestors accepted), where a node's path probability is the
   // product of candidate probabilities along the path.
-  template <typename Cands>
+  template<typename Cands>
   static Tree Finish(Tree& tree, const Cands& cand) {
     double total = 0.0;
     for (std::size_t i = 1; i < tree.count; ++i) {
@@ -175,7 +179,8 @@ class TreeBuilder {
         double p = 0.0;
         if (pos < cand.size()) {
           for (const auto& c : cand[pos])
-            if (c.id == tree.nodes[n].token) p = c.p;
+            if (c.id == tree.nodes[n].token)
+              p = c.p;
         }
         run *= p;
       }
