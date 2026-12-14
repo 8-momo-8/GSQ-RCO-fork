@@ -108,3 +108,47 @@ tokens (~token 15–30) — that is the fork-wide wide-verify rounding issue
 pack defect; text stays coherent and correct. Note the bundled Loom
 `Qwen4-35B-A3B-DFlash2-Q8_0.gguf` (arch `qwen3_dflash2`) is a different
 file from the `.pack` and is rejected by the GGUF loader path.
+
+## Full combination sweep (2026-12-14, UD-Q4_K_XL)
+
+Everything measured against the best-known config; "best" = highest
+speed at the lowest validate divergence (batched vs sequential,
+8192 tokens; GPU-only baseline RMSE 0.1987 / cosine 0.99874,
+pp8192 3789 tok/s).
+
+| Toggle | pp8192 | validate RMSE | Verdict |
+|---|---|---|---|
+| NPU whole+two-bank (default w/ `GUFO_NPU_DIR`) | 3966–4018 (+5–6%) | 0.2432 | **default on** |
+| + `GUFO_NPU_SHEXP=1` | 4018 | 0.3584 | opt-in only (no gain alone) |
+| + `GUFO_NPU_Z=1` (with shexp) | 3444* | — | opt-in only; slower than best config |
+| + `GUFO_NPU_TB_HILO=1` | 3106 (−22%) | 0.3396 | reject |
+| + `GUFO_NPU_TB_ATTN=0` | 3819 | 0.3070 | reject |
+| + `GUFO_NPU_TB_STREAMS=0` | 3834 | 0.3147 | reject |
+| + `GUFO_NPU_ISOLATE=1` | 3627* | — | no gain |
+| `GUFO_NPU_FIXED_M=1` | — | — | unusable: `final_4096x2048x1024_*.xclbin` not shipped (only runtime-K/M variants in `tools/npu/`) |
+| whole without two-bank (`GUFO_TWO_BANK=0`) | 3674 | 0.1937 | slower than GPU; overlap is the win |
+| `GUFO_DISPATCH_TELEMETRY=1` | tg within noise | — | diagnostic only, no measurable overhead |
+| `GUFO_STAGE_TIMES=1` | tg −18% | unchanged | diagnostic only, never in service |
+| Release (`-O3` host) vs RelWithDebInfo | within noise (tg128 85.3 vs 87.4) | — | neutral; keep RelWithDebInfo |
+
+\*contended runs (background build); relative order unchanged.
+
+Speculative host-side paths (restored in a test build from
+`51fc2966`, matrix over {mtp, dflash2-pack} × {base, SAM, K4V,
+SAM+K4V} × {d0, d32768} plus `GUFO_D2_TREE`): **identical drafted/
+accepted/lookup counts and identical output hashes in every cell**.
+SAM only adds overhead where lookup already hits (d32768 tg
+147.7 → 146.4 mtp, 143.4 → 140.9 pack). K4V is a no-op without a
+win; D2_TREE is log-only. All three stay removed.
+
+Speculative backends on the current tree (release binary):
+mtp tg128 87.4, dflash2-pack 83.8 (acceptance 64.0% d0 / 79.1%
+@d8192), dflash2-GGUF 83.9 (60.9% / 73.6%). Best decode config is
+mtp where the built-in draft block is wanted, pack otherwise;
+both are exact-verification schemes (see pack section above for
+the fork-wide wide-verify rounding caveat).
+
+**Recommended serving combo:** `build/npu-port/gufo` with
+`GUFO_NPU_DIR=$PWD/tools/npu`, speculative `mtp` or
+`dflash2`+`.pack`, no other GUFO_* env. Prefill ≥4096 tokens gets
+the NPU overlap; everything else is the merged upstream GPU path.
