@@ -626,10 +626,13 @@ Session::Session(std::shared_ptr<Model> model,
               Dflash2Calibration{Dflash2ChainPrior()},
               Dflash2Rate{d2_costs_}})) {
   logits_.resize(model_->VocabSize());
-  // Retained by default (EXPERIMENTS.md, Dec 14); GUFO_SAM_LOOKUP=0 opts out.
+  // Opt-in (GUFO_SAM_LOOKUP=1): default-on measured harmful in
+  // repetitive contexts (depth-32768 tg 226 -> 116 tok/s even as
+  // fallback-only; see EXPERIMENTS.md). PromptLookup alone is the
+  // better default copy source.
   sam_enabled_ = [] {
     const char* v = std::getenv("GUFO_SAM_LOOKUP");
-    return v == nullptr || std::atoi(v) != 0;
+    return v != nullptr && std::atoi(v) != 0;
   }();
 }
 
@@ -1488,16 +1491,16 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
                                : speculative::PromptLookup<>::kMinMatch;
   auto match = lookup_.Find(tokens_, pending.chain, gate, require_resume);
   std::size_t source_indexed = lookup_.IndexedTokens();
-  if (sam_enabled_ && !require_resume) {
-    // Suffix-automaton candidate: longest earlier suffix over the whole
-    // indexed source, under the same gate. It wins over the 3-gram index
-    // when its match is strictly longer (the index examines only the
-    // most recent occurrences of the trailing key). The copy budget
-    // below caps by the automaton's indexed prefix, as for PromptLookup.
-    // Resume copies keep PromptLookup's source: the automaton's freshest
-    // occurrence does not track where a verified copy left off.
+  if (match.length == 0 && sam_enabled_ && !require_resume) {
+    // Suffix-automaton fallback: longest earlier suffix over the whole
+    // indexed source, under the same gate. Fallback-only by design: a
+    // longer-match competition with PromptLookup measured harmful —
+    // in repetitive contexts the automaton's freshest-occurrence
+    // continuations flood the chain with rejected copies (445 proposed
+    // / 60 accepted at depth 32768, 50 tok/s, vs PromptLookup alone
+    // 110/110 accepted, 226 tok/s, same workload).
     const auto sm = sam_.Find(tokens_, pending.chain, gate);
-    if (sm.length > match.length) {
+    if (sm.length >= gate) {
       match = speculative::PromptLookup<>::Match{sm.start, sm.length};
       source_indexed = sam_.IndexedTokens();
     }
