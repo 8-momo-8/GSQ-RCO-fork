@@ -369,3 +369,12 @@ vs 177.4). EnsureNpuStaged() now runs at the first qualifying prefill
 chunk (>=4096 tokens; two-bank >=8192), stacking included. Measured
 after: decode-only with GUFO_NPU_DIR set tg256 106.2 (recovered),
 UD pp8192 two-bank 4075 tok/s, GSQ @d32768 pack tg256 172.1.
+
+Known issue (accepted): any NPU prefill path (whole or two-bank) uses
+block-float tiles whose rounding differs from the GPU F16 WMMA path, so
+greedy continuations can flip near-tie tokens vs GPU-only. On
+repetitive corpora that paraphrase can also lose prompt-lookup hits
+(UD pack @d32768: lookup 167->0, tg 157.5->109.8, while mtp under the
+same engaged prefill kept lookup 146/146 and its exact hash). Lookup
+itself is healthy (GSQ pack @d32768 NPU: 152/152). For bit-exact
+parity with GPU-only serving, run without GUFO_NPU_DIR.
