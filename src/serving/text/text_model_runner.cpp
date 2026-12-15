@@ -34,6 +34,55 @@ struct SelectedToolDialect {
   const ext::ToolDialect* dialect{nullptr};
 };
 
+// A tool loop primed by the history: the calls of the current task segment
+// (after the last user turn; tool results are not user turns) end with an
+// ordered sequence that already ran verbatim, or with the same call three
+// times. Pattern-trained models continue such a cycle indefinitely with
+// empty reasoning, and sampling penalties do not break it: the repeated
+// calls are prompt tokens with logits far above the penalty adjustment.
+// The caller then bans tool calls for this one request, as for a request
+// that allows none, so the model must summarize in text instead.
+bool RepeatingToolCallCycle(const ChatRequest& request) {
+  std::vector<std::string> calls;
+  for (std::size_t index = request.messages.size(); index > 0; --index) {
+    const auto& message = request.messages[index - 1];
+    if (message.role == tokenization::ChatRole::kUser)
+      break;
+    if (message.role != tokenization::ChatRole::kAssistant)
+      continue;
+    for (const auto& call : message.tool_calls) {
+      std::string identity = call.name;
+      for (const auto& argument : call.arguments) {
+        identity.push_back('\x1f');
+        identity.append(argument.name);
+        identity.push_back('=');
+        identity.append(argument.value);
+      }
+      calls.push_back(std::move(identity));
+    }
+  }
+  std::ranges::reverse(calls);
+  if (calls.size() < 3)
+    return false;
+  if (calls[calls.size() - 1] == calls[calls.size() - 2] &&
+      calls[calls.size() - 2] == calls[calls.size() - 3])
+    return true;
+  const std::size_t longest = std::min<std::size_t>(16, calls.size() / 2);
+  for (std::size_t length = 2; length <= longest; ++length) {
+    bool repeated = true;
+    for (std::size_t offset = 0; offset < length; ++offset) {
+      if (calls[calls.size() - length + offset] !=
+          calls[calls.size() - 2 * length + offset]) {
+        repeated = false;
+        break;
+      }
+    }
+    if (repeated)
+      return true;
+  }
+  return false;
+}
+
 SelectedToolDialect SelectToolDialect(const std::string& id) {
   SelectedToolDialect selected{.dialect = ext::FindToolDialect(id)};
   if (selected.dialect != nullptr) {
@@ -81,13 +130,19 @@ std::optional<ChatRequest> ConstrainChatRequest(
   // the history still reaches for a tool, and must answer in text instead
   // (#1232; Open WebUI ends tool loops with tools [] and tool_choice "none").
   // Without calls in the history the marker stays ordinary text (#373).
+  // A repeating tool-call cycle in the history gets the same ban for this
+  // request only: the model must summarize in text, and the ban clears once
+  // its answer breaks the cycle.
+  const bool repeat_cycle =
+      !request.response_format && RepeatingToolCallCycle(request);
   const bool forbid_calls =
-      !request.response_format &&
-      (request.tools.empty() ||
-       request.tool_choice == ChatRequest::ToolChoice::kNone) &&
-      std::ranges::any_of(request.messages, [](const auto& message) {
-        return !message.tool_calls.empty();
-      });
+      repeat_cycle ||
+      (!request.response_format &&
+       (request.tools.empty() ||
+        request.tool_choice == ChatRequest::ToolChoice::kNone) &&
+       std::ranges::any_of(request.messages, [](const auto& message) {
+         return !message.tool_calls.empty();
+       }));
   if (!request.response_format && !forbid_calls &&
       (request.tools.empty() ||
        request.tool_choice == ChatRequest::ToolChoice::kNone))
@@ -120,7 +175,7 @@ std::optional<ChatRequest> ConstrainChatRequest(
                                 : sampling::JsonConstraint::WithoutTools(
                                       *selected.dialect->syntax, end);
   }
-  if (!request.tools.empty() &&
+  if (!request.tools.empty() && !repeat_cycle &&
       request.tool_choice != ChatRequest::ToolChoice::kNone) {
     std::vector<sampling::JsonConstraint::Tool> tools;
     const bool required =

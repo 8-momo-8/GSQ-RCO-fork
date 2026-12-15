@@ -1530,6 +1530,44 @@ void TestProviderToolDialectSelection() {
     Expect(!accepts(grammar, call) && !accepts(grammar, "See " + call),
            "a request without calls bans the dialect's call marker");
   }
+  // A repeating tool-call cycle in the history bans calls for this request
+  // even though tools are declared, so the model summarizes instead of
+  // continuing the cycle indefinitely; one pass of the same calls still
+  // constrains calls normally.
+  for (const bool cycle : {true, false}) {
+    ChatRequest request;
+    request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
+    request.tool_choice = ChatRequest::ToolChoice::kAuto;
+    request.tools = {
+        {.name = "record",
+         .parameters_json =
+             R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})"}};
+    const auto add_call = [&request](const char* id, const char* text) {
+      auto& assistant = request.messages.emplace_back(
+          gufo::tokenization::ChatRole::kAssistant, "");
+      assistant.tool_calls.push_back(
+          {.id = id,
+           .name = "record",
+           .arguments = {{.name = "text", .value = text}}});
+      request.messages.emplace_back(gufo::tokenization::ChatRole::kTool, "ok");
+    };
+    add_call("c1", "a");
+    add_call("c2", "b");
+    if (cycle) {
+      add_call("c3", "a");
+      add_call("c4", "b");
+    }
+    gufo::sampling::SamplingConfig sampling;
+    std::optional<Constraint::ToolFormat> format;
+    const auto constrained =
+        gufo::server::ConstrainChatRequest(request, runner, &sampling, &format);
+    Expect(constrained && sampling.constraint,
+           "a tool history constrains the request");
+    const auto& grammar = *sampling.constraint->grammar;
+    Expect(accepts(grammar, call) != cycle && accepts(grammar, "Plain answer."),
+           cycle ? "a repeating tool-call cycle bans the call marker"
+                 : "one pass of calls keeps the call marker");
+  }
   // ToolGrammarSyntax and ReasoningGrammarMarkers select the grammar's
   // spelling; parsing keeps the published dialect.
   {
