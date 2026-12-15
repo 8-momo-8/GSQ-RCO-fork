@@ -1022,12 +1022,15 @@ bool Session::DraftCatchUp(std::int32_t next_token, bool propose,
                            MtpCandidateLogits* candidates, bool draft_subset) {
   // The predictor can lag the kept hidden rows when the trunk prefills
   // ahead of it (DFlash2 rounds feed it only at round end). Replay from
-  // the oldest kept row instead of failing: the skipped span's draft KV
-  // is gone, so the residual is invalidated and drafts rebuild from
+  // the oldest kept row instead of failing: jump the draft position to
+  // hidden_base_ (rewinding to hidden_base_-1 would still fail
+  // DraftReplay's mp >= hidden_base_ invariant, as seen on cache-
+  // restored continuations at ~52k context). The skipped span's draft
+  // KV is gone, so the residual is invalidated and drafts rebuild from
   // there; target verification keeps the output exact regardless.
   if (hidden_base_ > 0 &&
       model_->executor_->MtpPosition(*session_) < hidden_base_)
-    model_->executor_->MtpRewind(*session_, hidden_base_ - 1);
+    model_->executor_->MtpRewind(*session_, hidden_base_);
   std::vector<std::int32_t> replay;
   std::int32_t hidden_row = 0;
   if (!DraftReplay(next_token, &replay, &hidden_row, error_msg))
@@ -1066,7 +1069,7 @@ bool Session::DraftCatchUpBatch(std::span<const AdvanceRequest> requests,
       continue;
     if (session.hidden_base_ > 0 &&
         exec.MtpPosition(*session.session_) < session.hidden_base_)
-      exec.MtpRewind(*session.session_, session.hidden_base_ - 1);
+      exec.MtpRewind(*session.session_, session.hidden_base_);
     std::int32_t hidden_row = 0;
     if (!session.DraftReplay(requests[i].token, &replays[i], &hidden_row,
                              error_msg))
