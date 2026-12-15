@@ -579,6 +579,7 @@ public:
     kLoraSsmGate,
     kLoraSharedGate,
     kLoraSharedUp,
+    kLoraAlphaBeta,
     kLoraSlots
   };
   [[nodiscard]] static constexpr std::uint32_t LoraSite(
@@ -858,11 +859,6 @@ public:
   /// Synchronize the executor stream (and, once TP lands, the peer reduce
   /// status). Exact for this single-rank build.
   [[nodiscard]] bool Drained(const char* what, std::string* error_msg) const;
-  /// True when a text adapter targets the shared expert's gate or up
-  /// projection. This fork has no shared gate/up adapter slots (only
-  /// kLoraSharedDown), so it is always false until upstream #2040 lands.
-  [[nodiscard]] bool HasSharedInputLora(const DeviceLayer& l) const noexcept;
-
 private:
   friend struct ExecutorTestAccess;  // capture failure injection in GPU tests
   friend class ext::qwen::qwen4exp::DefaultStages;

@@ -37,6 +37,11 @@ ext::TextLoraRegistration Model::RegisterLora(const std::string& path) {
   if (weights_->hadamard_folded)
     throw std::invalid_argument(path + ": Hadamard-folded " + model +
                                 " bases are unsupported");
+  // Fused mixer-input sites shape-check against the stacked device
+  // tensor; stack GSQ parts now (registration is load-time, before any
+  // session) so the declaration below sees the fused shape.
+  if (enabled.mixer_in)
+    device_->StackMixedParts();
   std::vector<lora::TextSite> sites;
   for (std::uint32_t il = 0; il < weights_->layers.size(); ++il) {
     const auto& layer = weights_->layers[il];
@@ -69,6 +74,14 @@ ext::TextLoraRegistration Model::RegisterLora(const std::string& path) {
     if (enabled.shared_gate_up) {
       declare(rocm::Executor::kLoraSharedGate, layer.shexp_gate);
       declare(rocm::Executor::kLoraSharedUp, layer.shexp_up);
+    }
+    if (enabled.alpha_beta && layer.linear &&
+        !layer.ssm_alpha.name.empty()) {
+      // Alpha and beta are row views of the one GGUF tensor the adapter
+      // targets fused (rows = alpha + beta).
+      auto ab = layer.ssm_alpha;
+      ab.rows += layer.ssm_beta.rows;
+      declare(rocm::Executor::kLoraAlphaBeta, ab);
     }
     if (enabled.shared_down)
       declare(rocm::Executor::kLoraSharedDown, layer.shexp_down);

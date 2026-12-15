@@ -1527,6 +1527,103 @@ bool DeviceModel::HasIqExperts() const noexcept {
   return false;
 }
 
+void DeviceModel::StackMixedParts() const {
+  auto& self = const_cast<DeviceModel&>(*this);
+// Stack mixed-quant part copies (GSQ-RCO) exactly as the load-time
+// stack did; deferred until the device opens so decode-only sessions
+// keep the separate-parts layout (the stacked tensor's fused wide
+// route measured ~20% slower for narrow GSQ decode). Exact widening.
+{
+  const auto stack_parts =
+      [&](std::initializer_list<const DeviceTensor*> parts) {
+        DeviceTensor d;
+        std::size_t rows = 0;
+        const core::GgmlType type = (*parts.begin())->type;
+        bool uniform = true;
+        bool any_f32 = false;
+        for (const auto* part : parts) {
+          if (part->data == nullptr ||
+              (part->type != core::GgmlType::kQ8_0 &&
+               part->type != core::GgmlType::kF16 &&
+               part->type != core::GgmlType::kBF16 &&
+               part->type != core::GgmlType::kF32) ||
+              part->cols != (*parts.begin())->cols || part->cols % 32 != 0) {
+            return d;
+          }
+          uniform = uniform && part->type == type;
+          any_f32 = any_f32 || part->type == core::GgmlType::kF32;
+          rows += part->rows;
+        }
+        const core::GgmlType out_type = uniform   ? type
+                                      : any_f32 ? core::GgmlType::kF32
+                                                  : core::GgmlType::kF16;
+        const std::size_t cols = (*parts.begin())->cols;
+        const std::size_t row_bytes =
+            out_type == core::GgmlType::kQ8_0  ? (cols / 32) * 34
+            : out_type == core::GgmlType::kF32 ? cols * sizeof(float)
+                                               : cols * sizeof(std::uint16_t);
+        const std::size_t size = rows * row_bytes;
+        void* ptr = nullptr;
+        if (hipMalloc(&ptr, size + kTailMargin) != hipSuccess) {
+          std::fprintf(stderr, "NPU: stacked part allocation failed\n");
+          return d;
+        }
+        self.allocations_.push_back(ptr);
+        self.bytes_ += size + kTailMargin;
+        std::size_t offset = 0;
+        for (const auto* part : parts) {
+          const std::size_t part_rows_bytes =
+              std::size_t{part->rows} *
+              (part->type == core::GgmlType::kQ8_0  ? (cols / 32) * 34
+               : part->type == core::GgmlType::kF32 ? cols * sizeof(float)
+                                                    : cols * sizeof(std::uint16_t));
+          if (part->type == out_type) {
+            if (hipMemcpy(static_cast<std::uint8_t*>(ptr) + offset,
+                          part->data, part_rows_bytes,
+                          hipMemcpyDeviceToDevice) != hipSuccess) {
+              std::fprintf(stderr, "NPU: stacked part copy failed\n");
+              return d;
+            }
+          } else {
+            const int mode = part->type == core::GgmlType::kQ8_0   ? 0
+                             : part->type == core::GgmlType::kBF16 ? 1
+                             : part->type == core::GgmlType::kF16  ? 2
+                                                                   : 3;
+            ConvertRowsTo(part->data,
+                          static_cast<std::uint8_t*>(ptr) + offset,
+                          static_cast<std::uint32_t>(cols), part->rows, mode,
+                          out_type == core::GgmlType::kF32, nullptr);
+            if (hipStreamSynchronize(nullptr) != hipSuccess) {
+              std::fprintf(stderr, "NPU: stacked part copy failed\n");
+              return d;
+            }
+          }
+          offset += std::size_t{part->rows} * row_bytes;
+        }
+        (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0,
+                             kTailMargin, nullptr);
+        d.data = ptr;
+        d.type = out_type;
+        d.cols = static_cast<std::uint32_t>(cols);
+        d.rows = static_cast<std::uint32_t>(rows);
+        d.f16_projection = out_type == core::GgmlType::kF16;
+        if (out_type == core::GgmlType::kQ8_0) {
+          self.max_q8_cols_ = std::max<std::size_t>(self.max_q8_cols_, d.cols);
+        } else {
+          self.max_half_cols_ =
+              std::max<std::size_t>(self.max_half_cols_, d.cols);
+        }
+        return d;
+      };
+  for (auto& l : self.layers_) {
+    if (l.linear && l.ssm_in.empty())
+      l.ssm_in = stack_parts({&l.ssm_qkv, &l.ssm_gate});
+    if (!l.linear && l.attn_qkv.empty())
+      l.attn_qkv = stack_parts({&l.attn_q, &l.attn_k, &l.attn_v});
+  }
+}
+}
+
 #ifdef GUFO_NPU
 bool DeviceModel::EnsureNpuStaged() const {
   if (!npu_wanted_)
@@ -1562,99 +1659,7 @@ bool DeviceModel::EnsureNpuStaged() const {
   }
   std::fprintf(stderr, "NPU prefill offload: on (%s)\n",
                npu_m_runtime_ ? "runtime-M" : "fixed-M");
-  // Stack mixed-quant part copies (GSQ-RCO) exactly as the load-time
-  // stack did; deferred until the device opens so decode-only sessions
-  // keep the separate-parts layout (the stacked tensor's fused wide
-  // route measured ~20% slower for narrow GSQ decode). Exact widening.
-  {
-    const auto stack_parts =
-        [&](std::initializer_list<const DeviceTensor*> parts) {
-          DeviceTensor d;
-          std::size_t rows = 0;
-          const core::GgmlType type = (*parts.begin())->type;
-          bool uniform = true;
-          bool any_f32 = false;
-          for (const auto* part : parts) {
-            if (part->data == nullptr ||
-                (part->type != core::GgmlType::kQ8_0 &&
-                 part->type != core::GgmlType::kF16 &&
-                 part->type != core::GgmlType::kBF16 &&
-                 part->type != core::GgmlType::kF32) ||
-                part->cols != (*parts.begin())->cols || part->cols % 32 != 0) {
-              return d;
-            }
-            uniform = uniform && part->type == type;
-            any_f32 = any_f32 || part->type == core::GgmlType::kF32;
-            rows += part->rows;
-          }
-          const core::GgmlType out_type = uniform   ? type
-                                        : any_f32 ? core::GgmlType::kF32
-                                                    : core::GgmlType::kF16;
-          const std::size_t cols = (*parts.begin())->cols;
-          const std::size_t row_bytes =
-              out_type == core::GgmlType::kQ8_0  ? (cols / 32) * 34
-              : out_type == core::GgmlType::kF32 ? cols * sizeof(float)
-                                                 : cols * sizeof(std::uint16_t);
-          const std::size_t size = rows * row_bytes;
-          void* ptr = nullptr;
-          if (hipMalloc(&ptr, size + kTailMargin) != hipSuccess) {
-            std::fprintf(stderr, "NPU: stacked part allocation failed\n");
-            return d;
-          }
-          self.allocations_.push_back(ptr);
-          self.bytes_ += size + kTailMargin;
-          std::size_t offset = 0;
-          for (const auto* part : parts) {
-            const std::size_t part_rows_bytes =
-                std::size_t{part->rows} *
-                (part->type == core::GgmlType::kQ8_0  ? (cols / 32) * 34
-                 : part->type == core::GgmlType::kF32 ? cols * sizeof(float)
-                                                      : cols * sizeof(std::uint16_t));
-            if (part->type == out_type) {
-              if (hipMemcpy(static_cast<std::uint8_t*>(ptr) + offset,
-                            part->data, part_rows_bytes,
-                            hipMemcpyDeviceToDevice) != hipSuccess) {
-                std::fprintf(stderr, "NPU: stacked part copy failed\n");
-                return d;
-              }
-            } else {
-              const int mode = part->type == core::GgmlType::kQ8_0   ? 0
-                               : part->type == core::GgmlType::kBF16 ? 1
-                               : part->type == core::GgmlType::kF16  ? 2
-                                                                     : 3;
-              ConvertRowsTo(part->data,
-                            static_cast<std::uint8_t*>(ptr) + offset,
-                            static_cast<std::uint32_t>(cols), part->rows, mode,
-                            out_type == core::GgmlType::kF32, nullptr);
-              if (hipStreamSynchronize(nullptr) != hipSuccess) {
-                std::fprintf(stderr, "NPU: stacked part copy failed\n");
-                return d;
-              }
-            }
-            offset += std::size_t{part->rows} * row_bytes;
-          }
-          (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0,
-                               kTailMargin, nullptr);
-          d.data = ptr;
-          d.type = out_type;
-          d.cols = static_cast<std::uint32_t>(cols);
-          d.rows = static_cast<std::uint32_t>(rows);
-          d.f16_projection = out_type == core::GgmlType::kF16;
-          if (out_type == core::GgmlType::kQ8_0) {
-            self.max_q8_cols_ = std::max<std::size_t>(self.max_q8_cols_, d.cols);
-          } else {
-            self.max_half_cols_ =
-                std::max<std::size_t>(self.max_half_cols_, d.cols);
-          }
-          return d;
-        };
-    for (auto& l : self.layers_) {
-      if (l.linear && l.ssm_in.empty())
-        l.ssm_in = stack_parts({&l.ssm_qkv, &l.ssm_gate});
-      if (!l.linear && l.attn_qkv.empty())
-        l.attn_qkv = stack_parts({&l.attn_q, &l.attn_k, &l.attn_v});
-    }
-  }
+  StackMixedParts();
   // Stage the shared-expert gate/up weights on the NPU (single-bank slice
   // mode; ported from gufo-npu-ref). GUFO_NPU_SHEXP=0 keeps them on GPU.
   auto& npu = *early_npu;

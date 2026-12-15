@@ -1633,6 +1633,9 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                         error)) {
           return false;
         }
+        if (const auto site = LoraAt(l, kLoraAlphaBeta))
+          pass_lora_->Add(*site, base.mixed, base.alpha_beta, rows,
+                          hip::LowRankRegime::SmallRows, stream_);
       } else if (!l.attn_qkv.empty()) {
         if (!DenseBatch(l.attn_qkv, base.mixed, base.qg, rows, error)) {
           return false;

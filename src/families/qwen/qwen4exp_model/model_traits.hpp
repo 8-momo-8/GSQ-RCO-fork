@@ -105,9 +105,10 @@ struct LoraSites {
   bool shared_gate_up{false};  ///< ffn_gate_shexp.weight, ffn_up_shexp.weight
   bool shared_down{false};     ///< ffn_down_shexp.weight
   bool routed_down{false};     ///< ffn_down_exps.weight, every routed expert
+  bool alpha_beta{false};      ///< ssm_beta_alpha.weight (fork addition)
   [[nodiscard]] bool Any() const noexcept {
     return mixer_in || mixer_out || shared_gate_up || shared_down ||
-           routed_down;
+           routed_down || alpha_beta;
   }
 };
 

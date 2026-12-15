@@ -292,6 +292,12 @@ public:
   /// Open the NPU (once) and stage its weights; false when unconfigured
   /// or staging failed (GPU fallbacks then apply everywhere).
   bool EnsureNpuStaged() const;
+  /// Stack mixed-quant part copies (GSQ-RCO) into fused ssm_in/attn_qkv
+  /// device tensors (exact widening; idempotent). Deferred by default so
+  /// decode-only sessions keep the faster separate-parts layout; LoRA
+  /// registration forces it because fused adapter sites shape-check
+  /// against the stacked tensor.
+  void StackMixedParts() const;
   /// Instruction program and padded token count of an NPU group of `rows`
   /// rows (at most one full group). With the runtime-M program the group runs
   /// at the smallest multiple of 512 that fits (at least 1024); otherwise only

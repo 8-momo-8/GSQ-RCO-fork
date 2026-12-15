@@ -25,6 +25,12 @@ bool OperatorTimesEnabled() {
   return on;
 }
 
+hip::LowRankRegime LoraRegime(std::uint32_t rows) {
+  return MatrixRows(rows) ? hip::LowRankRegime::Matrix
+                          : hip::LowRankRegime::SmallRows;
+}
+}  // namespace
+
 bool Executor::DenseNative(const DeviceTensor& w, const void* q8, float* out,
                            std::uint32_t n_tokens,
                            std::string* error_msg) const {
@@ -48,11 +54,6 @@ bool Executor::DenseNative(const DeviceTensor& w, const void* q8, float* out,
   return true;
 }
 
-hip::LowRankRegime LoraRegime(std::uint32_t rows) {
-  return MatrixRows(rows) ? hip::LowRankRegime::Matrix
-                          : hip::LowRankRegime::SmallRows;
-}
-}  // namespace
 bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
                      std::string* error_msg) const {
   // Dense Q4_K / IQ4_XS rows: the native copy carries 4.5 bits per weight
@@ -1635,7 +1636,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   if (!projections_ready) {
     const auto& w = l.ssm_alpha_beta;
     if (w.format_state == nullptr && !MatrixRows(n_tokens) &&
-        w.rows == 2 * heads.ssm_v &&
+        !LoraAt(l, kLoraAlphaBeta) && w.rows == 2 * heads.ssm_v &&
         (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
          w.type == GgmlType::kBF16)) {
       alpha_beta = {w.data, SmallType(w.type), x, s_.alpha_beta, w.cols};
@@ -1643,6 +1644,9 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       if (!Dense(w, x, s_.alpha_beta, n_tokens, error_msg)) {
         return false;
       }
+      if (const auto site = LoraAt(l, kLoraAlphaBeta))
+        pass_lora_->Add(*site, x, s_.alpha_beta, n_tokens,
+                        LoraRegime(n_tokens), stream_);
     }
   }
   gdn_lap(1);
@@ -2458,7 +2462,7 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
                   lora && !DenseF16Route(l.shexp_down, n_tokens)
                       ? nullptr
                       : &l.shexp_down,
-                  error_msg, fused_swiglu, &l)) {
+                  error_msg, fused_swiglu)) {
     return false;
   }
   if (fused_swiglu) {
@@ -2686,10 +2690,6 @@ void Executor::PrefetchStep() const {
 
 bool Executor::Drained(const char* what, std::string* error_msg) const {
   return Check(hipStreamSynchronize(stream_), what, error_msg);
-}
-
-bool Executor::HasSharedInputLora(const DeviceLayer&) const noexcept {
-  return false;  // no shared gate/up adapter slots in this fork (see header)
 }
 
 void Executor::JoinPrefetch() const {
