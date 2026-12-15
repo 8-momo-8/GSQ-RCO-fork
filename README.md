@@ -37,6 +37,33 @@ upstream are listed here. License: MIT.
 Removed after measurement (inert or harmful): SAM lookup, K4V voting,
 D2_TREE builder, `GUFO_DENSE_WIDENED`, NPU z/shexx defaults.
 
+## Chameleon usual run command
+
+Four sessions (`-j 4`) with a 100 GB on-disk component cache, NPU prefill
+on, and the DFlash2 `.pack` drafter. Model files:
+<https://huggingface.co/8-momo-8/chameleon>. Full measured tables:
+[`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md).
+
+```sh
+export GUFO_NPU_DIR=/home/mo/ai/gufolab/GSQ-RCO-fork/tools/npu
+
+./gufo serve llm \
+  -m /home/mo/ai/chameleon/chameleon-gsq/chameleon-gsq.gguf \
+  --mmproj /home/mo/ai/chameleon/chameleon-gsq/mmproj-Qwen4-35B-A3B-BF16.gguf \
+  --speculative dflash2 \
+  --dflash-model /home/mo/ai/gufolab/models/gsq-rco-iq3/dflash2-q4_0-sel4.pack \
+  --reasoning-effort xhigh \
+  --cache-disk /home/mo/ai/gufolab/models/ud-gufo-cache \
+  --cache-disk-bytes 100000000000 \
+  -j 4 -i 127.0.0.1 -p 8089 \
+  --served-model-name CHAM-GSQ
+```
+
+UD-Q4 variant: replace `-m` with
+`/home/mo/ai/chameleon/chameleon-ud/chameleon-ud-Q4.gguf`, `--mmproj` with
+`/home/mo/ai/chameleon/chameleon-ud/mmproj-F16.gguf`, and
+`--served-model-name` with `CHAM-UD`.
+
 ## Build
 
 Machine used for all numbers: Ryzen AI MAX+ 395 + Radeon 8060S

@@ -82,13 +82,9 @@ Model files: <https://huggingface.co/8-momo-8/chameleon>
 | tg256 @ d32768 (C) | 217/230 comb. (94.3%), DFlash 34/47 (72.3%) | 214/227 comb. (94.3%), DFlash 38/51 (74.5%) | — |
 | tg256 @ d32768 (**GPU-only**) | 221/224 comb. (98.7%), DFlash 39/42 (92.9%) | — | — |
 
-> **GPU-only note:** the C cell re-run with `GUFO_NPU_DIR` unset (DFlash2
-> still on GPU) gives pp2048 @ d32768 **3,029.74 t/s** (vs 3,074.56 NPU+GPU,
-> −1.5% — NPU offload is worth ~1.5% at 2k prompts, more at 8k+ where the
-> two-bank path engages) and tg256 @ d32768 **191.33 t/s** (vs 173.38
-> NPU+GPU; decode is GPU-side either way, the delta is acceptance/sample
-> variance on this 256-token cell — 98.7% vs 94.3% combined). Live-serve
-> decode median for Chameleon on LCB-25 xhigh was 176.0 t/s.
+> **GPU-only note:** C cell with `GUFO_NPU_DIR` unset: pp2048 @ d32768
+> **3,029.74 t/s** (vs 3,074.56 NPU+GPU) and tg256 @ d32768 **191.33 t/s**
+> (vs 173.38; decode is GPU-side either way — acceptance/sample variance).
 
 ---
 
@@ -235,17 +231,12 @@ the HF card instead.
   acceptance of 89% (coding) vs 77% (low/8k LCB) tracks the decode-median
   drop (193 → 138 t/s for Chameleon). Repetitive/boilerplate stretches spike
   to 246–252 t/s at ~95% acceptance.
-- **Known failure mode (does not affect the speed cells above):** at xhigh
-  effort some hard coding items enter a reasoning loop — captured text
-  (`abc389_f`) starts as genuine reasoning (98.4% unique 8-grams in the
-  first third) and degenerates into verbatim paragraph cycling (23.9%
-  unique in the last third; several paragraphs repeat exactly 9×), ending
-  at the token cap with no code. Mitigation used in the measured runs:
-  finite `max_tokens` caps (8k low / 32k xhigh). Temperature experiments
-  (0.3/0.6 on a 5-item subset) did not rescue the always-capped items;
-  **recommended sampling stays temperature 0**, with a reasoning allowance
-  of ~20k tokens at xhigh (the hardest observed pass needed 17,621
-  reasoning tokens; most passes need <1,500, median 35).
+- **Known failure mode:** at xhigh effort some hard items loop in reasoning
+  to the token cap with no code (captured `abc389_f` text: 98.4% unique
+  8-grams in the first third, 23.9% in the last, paragraphs repeating 9×).
+  Mitigation: finite caps (8k low / 32k xhigh). Temp 0.3/0.6 subsets did not
+  rescue always-capped items; **keep temperature 0**, ~20k reasoning
+  allowance at xhigh (hardest pass needed 17,621; median pass 35).
 
 ## 6 · Raw artifacts
 
