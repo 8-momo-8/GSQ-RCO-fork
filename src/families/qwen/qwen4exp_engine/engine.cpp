@@ -259,6 +259,7 @@ std::shared_ptr<Model> Model::Load(
   m->two_bank_prefill_ =
       npu_configured && whole_npu &&
       env_enabled_or_default("GUFO_TWO_BANK", m->device_->HasIqExperts());
+  m->whole_npu_prefill_ = npu_configured && whole_npu;
   if (m->mtp_weights_ && m->device_->output().format_state != nullptr) {
     // Draft tables copy head rows, which only a GGUF matrix addresses.
     ext::qwen::qwen4exp::Tensor head;
@@ -474,17 +475,23 @@ std::uint32_t Model::PrefillCapacity() const noexcept {
   // Two-bank prefill assembles 8192-token chunks (CanForwardPair); the
   // scheduler's pass width follows this capacity, so widen the narrow chunk
   // to that assembly or serve would only ever feed 4096-row passes and the
-  // pair path would never engage outside bench.
+  // pair path would never engage outside bench. Whole-projection plans
+  // need 4096-row passes (PlanNpuWhole), so widen to that minimum when
+  // whole NPU is configured but two-bank is off (UD builds).
   const std::uint32_t chunk =
       two_bank_prefill_ ? std::max<std::uint32_t>(prefill_chunk_, 8192)
-                        : prefill_chunk_;
+      : whole_npu_prefill_
+          ? std::max<std::uint32_t>(prefill_chunk_, 4096)
+          : prefill_chunk_;
   return std::min(chunk, options_.max_context);
 }
 
 std::uint32_t Model::PrefillThroughCapacity() const noexcept {
   const std::uint32_t chunk =
       two_bank_prefill_ ? std::max<std::uint32_t>(prefill_chunk_, 8192)
-                        : prefill_chunk_;
+      : whole_npu_prefill_
+          ? std::max<std::uint32_t>(prefill_chunk_, 4096)
+          : prefill_chunk_;
   return std::min(chunk + kPrefillTailTokens, options_.max_context);
 }
 

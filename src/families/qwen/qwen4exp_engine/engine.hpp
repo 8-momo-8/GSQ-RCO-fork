@@ -230,6 +230,11 @@ private:
   /// bank assembly so the two-bank NPU prefill engages in serve, not
   /// only under bench (which calls Forward with a full chunk directly).
   bool two_bank_prefill_{false};
+  /// Whole-projection NPU configured (GUFO_NPU_DIR set, not opted out):
+  /// serving chunks widen to the 4096-row whole-plan minimum so the
+  /// single-bank path can engage in serve too (bench feeds full
+  /// chunks directly; serve otherwise only ever feeds narrow passes).
+  bool whole_npu_prefill_{false};
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
   std::unique_ptr<Dflash2> dflash_;
