@@ -1,160 +1,141 @@
-# Gufo: The ***Open Source*** Strix Halo AI engine
+# GSQ-RCO fork of Gufo (Strix Halo)
 
-<p align="center">
-  <img src="assets/gufo-logo.jpg" alt="Gufo logo" width="180">
-</p>
+A downstream fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) —
+the open-source AI engine for AMD Strix Halo (Ryzen AI MAX+ 395, Radeon
+8060S `gfx1151`). Upstream documentation: <https://gufo.blog/docs>.
+This fork tracks upstream and adds Qwen4-specific work described below.
+License: MIT (see `LICENSE`).
 
-<p align="center">
-  <a href="https://github.com/gufo-org/gufo/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/gufo-org/gufo?label=release&amp;logo=github&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
-  <a href="https://gufo.blog/docs"><img alt="Documentation" src="https://img.shields.io/badge/docs-gufo.blog-2f5d3a?logo=readthedocs&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
-  <a href="docs/extension-api.md#versions"><img alt="Extension API series" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgufo-org%2Fgufo%2Fmain%2Finclude%2Fgufo%2Fext%2Fapi-series.json&amp;query=%24.minor&amp;prefix=0.&amp;label=extension%20API&amp;logo=cplusplus&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/gufo-org/gufo?logo=opensourceinitiative&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
-</p>
+## What this fork adds
 
-<p align="center">
-  <a href="https://gufo.blog/blog"><img alt="Blog" src="https://img.shields.io/badge/blog-gufo.blog-2f5d3a?logo=rss&amp;logoColor=white&amp;style=flat&amp;labelColor=141714"></a>
-  <a href="https://huggingface.co/gufo-org"><img alt="Hugging Face" src="https://img.shields.io/badge/hugging%20face-gufo--org-2f5d3a?logo=huggingface&amp;style=flat&amp;labelColor=141714"></a>
-  <a href="https://x.com/gufoengine"><img alt="Follow on X" src="https://img.shields.io/badge/follow-%40gufoengine-2f5d3a?logo=x&amp;logoColor=white&amp;style=flat&amp;labelColor=141714"></a>
-</p>
+- **XDNA NPU prefill** for Qwen4-35B-A3B GGUF models: whole-projection
+  offload + two-bank overlap (`GUFO_NPU_DIR`), runtime-M programs in
+  `tools/npu/runtime_mk/`.
+- **`--speculative auto`**: MTP and DFlash2 drafters attached together;
+  per-request selection by committed tokens/sec (sampled requests stay
+  on DFlash2).
+- **DF2P `.pack` DFlash2 drafter** support (Q4_0 GEMV) alongside GGUF drafters.
+- **GSQ-RCO IQ3_XXS / IQ4_XS** expert support in the Qwen4 engine.
+- **Loom package serving** (GUFO's provider, incl. Ciru MASTERCLASS) and
+  `tools/loom/xdna.py` XDNA program-set census tooling.
+- Reasoning-loop guard in the sampler (exact repeating cycles in the
+  reasoning tail end the reasoning phase).
 
-Gufo is an open-source inference engine for one machine: AMD Strix Halo, the
-Ryzen AI MAX+ 395 with its Radeon 8060S (`gfx1151`) and up to 128 GiB of
-unified memory. It serves text, embedding, speech, image and video models over
-OpenAI-compatible APIs, from a single binary with kernels tuned for that chip.
-It runs on Linux, where releases are built and tested, and natively on
-Windows.
+Everything else is upstream Gufo, including its serving-benchmark tool
+(`tools/gufo/serving_bench.py`), cache, extensions, and model support.
 
-Gufo supports one model per use case, the best that fits, and checks each one
-against the original before optimizing it. Its cache is built for coding agents
-that resend long conversations, and extensions let you bring your own model.
+## Build
 
-## Models
+Requires ROCm (HIP), CMake 3.21+, Ninja, Python 3.12. **Pin the HIP
+compiler**: `-ffast-math` reassociation differs between clang builds and
+changes both speed and rounding. This fork is built and measured with
+system clang (`/usr/bin/clang++`); ROCm's bundled clang 24 measured
+slower on prefill with worse validate divergence. Keep both build dirs
+on the same compiler if you compare them.
 
-| Model | What it does | Weights license |
-| --- | --- | --- |
-| [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md) | Text and images | [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
-| [Qwen3.8 27B](docs/models/qwen3.8-27b.md) | Text and images | Apache 2.0 |
-| [Qwen4 35B-A3B](docs/models/qwen4-35b-a3b.md) | Text and images | Apache 2.0 |
-| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1-flash.md) | Text and images, experts streamed from SSD | MIT |
-| [Inkling 2 Mini](docs/models/inkling-2-mini.md) | Text and images | Apache 2.0 |
-| [EmbeddingGemma 2](docs/models/embeddinggemma-2.md) | Embeddings for text, images, audio and video | Apache 2.0 |
-| [Qwen3-Reranker 0.6B](docs/models/qwen3-reranker-0.6b.md) | Reranking search results | Apache 2.0 |
-| [Qwen3-ASR 1.7B](docs/models/qwen3-asr.md) | Speech to text | Apache 2.0 |
-| [Qwen3-TTS 1.7B](docs/models/qwen3-tts.md) | Text to speech and voice cloning | Apache 2.0 |
-| [Qwen-Image-2.1](docs/models/qwen-image-2.1.md) | Image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE), non-commercial |
-| [Qwen-Image-2.1-Turbo](docs/models/qwen-image-2.1.md#qwen-image-21-turbo) | Eight-step image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE), non-commercial |
-| [MiniMax H3](docs/models/minimax-h3.md) | Video with sound | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) |
-| [Loom packages](docs/models/loom.md) | Every [loom-fun](https://huggingface.co/loom-fun) text package on AMD Loom kernels | Each model's own |
-
-Each model page lists the files to download, the modes and the measured speed.
-Gufo's own code is MIT; the weights keep their publishers' terms.
-
-Extensions add more models without changing Gufo. With `gufo` set up as in the
-[quickstart](#quickstart), install a reviewed one from the
-[extension registry](https://github.com/gufo-org/gufo-extension):
+GPU-only binary:
 
 ```sh
-gufo extension install lfm3
+cmake -S . -B build/release -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_CXX_COMPILER=/usr/bin/c++ \
+  -DCMAKE_HIP_COMPILER=/usr/bin/clang++ \
+  -DGPU_TARGETS=gfx1151 \
+  -DGUFO_ENABLE_NPU=OFF
+ninja -C build/release gufo
 ```
 
-[Extensions](docs/extensions.md) explains what that runs and how to trust it;
-the [catalogue](https://gufo.blog/extensions) lists the official and community
-extensions.
-
-## Quickstart
-
-Download Qwen3.8 Flash-Next and its DFlash2 draft model:
+NPU-capable binary (needs XRT headers + `libxrt_coreutil`):
 
 ```sh
-hf download unsloth/Qwen3.8-Flash-Next-GGUF \
-  --revision d96201194f103c906994f283f504209dc8d2a10c \
-  --include "UD-Q4_K_XL/*" \
-  --local-dir models/flash-next
-hf download incoai/Qwen3.8-Flash-Next-DFlash2-GGUF \
-  --revision 4f5a39be8f0a9e9a573ac9824251830a8f4096d9 \
-  --include "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf" \
-  --local-dir models/flash-next
+cmake -S . -B build/npu-port -G "Unix Makefiles" \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_CXX_COMPILER=/usr/bin/c++ \
+  -DCMAKE_HIP_COMPILER=/usr/bin/clang++ \
+  -DGPU_TARGETS=gfx1151 \
+  -DGUFO_ENABLE_NPU=ON \
+  -DGUFO_XRT_INCLUDE_DIR=/usr/include \
+  -DGUFO_XRT_LIB_DIR=<dir holding libxrt_coreutil.so.2>
+make -C build/npu-port gufo -j16
 ```
 
-Define `gufo` to run in the container, with the GPU and the models folder:
+## Run
 
 ```sh
-gufo() {
-  podman run --rm -it --network host \
-    --userns=keep-id:uid=1000,gid=1000 --group-add keep-groups \
-    --device /dev/kfd --device /dev/dri --device /dev/accel/accel0 \
-    --ulimit memlock=-1 \
-    -v ./models:/models:ro \
-    -v gufo-extensions:/home/gufo/.local/share/gufo/extensions \
-    ghcr.io/gufo-org/toolboxes/gufo-runtime:latest gufo "$@"
-}
+# GPU only
+./build/release/gufo serve llm -m <model.gguf> --speculative mtp
+
+# GPU + NPU prefill (prompts >= 4096 tokens; decode stays on GPU)
+GUFO_NPU_DIR=$PWD/tools/npu ./build/npu-port/gufo serve llm \
+  -m <model.gguf> --speculative auto --dflash-model <drafter.pack>
+
+# Loom package (e.g. Ciru MASTERCLASS)
+GUFO_LOOM_PRESET=vision-dflash-1m-c8 ./build/release/gufo serve llm \
+  --model <package-dir> -c 262144 -j 4
 ```
 
-Serve the model, then ask it something from another terminal:
+Useful flags (all measured; see benchmark notes):
 
-```sh
-gufo serve llm --served-model-name flash-next \
-  --model /models/flash-next/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
-  --speculative dflash2 --dflash-model /models/flash-next/Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf
+| Flag | Effect |
+|---|---|
+| `--speculative auto` | MTP+DFlash2, per-request EMA selection (sampled → DFlash2) |
+| `GUFO_NPU_DIR=<tools/npu>` | Engage NPU whole-projection + two-bank prefill |
+| `GUFO_NPU_Z=1`, `GUFO_NPU_SHEXP=1` | Opt-in extra NPU staging (no measured gain; off by default) |
+| `GUFO_LOOM_PRESET=<name>` | Loom package preset (GPU presets on amdgpu) |
+| `GUFO_LOOM_DEVICE_URI=xdna://0` | Loom on NPU — requires a `program-xdna` port; fails census today |
 
-curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/json" \
-  -d '{"model": "flash-next", "messages": [{"role": "user", "content": "Say something"}]}'
-```
+## Verified benchmarks (measured on Ryzen AI MAX+ 395, 2026-12)
 
-Any OpenAI client works with the base URL `http://localhost:8080/v1`: Open
-WebUI, the OpenAI SDKs, Codex and other agents. If the GPU isn't found, see
-[troubleshooting](docs/troubleshooting.md#the-gpu-isnt-found). For the Debian
-or Arch Linux package, Nix, a source build or Windows, see
-[install](docs/install.md).
+Only numbers measured on this machine with the stated workload are
+listed. Full methodology and raw artifacts:
+`docs/internal/models/qwen4-35b-a3b/DETAILED-BENCHMARKS.md`.
 
-## Documentation
+In-process bench, UD-Q4_K_XL (`gufo bench -p 2048 -n 128 -d 0`):
 
-The documentation is on [gufo.blog/docs](https://gufo.blog/docs), one version
-per release, and in [`docs/`](docs/README.md) for the development version.
+| Config | Prefill | Decode |
+|---|--:|--:|
+| AR | 3544 tok/s | 61.5 tok/s |
+| MTP | ~3440 | **87.4 tok/s** |
+| DFlash2 `.pack` | ~3490 | 83.8 tok/s (64% accept) |
+| `auto` | 3519 | 85.2 tok/s |
 
-- **Get started:** [install](docs/install.md), [models](docs/models/README.md),
-  [command line](docs/cli.md), [server API](docs/server.md).
-- **Run it well:** [cache](docs/cache.md),
-  [troubleshooting](docs/troubleshooting.md), [benchmarks](docs/benchmarks.md),
-  [versions](docs/versions.md).
-- **Extend it:** [extensions](docs/extensions.md),
-  [writing an extension](docs/writing-extensions.md),
-  [extension API](docs/extension-api.md).
+Prefill scaling: pp8192 3789 GPU-only → **3966–4018 tok/s** with NPU
+two-bank (+5–6%); pp16384 3742 → 3903. Validate-prefill (2048):
+RMSE 0.5697, cosine 0.989383, top-1 exact.
 
-The [changelog](CHANGELOG.md) and [releases](https://github.com/gufo-org/gufo/releases)
-list what changed.
+Official serving bench c4, 38k prompt (`tools/gufo/serving_bench.py`):
 
-## Principles
+| Config | Aggregate | Prefill med | Decode med/req |
+|---|--:|--:|--:|
+| Fork UD auto | **3116 tok/s** | 3302 | 102.4 |
+| Fork UD pack | 3038 | 3250 | 102.8 |
+| Fork UD mtp | 3010 | 3256 | 91.7 |
+| Fork GSQ pack | 2743 | 2896 | 105.6 |
 
-- **One machine.** Every kernel is tuned for Strix Halo with 128 GiB. Smaller
-  memory configurations work for the models that fit.
-- **The best model per use case.** Fewer models means less code to maintain and
-  more time to optimize and test each one. Each model keeps its own kernels, so
-  a change to one can't break another.
-- **Quality before speed.** Every model has a quality report that compares it
-  with an independent reference; an optimization that changes the output isn't
-  one.
-- **Real workloads.** Concurrent requests, cancellation and long conversations
-  are first-class, not afterthoughts.
-- **Small production footprint.** Few runtime dependencies; development and
-  reference tools stay out of the package.
+Real agent work (OpenCode subagents, server-log exact): fork single
+long task decode median 108.8 tok/s (63% draft acceptance, cache to
+38.5k tokens); fork 4× parallel hard tasks 32,716 tokens in 207s wall
+(think-off) with batched plans and 64.9% acceptance. Ciru/Loom on the
+same tasks decodes faster per request (149–157 median single-user)
+with ~10% faster chunk prefill; fork leads on draft acceptance and
+matches on aggregate wall-clock throughput when batching.
 
-## Contributing
+## Known issues
 
-Contributions are welcome: Gufo needs the Strix Halo community to keep
-improving. [CONTRIBUTING.md](CONTRIBUTING.md) explains what belongs in Gufo
-and what belongs in an extension. To add a model without changing Gufo,
-[write an extension](docs/writing-extensions.md).
+- GSQ + `--speculative mtp` serving returns HTTP 500
+  (`unsupported qwen4exp embedding format`); use the `.pack` drafter.
+- Greedy speculative output can differ from AR at near-tie tokens on
+  wide verification paths (pre-existing fork issue; text remains
+  coherent, verification is exact).
+- Loom UD package does not compile on the bundled runtime
+  (`TARGET/034`); Ciru package works. Loom XDNA needs a
+  `program-xdna` port (see `tools/loom/xdna.py` census).
 
-Community projects built on Gufo include
-[Gufo RDMA for Dual Strix Halo](https://github.com/neuhaus/gufo), which runs
-models across two machines and isn't merged yet.
+## Layout of fork additions
 
-## License
-
-Gufo's original code is [MIT licensed](LICENSE). Its design builds on other
-open-source engines, listed in [reference projects](docs/reference-projects.md). Adapted code and dependencies
-keep their own notices in [NOTICE](NOTICE),
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `licenses/`, installed
-under `share/licenses/gufo`. Model weights aren't bundled and keep their
-publishers' terms.
+- `src/families/qwen/qwen4exp_engine/` — engine, NPU two-bank
+  (`rocm/npu_gemm.*`, `rocm/executor_passes.cpp`), DF2P pack reader
+- `src/families/qwen/qwen4exp_mmq/` — GSQ IQ kernels
+- `src/models/loom/` — Loom provider; `tools/loom/xdna.py` census tooling
+- `tools/npu/` — XDNA runtime-M programs (`runtime_mk/`)
+- `docs/internal/models/qwen4-35b-a3b/` — benchmarks and build notes
