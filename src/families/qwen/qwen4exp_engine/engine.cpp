@@ -1424,6 +1424,8 @@ struct Session::PendingDecode {
   std::array<float, Dflash2::kMaxDraft> d2_top{};
   /// The session's first row in a batched pass (DecodeBatchImpl).
   std::uint32_t batch_offset{0};
+  /// Set by DecodeBatchImpl (FinishDecode feeding differs single vs batch).
+  bool batched{false};
   /// PrepareDecode start, for `--speculative auto` EMA accounting.
   std::chrono::steady_clock::time_point auto_started{};
 };
@@ -2524,7 +2526,16 @@ bool Session::FinishDecode(const DecodeRequest& request,
   // then, retaining this session's target hidden rows across interleaving.
   if (MtpEnabled())
     exec.MtpRewind(*session_, base);
-  if (MtpEnabled() && keep > exec.max_speculative()) {
+  // A DFlash2 round never fed the predictor: without the catch-up below its
+  // position (rewound to base each round) outruns the pooled blocks it
+  // actually wrote, and the capture frontier invariant
+  // (draft - blocks*ratio <= raw ring) breaks once enough DFlash2 tokens
+  // accumulate (`invalid qwen4exp continuation frontier` at ~85k context).
+  // Feed committed tokens kv-only after D2 rounds too (single-session path;
+  // batched cycles already catch up via DraftCatchUpBatch).
+  if (MtpEnabled() &&
+      (keep > exec.max_speculative() ||
+       (pending.d2_proposed && !pending.batched && keep > 1))) {
     // Snapshots and batched cycles keep at most max_speculative() hidden
     // rows. Catch the draft block up to the last kept row now (K/V only,
     // as for prompt rows) and keep that row's hidden.
@@ -2971,6 +2982,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         });
     const auto row_offset = offset;
     p.batch_offset = row_offset;
+    p.batched = true;
     if (included)
       offset += p.chain.size();
     if (!r.outcome->error.empty())

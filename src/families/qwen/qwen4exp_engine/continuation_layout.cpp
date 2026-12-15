@@ -1,6 +1,7 @@
 #include "src/families/qwen/qwen4exp_engine/continuation_layout.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <map>
 #include <stdexcept>
 
@@ -95,8 +96,15 @@ std::vector<cache::ComponentPosition> ContinuationLayout::Positions(
       draft_blocks > draft / ratio_ ||
       target - blocks * ratio_ > raw_capacity_ ||
       draft - draft_blocks * ratio_ > raw_capacity_ ||
-      (!mtp_ && (draft || draft_blocks)))
+      (!mtp_ && (draft || draft_blocks))) {
+    std::fprintf(stderr,
+                 "continuation frontier check failed: target=%u draft=%u "
+                 "blocks=%u draft_blocks=%u ratio=%u raw_capacity=%zu "
+                 "mtp=%d context=%u\n",
+                 target, draft, blocks, draft_blocks, ratio_, raw_capacity_,
+                 mtp_ ? 1 : 0, context_);
     throw std::invalid_argument("invalid qwen4exp continuation frontier");
+  }
   std::vector<cache::ComponentPosition> positions;
   positions.reserve(components_.size());
   for (const auto& component : components_) {
