@@ -51,21 +51,41 @@ inline constexpr std::string_view kLoopReminderText =
     "or response again: choose a different next step, or summarize the "
     "results so far and finish.";
 
-bool TrailingCycle(const std::vector<std::string>& sequence,
-                   std::size_t longest) {
+// Consecutive copies of the trailing block, maximized over block lengths
+// in [2, longest]: 2 is a repeating cycle, 3+ means it repeated despite the
+// reminder (reminders are server-side only, so escalation is stateless).
+int TrailingRepeats(const std::vector<std::string>& sequence,
+                    std::size_t longest) {
+  int best = 0;
   for (std::size_t length = 2; length <= longest; ++length) {
-    bool repeated = true;
-    for (std::size_t offset = 0; offset < length; ++offset) {
-      if (sequence[sequence.size() - length + offset] !=
-          sequence[sequence.size() - 2 * length + offset]) {
-        repeated = false;
-        break;
+    int repeats = 1;
+    while (static_cast<std::size_t>(repeats + 1) * length <= sequence.size()) {
+      bool equal = true;
+      for (std::size_t offset = 0; offset < length; ++offset) {
+        if (sequence[sequence.size() - length + offset] !=
+            sequence[sequence.size() -
+                     static_cast<std::size_t>(repeats + 1) * length + offset]) {
+          equal = false;
+          break;
+        }
       }
+      if (!equal)
+        break;
+      ++repeats;
     }
-    if (repeated)
-      return true;
+    best = std::max(best, repeats);
   }
-  return false;
+  return best;
+}
+
+int TrailingRun(const std::vector<std::string>& sequence) {
+  int run = 0;
+  for (std::size_t index = sequence.size(); index > 0; --index) {
+    if (sequence[index - 1] != sequence.back())
+      break;
+    ++run;
+  }
+  return run;
 }
 
 std::string_view Trimmed(std::string_view text) {
@@ -75,23 +95,35 @@ std::string_view Trimmed(std::string_view text) {
   return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
 }
 
-bool RepeatingHistoryCycle(const ChatRequest& request) {
+// 0: no cycle. 1: a cycle repeated once (remind). 2: a cycle repeated
+// again despite the reminder (ban calls / force thinking).
+int RepeatingHistoryLevel(const ChatRequest& request) {
   std::vector<std::string> calls;
   std::vector<std::string> texts;
+  // Tool calls count only in the current task segment (after the last user
+  // turn); assistant texts count across user turns too, since plain-chat
+  // repetition alternates with user messages. A loop reminder from an
+  // earlier request is transparent in both scans.
+  bool in_segment = true;
   for (std::size_t index = request.messages.size(); index > 0; --index) {
     const auto& message = request.messages[index - 1];
     if (message.role == tokenization::ChatRole::kUser) {
-      // A loop reminder from an earlier request is transparent here: the
-      // segment it follows is still the current task.
       if (message.content.find(kLoopReminderMarker) == std::string::npos)
-        break;
+        in_segment = false;
       continue;
     }
     if (message.role != tokenization::ChatRole::kAssistant)
       continue;
-    if (const auto content = Trimmed(message.content);
-        !content.empty() && content.size() >= 20)
-      texts.emplace_back(content);
+    if (texts.size() < 6) {
+      if (const auto content = Trimmed(message.content);
+          !content.empty() && content.size() >= 20)
+        texts.emplace_back(content);
+    }
+    if (!in_segment) {
+      if (texts.size() >= 6)
+        break;
+      continue;
+    }
     for (const auto& call : message.tool_calls) {
       std::string identity = call.name;
       for (const auto& argument : call.arguments) {
@@ -105,16 +137,34 @@ bool RepeatingHistoryCycle(const ChatRequest& request) {
   }
   std::ranges::reverse(calls);
   std::ranges::reverse(texts);
-  if (calls.size() >= 3 && calls[calls.size() - 1] == calls[calls.size() - 2] &&
-      calls[calls.size() - 2] == calls[calls.size() - 3])
-    return true;
-  if (calls.size() >= 4 &&
-      TrailingCycle(calls, std::min<std::size_t>(16, calls.size() / 2)))
-    return true;
-  if (texts.size() >= 2 && texts.back() == texts[texts.size() - 2])
-    return true;
-  return texts.size() >= 4 &&
-         TrailingCycle(texts, std::min<std::size_t>(8, texts.size() / 2));
+  int level = 0;
+  if (calls.size() >= 3) {
+    const int run = TrailingRun(calls);
+    if (run >= 4)
+      level = std::max(level, 2);
+    else if (run >= 3)
+      level = std::max(level, 1);
+    const int repeats =
+        TrailingRepeats(calls, std::min<std::size_t>(16, calls.size() / 2));
+    if (repeats >= 3)
+      level = std::max(level, 2);
+    else if (repeats == 2)
+      level = std::max(level, 1);
+  }
+  if (texts.size() >= 2) {
+    const int run = TrailingRun(texts);
+    if (run >= 3)
+      level = std::max(level, 2);
+    else if (run == 2)
+      level = std::max(level, 1);
+    const int repeats =
+        TrailingRepeats(texts, std::min<std::size_t>(8, texts.size() / 2));
+    if (repeats >= 3)
+      level = std::max(level, 2);
+    else if (repeats == 2)
+      level = std::max(level, 1);
+  }
+  return level;
 }
 
 SelectedToolDialect SelectToolDialect(const std::string& id) {
@@ -165,18 +215,15 @@ std::optional<ChatRequest> ConstrainChatRequest(
   // (#1232; Open WebUI ends tool loops with tools [] and tool_choice "none").
   // Without calls in the history the marker stays ordinary text (#373).
   // A repeating cycle in the history gets a reminder first (the model may
-  // continue with a different step); only a cycle that repeats despite an
-  // earlier reminder gets the call ban for this request, so the model must
-  // summarize in text instead of continuing the cycle indefinitely.
-  const bool repeat_cycle =
-      !request.response_format && RepeatingHistoryCycle(request);
-  const bool reminder_seen =
-      repeat_cycle &&
-      std::ranges::any_of(request.messages, [](const auto& message) {
-        return message.content.find(kLoopReminderMarker) != std::string::npos;
-      });
+  // continue with a different step); only a cycle that repeats again gets
+  // the call ban for this request, so the model must summarize in text
+  // instead of continuing the cycle indefinitely.
+  const int repeat_level =
+      request.response_format ? 0 : RepeatingHistoryLevel(request);
+  const bool repeat_cycle = repeat_level >= 1;
+  const bool escalate = repeat_level >= 2;
   const bool forbid_calls =
-      (repeat_cycle && reminder_seen) ||
+      escalate ||
       (!request.response_format &&
        (request.tools.empty() ||
         request.tool_choice == ChatRequest::ToolChoice::kNone) &&
@@ -188,6 +235,11 @@ std::optional<ChatRequest> ConstrainChatRequest(
        request.tool_choice == ChatRequest::ToolChoice::kNone))
     return std::nullopt;
   auto constrained = request;
+  // On escalation, thinking-off clients pattern-continue with empty think
+  // blocks and ignore the reminder; forcing reasoning on for this request
+  // breaks the pattern (the model reasons, then answers or summarizes).
+  if (escalate)
+    constrained.reasoning.enabled = true;
   auto instruction = request.response_format ? request.response_format->prompt()
                                              : std::string();
   auto grammar = request.response_format;
@@ -278,7 +330,7 @@ std::optional<ChatRequest> ConstrainChatRequest(
   // reasoning reports a text state, so kAuto with reasoning disabled is a
   // model whose lowest effort still thinks (Inkling): the grammar leaves it
   // room, as the response parsers do.
-  const auto initial = runner.InitialOutputState(request);
+  const auto initial = runner.InitialOutputState(constrained);
   if (initial == ext::InitialOutputState::kReasoning)
     grammar = sampling::JsonConstraint::WithReasoning(grammar, reasoning.close,
                                                       {}, strict_close);
@@ -287,7 +339,7 @@ std::optional<ChatRequest> ConstrainChatRequest(
         grammar, reasoning.close, reasoning.open, strict_close,
         strict_close != 0);
   sampling->constraint = runner.BindConstraint(grammar);
-  if (repeat_cycle && !reminder_seen && !forbid_calls)
+  if (repeat_cycle && !escalate && !forbid_calls)
     constrained.messages.emplace_back(tokenization::ChatRole::kUser,
                                       std::string(kLoopReminderText));
   return constrained;

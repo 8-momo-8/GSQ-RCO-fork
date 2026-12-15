@@ -1574,9 +1574,11 @@ void TestProviderToolDialectSelection() {
            cycle ? "a repeating cycle appends the loop reminder"
                  : "one pass of calls adds no reminder");
     if (cycle) {
-      // The same cycle again, now with the reminder already in the history:
-      // calls are banned for this request.
-      request.messages.push_back(constrained->messages.back());
+      // The same cycle a third time (the reminder is server-side only and
+      // never reaches the client history): calls are banned for this
+      // request and reasoning is forced on.
+      add_call("c5", "a");
+      add_call("c6", "b");
       gufo::sampling::SamplingConfig banned_sampling;
       std::optional<Constraint::ToolFormat> banned_format;
       const auto banned = gufo::server::ConstrainChatRequest(
@@ -1585,8 +1587,10 @@ void TestProviderToolDialectSelection() {
              "a cycle after the reminder still constrains the request");
       const auto& banned_grammar = *banned_sampling.constraint->grammar;
       Expect(accepts(banned_grammar, "Plain answer.") &&
-                 !accepts(banned_grammar, call),
-             "a cycle after the reminder bans the call marker");
+                 !accepts(banned_grammar, call) &&
+                 banned->reasoning.enabled.value_or(false),
+             "a cycle repeated again bans the call marker and forces "
+             "reasoning on");
     }
   }
   // ToolGrammarSyntax and ReasoningGrammarMarkers select the grammar's
