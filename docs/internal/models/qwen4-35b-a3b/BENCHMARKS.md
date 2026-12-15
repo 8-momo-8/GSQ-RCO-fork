@@ -217,6 +217,17 @@ prefill evicted the cache and re-prefilled inside the measured window). At
 (~95 vs ~100) against the GSQ file on qwen4exp; the 4357 peak remains an
 in-process 2,048-row figure, so the 4242 here mixes length and protocol.
 
+Served peak decode sum (2026-12-15, CHAM-GSQ on `build/npu-port` at
+`34b6e56d` plus the loop-guard commits): over 947 completed served
+requests, the maximum instantaneous sum of per-request `decode_tps` over
+overlapping decode intervals (`[end - generated/decode_tps, end]`) was
+567.0 tok/s at 21:27:33, with 3 requests active. Next peaks were 551.0 at
+21:56:57 and 540 at 21:27:31. Sustained aggregates are lower: 180.2 tok/s
+over the peak 60 s completion window (ending 21:07:55). The maximum
+single-request `decode_tps` was 269.4 tok/s (646 tokens, 99.5% draft
+acceptance, mostly ngram-lookup copies of repetitive script text); fresh
+prose at ~55% acceptance decodes at ~98 tok/s serial.
+
 ## Loom kernels on this host, December 10, 2026
 
 `qwen4exp` against the Loom backend, same build, same host. `gufo bench`

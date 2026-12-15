@@ -72,6 +72,8 @@ Download model files from the HF repo link above. UD-Q4 variant: swap `-m` to `c
 | **Decode tg256 @ 32k** | **180.0 t/s** | **191.3 t/s** | 171.2 t/s | **+5.1%** |
 | **Draft acceptance @ 32k** | 94.3% | **98.7%** | 94.3% | tie / +4.4% |
 
+**Peak served decode sum (2026-12-15 logs):** 567 t/s summed over 3 concurrent requests (instantaneous sum of per-request `decode_tps` over overlapping decode intervals); sustained 60 s aggregate peak 180.2 t/s.
+
 ### Live serve medians (per-request from logs)
 
 Short-prompt serve prefill (1.5–2.5k t/s) is overhead-bound; headline rates apply to 2k–32k prompts.
