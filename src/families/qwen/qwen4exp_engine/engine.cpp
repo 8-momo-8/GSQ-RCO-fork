@@ -249,9 +249,7 @@ std::shared_ptr<Model> Model::Load(
                             : value[0] != '\0' && value[0] != '0';
   };
   const char* npu_dir = std::getenv("GUFO_NPU_DIR");
-  const bool npu_configured = npu_dir != nullptr && npu_dir[0] != '\0' &&
-                              m->device_->npu() != nullptr &&
-                              m->device_->npu()->Healthy();
+  const bool npu_configured = m->device_->WantsNpu();
   const bool whole_npu =
       env_enabled_or_default("GUFO_NPU_WHOLE", npu_configured);
   m->two_bank_prefill_ =

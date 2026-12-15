@@ -105,6 +105,10 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
   // s_.shexp_half. Ported from gufo-npu-ref; the caller then runs the F16
   // down projection over shexp_half_ready_, as for PrepareHalfInput below.
   {
+    // No lazy-open trigger here: shared-expert staging is opt-in and
+    // measured gainless, and opening the device for it would depress
+    // decode clocks (see EnsureNpuStaged). It engages only after a
+    // >=4096-token prefill chunk has already opened the device.
     NpuGemm* npu = model_ != nullptr ? model_->npu() : nullptr;
     NpuGroupPlan shexp_plan;
     if (layer != nullptr && down != nullptr && npu != nullptr &&

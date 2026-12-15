@@ -360,3 +360,12 @@ agent stopped; its generator/compact outputs were already valid,
 0 mismatches verified independently). Loom at sessions=4 needs
 `-c 262144` (full 1M context commits exhaust the pool at -j 4);
 its decode phases then batch (batched-w4) like fork.
+
+Lazy NPU open (05bd5b1a follow-up): the XRT device is no longer opened
+or staged at load. Opening it at load (and stacking GSQ part tensors)
+depressed subsequent GPU decode by ~20-27% in-process (GSQ pack
+tg256 d0: 82.9 with eager staging vs 106.6 without; @d32768: 129.8
+vs 177.4). EnsureNpuStaged() now runs at the first qualifying prefill
+chunk (>=4096 tokens; two-bank >=8192), stacking included. Measured
+after: decode-only with GUFO_NPU_DIR set tg256 106.2 (recovered),
+UD pp8192 two-bank 4075 tok/s, GSQ @d32768 pack tg256 172.1.

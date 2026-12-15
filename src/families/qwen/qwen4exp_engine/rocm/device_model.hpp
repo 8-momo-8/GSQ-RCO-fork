@@ -282,6 +282,10 @@ public:
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
   /// The NPU GEMM engine, or null when the NPU is not in use.
   NpuGemm* npu() const noexcept { return npu_.get(); }
+  [[nodiscard]] bool WantsNpu() const noexcept { return npu_wanted_; }
+  /// Open the NPU (once) and stage its weights; false when unconfigured
+  /// or staging failed (GPU fallbacks then apply everywhere).
+  bool EnsureNpuStaged() const;
   /// Instruction program and padded token count of an NPU group of `rows`
   /// rows (at most one full group). With the runtime-M program the group runs
   /// at the smallest multiple of 512 that fits (at least 1024); otherwise only
@@ -337,11 +341,19 @@ private:
   bool has_mtp_{false};
   MixerHeads trunk_heads_;
   std::vector<void*> allocations_;
-  std::unique_ptr<NpuGemm> npu_;
+  mutable std::unique_ptr<NpuGemm> npu_;
+  /// Lazy NPU open state: GUFO_NPU_DIR was set at load (npu_wanted_) but
+  /// the XRT device is only opened and staged on first qualifying
+  /// prefill (EnsureNpuStaged), so decode-only sessions never pay the
+  /// device-open clock depression measured on this APU.
+  mutable bool npu_wanted_{false};
+  mutable bool npu_tried_{false};
+  mutable NpuGemm::Config npu_cfg_{};
+  mutable std::string npu_mk_;
   /// Program id per padded group size / 512 (-1 when the runtime-M streams
   /// are not loaded); index 8 is the full 4096-row group, program 0.
-  int npu_m_program_[9]{-1, -1, -1, -1, -1, -1, -1, -1, 0};
-  bool npu_m_runtime_{false};
+  mutable int npu_m_program_[9]{-1, -1, -1, -1, -1, -1, -1, -1, 0};
+  mutable bool npu_m_runtime_{false};
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};
   std::size_t max_q8_cols_{32};

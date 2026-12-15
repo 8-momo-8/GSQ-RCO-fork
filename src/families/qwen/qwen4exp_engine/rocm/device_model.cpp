@@ -1379,17 +1379,17 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
 #ifdef GUFO_NPU
-  // Wake the NPU before any heavy GPU work starts: resuming it re-initializes
-  // the SMU and PSP, which the GPU shares. A heartbeat then keeps it awake.
-  // (Ported from gufo-npu-ref; weight staging + executor use are Stage B.)
-  std::unique_ptr<NpuGemm> early_npu;
+  // Lazy NPU open: record the device config only. Opening the XRT device
+  // (and staging weights in it) at load depresses subsequent GPU decode
+  // clocks on this APU for the process lifetime (measured ~20% at 32k
+  // depth), so EnsureNpuStaged() defers Create+staging to the first
+  // qualifying prefill chunk. See DeviceModel::EnsureNpuStaged.
   if (const char* dir = std::getenv("GUFO_NPU_DIR");
       dir != nullptr && dir[0] != '\0') {
-    NpuGemm::Config cfg;
-    cfg.k = w.config.hidden_size;
-    // The runtime-M program serves any group size with one XCLBIN; it needs
-    // an instruction file per size, so it is used only when all are present.
+    m->npu_wanted_ = true;
+    m->npu_cfg_.k = w.config.hidden_size;
     const std::string mk = std::string(dir) + "/runtime_mk/";
+    m->npu_mk_ = mk;
     const std::string hidden_text = std::to_string(w.config.hidden_size);
     const auto mk_insts = [&](std::uint32_t rows) {
       return mk + "insts_" + std::to_string(rows) + "x" + hidden_text +
@@ -1402,35 +1402,15 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
       runtime_m = std::filesystem::exists(mk_insts(rows));
     }
     if (runtime_m) {
-      cfg.xclbin = mk + "final_4096xKx1024_128x64x128.xclbin";
-      cfg.insts = mk_insts(4096);
+      m->npu_cfg_.xclbin = mk + "final_4096xKx1024_128x64x128.xclbin";
+      m->npu_cfg_.insts = mk_insts(4096);
     } else {
-      cfg.xclbin = std::string(dir) + "/final_4096x" + hidden_text +
+      m->npu_cfg_.xclbin = std::string(dir) + "/final_4096x" + hidden_text +
                    "x1024_128x64x128.xclbin";
-      cfg.insts = std::string(dir) + "/insts_4096x" + hidden_text +
+      m->npu_cfg_.insts = std::string(dir) + "/insts_4096x" + hidden_text +
                   "x1024_128x64x128.txt";
     }
-    std::string npu_error;
-    early_npu = NpuGemm::Create(cfg, &npu_error);
-    if (early_npu == nullptr) {
-      std::fprintf(stderr, "NPU off: %s\n", npu_error.c_str());
-    } else if (runtime_m) {
-      bool ok = true;
-      for (std::uint32_t rows = 1024; rows < 4096 && ok; rows += 512) {
-        const int id = early_npu->AddProgram(mk_insts(rows), &npu_error);
-        ok = id >= 1;
-        m->npu_m_program_[rows / 512] = id;
-      }
-      m->npu_m_runtime_ = ok;
-      if (!ok) {
-        std::fprintf(stderr, "NPU runtime-M programs unavailable: %s\n",
-                     npu_error.c_str());
-      }
-    }
-    if (early_npu != nullptr) {
-      std::fprintf(stderr, "NPU prefill offload: on (%s)\n",
-                   m->npu_m_runtime_ ? "runtime-M" : "fixed-M");
-    }
+    m->npu_m_runtime_ = runtime_m;
   }
 #endif
   m->trunk_heads_ = MixerHeads::All(w.config);
@@ -1528,206 +1508,198 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     if (!duplicate)
       platform::ReleaseMappedPages(shards[i].data, shards[i].size);
   }
+  return m;
+}
+
 #ifdef GUFO_NPU
-  if (early_npu != nullptr) {
-    // Mixed-quant layers upload ssm_in/attn_qkv as separate part copies
-    // (GSQ-RCO); stack them now that uploads and conversions have drained,
-    // so the z/whole/two-bank staging below (and the wide routes) read one
-    // tensor. The stack is exact (every part widens to F16/F32), so the NPU
-    // tiles carry only the block-float rounding the Q8_0 route has too.
-    // Stacking inside Layer() would race the deferred upload pipeline.
-    for (auto& l : m->layers_) {
-      if (l.linear && l.ssm_in.empty()) {
-        l.ssm_in = up.StackDeviceParts({&l.ssm_qkv, &l.ssm_gate});
-      }
-      if (!l.linear && l.attn_qkv.empty()) {
-        l.attn_qkv = up.StackDeviceParts({&l.attn_q, &l.attn_k, &l.attn_v});
-      }
+bool DeviceModel::EnsureNpuStaged() const {
+  if (!npu_wanted_)
+    return false;
+  if (npu_tried_)
+    return npu_ != nullptr;
+  npu_tried_ = true;
+  // Staging binds per-layer NPU buffers; the layer list is logically
+  // mutable here even though the trigger paths hold a const model.
+  auto& self = const_cast<DeviceModel&>(*this);
+  std::string npu_error;
+  std::unique_ptr<NpuGemm> early_npu = NpuGemm::Create(npu_cfg_, &npu_error);
+  if (early_npu == nullptr) {
+    std::fprintf(stderr, "NPU off: %s\n", npu_error.c_str());
+    return false;
+  }
+  if (npu_m_runtime_) {
+    const std::string hidden_text = std::to_string(config_.hidden_size);
+    bool ok = true;
+    for (std::uint32_t rows = 1024; rows < 4096 && ok; rows += 512) {
+      const int id = early_npu->AddProgram(
+          npu_mk_ + "insts_" + std::to_string(rows) + "x" + hidden_text +
+              "x1024_128x64x128.txt",
+          &npu_error);
+      ok = id >= 1;
+      npu_m_program_[rows / 512] = id;
     }
-    // Stage the shared-expert gate/up weights on the NPU (single-bank slice
-    // mode; ported from gufo-npu-ref). GUFO_NPU_SHEXP=0 keeps them on GPU.
-    auto& npu = *early_npu;
-    std::string npu_error;
-    // Stage the Z projection (the value-dim rows of ssm_in) on the NPU: the
-    // GPU computes the QKV rows, the NPU computes the Z rows and decodes them
-    // into qkvz. kSlices = SsmValueDim / npu.n() stages exactly the Z region,
-    // so the conv boundary reads GPU-produced QKV rows only (no conv tail).
-    // Ported from gufo-npu-ref; GUFO_NPU_Z=0 keeps the Z projection on GPU.
-    // Q8_0 tensors encode through NpuEncodeWeights; BF16-sourced tensors
-    // (uploaded widened to F16) through its F16 counterpart.
-    auto npu_stageable = [](const DeviceTensor& t) {
-      return t.type == core::GgmlType::kQ8_0 ||
-             t.type == core::GgmlType::kF32 ||
-             t.type == core::GgmlType::kBF16 ||
-             (t.type == core::GgmlType::kF16 && t.f16_projection);
-    };
-    auto npu_encode = [&](const DeviceTensor& t, std::uint32_t row0,
-                          std::uint32_t cols, int dst_id) {
-      if (t.type == core::GgmlType::kQ8_0) {
-        NpuEncodeWeights(t.data, t.cols, row0, cols, npu.k(), 0, npu.k(),
-                         npu.Device(dst_id), nullptr);
-      } else if (t.type == core::GgmlType::kF32) {
-        NpuEncodeWeightsF32(t.data, t.cols, row0, cols, npu.k(), 0, npu.k(),
-                            npu.Device(dst_id), nullptr);
-      } else if (t.type == core::GgmlType::kBF16) {
-        NpuEncodeWeightsBf16(t.data, t.cols, row0, cols, npu.k(), 0, npu.k(),
-                             npu.Device(dst_id), nullptr);
-      } else {
-        NpuEncodeWeightsF16(t.data, t.cols, row0, cols, npu.k(), 0, npu.k(),
-                            npu.Device(dst_id), nullptr);
-      }
-    };
-    // Z-projection NPU staging re-encodes stored weights into F16/BF16
-    // tiles; measured on UD-Q4_K_XL it raised validate-prefill RMSE by
-    // ~15% and slowed pp2048, so it is opt-in (GUFO_NPU_Z=1) only.
-    const char* z_env = std::getenv("GUFO_NPU_Z");
-    const std::uint32_t z_rows =
-        (z_env != nullptr && z_env[0] != '\0' && z_env[0] != '0')
-            ? MixerHeads::All(m->config_).SsmValueDim()
-            : 0;
-    const std::uint32_t k_z_slices =
-        (npu.n() != 0 && z_rows != 0 && z_rows % npu.n() == 0)
-            ? z_rows / npu.n()
-            : 0;
-    std::uint32_t z_layers = 0;
-    if (k_z_slices != 0) {
-      const std::uint32_t z_stride =
-          MixerHeads::All(m->config_).SsmConvChannels() + z_rows;
-      for (auto& l : m->layers_) {
-        if (l.ssm_in.data == nullptr || !npu_stageable(l.ssm_in) ||
-            l.ssm_in.cols != npu.k() || l.ssm_in.rows != z_stride) {
-          continue;
-        }
-        const std::uint32_t k_z_row0 = l.ssm_in.rows - k_z_slices * npu.n();
-        std::vector<int> ids;
-        for (std::uint32_t i = 0; i < k_z_slices; ++i) {
-          const int id = npu.NewBuffer(npu.BBytes(), &npu_error);
-          if (id < 0) {
-            break;
+    npu_m_runtime_ = ok;
+    if (!ok) {
+      std::fprintf(stderr, "NPU runtime-M programs unavailable: %s\n",
+                   npu_error.c_str());
+    }
+  }
+  std::fprintf(stderr, "NPU prefill offload: on (%s)\n",
+               npu_m_runtime_ ? "runtime-M" : "fixed-M");
+  // Stack mixed-quant part copies (GSQ-RCO) exactly as the load-time
+  // stack did; deferred until the device opens so decode-only sessions
+  // keep the separate-parts layout (the stacked tensor's fused wide
+  // route measured ~20% slower for narrow GSQ decode). Exact widening.
+  {
+    const auto stack_parts =
+        [&](std::initializer_list<const DeviceTensor*> parts) {
+          DeviceTensor d;
+          std::size_t rows = 0;
+          const core::GgmlType type = (*parts.begin())->type;
+          bool uniform = true;
+          bool any_f32 = false;
+          for (const auto* part : parts) {
+            if (part->data == nullptr ||
+                (part->type != core::GgmlType::kQ8_0 &&
+                 part->type != core::GgmlType::kF16 &&
+                 part->type != core::GgmlType::kBF16 &&
+                 part->type != core::GgmlType::kF32) ||
+                part->cols != (*parts.begin())->cols || part->cols % 32 != 0) {
+              return d;
+            }
+            uniform = uniform && part->type == type;
+            any_f32 = any_f32 || part->type == core::GgmlType::kF32;
+            rows += part->rows;
           }
-          npu_encode(l.ssm_in, k_z_row0 + i * npu.n(), npu.n(), id);
-          ids.push_back(id);
-        }
-        if (hipDeviceSynchronize() != hipSuccess) {
-          ids.clear();
-        }
-        for (int id : ids) {
-          npu.FinalizeWeights(id);
-        }
-        if (ids.size() == k_z_slices) {
-          l.npu_z = std::move(ids);
-          ++z_layers;
-        }
-      }
-    }
-    if (z_layers != 0) {
-      std::fprintf(stderr, "NPU: z projection of %u layers\n", z_layers);
-    }
-    // Whole-projection staging (ported from gufo-npu-ref): every 1024-row
-    // slice of ssm_in (linear layers) and attn_qkv (attention layers), for
-    // the GUFO_NPU_WHOLE=1 whole-projection path. C buffers are allocated
-    // 12 per group, so at most 12 slices stage (Qwen4: 12 and 9).
-    // Layers whose whole projection staged. The NPU object must survive for
-    // GUFO_NPU_WHOLE even when neither the z nor the shared-expert path
-    // staged anything: the whole/two-bank routes run through model.npu().
-    std::uint32_t whole_layers = 0;
-    const char* whole_env = std::getenv("GUFO_NPU_WHOLE");
-    const char* npu_dir = std::getenv("GUFO_NPU_DIR");
-    const bool whole_enabled =
-        whole_env != nullptr
-            ? whole_env[0] != '\0' && whole_env[0] != '0'
-            : npu_dir != nullptr && npu_dir[0] != '\0';
-    if (whole_enabled && npu.n() != 0) {
-      constexpr std::uint32_t kMaxWholeSlices = 12;
-      std::uint32_t whole_ssm_layers = 0;
-      for (auto& l : m->layers_) {
-        if (!l.linear || l.ssm_in.data == nullptr || !npu_stageable(l.ssm_in) ||
-            l.ssm_in.cols != npu.k() || l.ssm_in.rows % npu.n() != 0 ||
-            l.ssm_in.rows / npu.n() > kMaxWholeSlices) {
-          continue;
-        }
-        const std::uint32_t slices = l.ssm_in.rows / npu.n();
-        std::vector<int> ids;
-        for (std::uint32_t i = 0; i < slices; ++i) {
-          const int id = npu.NewBuffer(npu.BBytes(), &npu_error);
-          if (id < 0) {
-            break;
+          const core::GgmlType out_type = uniform   ? type
+                                        : any_f32 ? core::GgmlType::kF32
+                                                    : core::GgmlType::kF16;
+          const std::size_t cols = (*parts.begin())->cols;
+          const std::size_t row_bytes =
+              out_type == core::GgmlType::kQ8_0  ? (cols / 32) * 34
+              : out_type == core::GgmlType::kF32 ? cols * sizeof(float)
+                                                 : cols * sizeof(std::uint16_t);
+          const std::size_t size = rows * row_bytes;
+          void* ptr = nullptr;
+          if (hipMalloc(&ptr, size + kTailMargin) != hipSuccess) {
+            std::fprintf(stderr, "NPU: stacked part allocation failed\n");
+            return d;
           }
-          npu_encode(l.ssm_in, i * npu.n(), npu.n(), id);
-          ids.push_back(id);
-        }
-        if (hipDeviceSynchronize() != hipSuccess) {
-          ids.clear();
-        }
-        for (int id : ids) {
-          npu.FinalizeWeights(id);
-        }
-        if (ids.size() == slices) {
-          l.npu_ssm_all = std::move(ids);
-          ++whole_ssm_layers;
-        }
-      }
-      std::uint32_t whole_qkv_layers = 0;
-      for (auto& l : m->layers_) {
-        if (l.linear || l.attn_qkv.data == nullptr ||
-            !npu_stageable(l.attn_qkv) || l.attn_qkv.cols != npu.k() ||
-            l.attn_qkv.rows % npu.n() != 0 ||
-            l.attn_qkv.rows / npu.n() > kMaxWholeSlices) {
-          continue;
-        }
-        const std::uint32_t slices = l.attn_qkv.rows / npu.n();
-        std::vector<int> ids;
-        for (std::uint32_t i = 0; i < slices; ++i) {
-          const int id = npu.NewBuffer(npu.BBytes(), &npu_error);
-          if (id < 0) {
-            break;
+          self.allocations_.push_back(ptr);
+          self.bytes_ += size + kTailMargin;
+          std::size_t offset = 0;
+          for (const auto* part : parts) {
+            const std::size_t part_rows_bytes =
+                std::size_t{part->rows} *
+                (part->type == core::GgmlType::kQ8_0  ? (cols / 32) * 34
+                 : part->type == core::GgmlType::kF32 ? cols * sizeof(float)
+                                                      : cols * sizeof(std::uint16_t));
+            if (part->type == out_type) {
+              if (hipMemcpy(static_cast<std::uint8_t*>(ptr) + offset,
+                            part->data, part_rows_bytes,
+                            hipMemcpyDeviceToDevice) != hipSuccess) {
+                std::fprintf(stderr, "NPU: stacked part copy failed\n");
+                return d;
+              }
+            } else {
+              const int mode = part->type == core::GgmlType::kQ8_0   ? 0
+                               : part->type == core::GgmlType::kBF16 ? 1
+                               : part->type == core::GgmlType::kF16  ? 2
+                                                                     : 3;
+              ConvertRowsTo(part->data,
+                            static_cast<std::uint8_t*>(ptr) + offset,
+                            static_cast<std::uint32_t>(cols), part->rows, mode,
+                            out_type == core::GgmlType::kF32, nullptr);
+              if (hipStreamSynchronize(nullptr) != hipSuccess) {
+                std::fprintf(stderr, "NPU: stacked part copy failed\n");
+                return d;
+              }
+            }
+            offset += std::size_t{part->rows} * row_bytes;
           }
-          npu_encode(l.attn_qkv, i * npu.n(), npu.n(), id);
-          ids.push_back(id);
-        }
-        if (hipDeviceSynchronize() != hipSuccess) {
-          ids.clear();
-        }
-        for (int id : ids) {
-          npu.FinalizeWeights(id);
-        }
-        if (ids.size() == slices) {
-          l.npu_qkv_all = std::move(ids);
-          ++whole_qkv_layers;
-        }
-      }
-      if (whole_ssm_layers != 0 || whole_qkv_layers != 0) {
-        std::fprintf(stderr,
-                     "NPU: whole ssm_in of %u layers, whole attn_qkv of %u "
-                     "layers\n",
-                     whole_ssm_layers, whole_qkv_layers);
-      }
-      whole_layers = whole_ssm_layers + whole_qkv_layers;
+          (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0,
+                               kTailMargin, nullptr);
+          d.data = ptr;
+          d.type = out_type;
+          d.cols = static_cast<std::uint32_t>(cols);
+          d.rows = static_cast<std::uint32_t>(rows);
+          d.f16_projection = out_type == core::GgmlType::kF16;
+          if (out_type == core::GgmlType::kQ8_0) {
+            self.max_q8_cols_ = std::max<std::size_t>(self.max_q8_cols_, d.cols);
+          } else {
+            self.max_half_cols_ =
+                std::max<std::size_t>(self.max_half_cols_, d.cols);
+          }
+          return d;
+        };
+    for (auto& l : self.layers_) {
+      if (l.linear && l.ssm_in.empty())
+        l.ssm_in = stack_parts({&l.ssm_qkv, &l.ssm_gate});
+      if (!l.linear && l.attn_qkv.empty())
+        l.attn_qkv = stack_parts({&l.attn_q, &l.attn_k, &l.attn_v});
     }
-    // Shared-expert NPU staging measured no prefill gain on UD-Q4_K_XL
-    // (+0.2% alone) at a clear validate-prefill divergence cost, so it is
-    // opt-in (GUFO_NPU_SHEXP=1) only, like the z staging above.
-    const char* shexp_env = std::getenv("GUFO_NPU_SHEXP");
-    const bool shexp_enabled = shexp_env != nullptr && shexp_env[0] != '\0' &&
-                               shexp_env[0] != '0';
-    std::uint32_t shexp_layers = 0;
-    for (auto& l : m->layers_) {
-      if (!shexp_enabled ||
-          l.shexp_gate.data == nullptr || l.shexp_up.data == nullptr ||
-          l.shexp_gate.type != core::GgmlType::kQ8_0 ||
-          l.shexp_up.type != core::GgmlType::kQ8_0 ||
-          l.shexp_gate.cols != npu.k() || l.shexp_up.cols != npu.k() ||
-          l.shexp_gate.rows != l.shexp_up.rows || l.shexp_gate.rows > npu.n()) {
+  }
+  // Stage the shared-expert gate/up weights on the NPU (single-bank slice
+  // mode; ported from gufo-npu-ref). GUFO_NPU_SHEXP=0 keeps them on GPU.
+  auto& npu = *early_npu;
+  // Stage the Z projection (the value-dim rows of ssm_in) on the NPU: the
+  // GPU computes the QKV rows, the NPU computes the Z rows and decodes them
+  // into qkvz. kSlices = SsmValueDim / npu.n() stages exactly the Z region,
+  // so the conv boundary reads GPU-produced QKV rows only (no conv tail).
+  // Ported from gufo-npu-ref; GUFO_NPU_Z=0 keeps the Z projection on GPU.
+  // Q8_0 tensors encode through NpuEncodeWeights; BF16-sourced tensors
+  // (uploaded widened to F16) through its F16 counterpart.
+  auto npu_stageable = [](const DeviceTensor& t) {
+    return t.type == core::GgmlType::kQ8_0 ||
+           t.type == core::GgmlType::kF32 ||
+           t.type == core::GgmlType::kBF16 ||
+           (t.type == core::GgmlType::kF16 && t.f16_projection);
+  };
+  auto npu_encode = [&](const DeviceTensor& t, std::uint32_t row0,
+                        std::uint32_t cols, int dst_id) {
+    if (t.type == core::GgmlType::kQ8_0) {
+      NpuEncodeWeights(t.data, t.cols, row0, cols, npu.k(), 0, npu.k(),
+                       npu.Device(dst_id), nullptr);
+    } else if (t.type == core::GgmlType::kF32) {
+      NpuEncodeWeightsF32(t.data, t.cols, row0, cols, npu.k(), 0, npu.k(),
+                          npu.Device(dst_id), nullptr);
+    } else if (t.type == core::GgmlType::kBF16) {
+      NpuEncodeWeightsBf16(t.data, t.cols, row0, cols, npu.k(), 0, npu.k(),
+                           npu.Device(dst_id), nullptr);
+    } else {
+      NpuEncodeWeightsF16(t.data, t.cols, row0, cols, npu.k(), 0, npu.k(),
+                          npu.Device(dst_id), nullptr);
+    }
+  };
+  // Z-projection NPU staging re-encodes stored weights into F16/BF16
+  // tiles; measured on UD-Q4_K_XL it raised validate-prefill RMSE by
+  // ~15% and slowed pp2048, so it is opt-in (GUFO_NPU_Z=1) only.
+  const char* z_env = std::getenv("GUFO_NPU_Z");
+  const std::uint32_t z_rows =
+      (z_env != nullptr && z_env[0] != '\0' && z_env[0] != '0')
+          ? MixerHeads::All(config_).SsmValueDim()
+          : 0;
+  const std::uint32_t k_z_slices =
+      (npu.n() != 0 && z_rows != 0 && z_rows % npu.n() == 0)
+          ? z_rows / npu.n()
+          : 0;
+  std::uint32_t z_layers = 0;
+  if (k_z_slices != 0) {
+    const std::uint32_t z_stride =
+        MixerHeads::All(config_).SsmConvChannels() + z_rows;
+    for (auto& l : self.layers_) {
+      if (l.ssm_in.data == nullptr || !npu_stageable(l.ssm_in) ||
+          l.ssm_in.cols != npu.k() || l.ssm_in.rows != z_stride) {
         continue;
       }
+      const std::uint32_t k_z_row0 = l.ssm_in.rows - k_z_slices * npu.n();
       std::vector<int> ids;
-      for (const DeviceTensor* w : {&l.shexp_gate, &l.shexp_up}) {
+      for (std::uint32_t i = 0; i < k_z_slices; ++i) {
         const int id = npu.NewBuffer(npu.BBytes(), &npu_error);
         if (id < 0) {
           break;
         }
-        NpuEncodeWeights(w->data, w->cols, 0, w->rows, npu.k(), 0, npu.k(),
-                         npu.Device(id), nullptr);
+        npu_encode(l.ssm_in, k_z_row0 + i * npu.n(), npu.n(), id);
         ids.push_back(id);
       }
       if (hipDeviceSynchronize() != hipSuccess) {
@@ -1736,20 +1708,143 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
       for (int id : ids) {
         npu.FinalizeWeights(id);
       }
-      if (ids.size() == 2) {
-        l.npu_shexp = std::move(ids);
-        ++shexp_layers;
+      if (ids.size() == k_z_slices) {
+        l.npu_z = std::move(ids);
+        ++z_layers;
       }
     }
-    if (shexp_layers != 0) {
-      std::fprintf(stderr, "NPU: shared expert of %u layers\n", shexp_layers);
+  }
+  if (z_layers != 0) {
+    std::fprintf(stderr, "NPU: z projection of %u layers\n", z_layers);
+  }
+  // Whole-projection staging (ported from gufo-npu-ref): every 1024-row
+  // slice of ssm_in (linear layers) and attn_qkv (attention layers), for
+  // the GUFO_NPU_WHOLE=1 whole-projection path. C buffers are allocated
+  // 12 per group, so at most 12 slices stage (Qwen4: 12 and 9).
+  // Layers whose whole projection staged. The NPU object must survive for
+  // GUFO_NPU_WHOLE even when neither the z nor the shared-expert path
+  // staged anything: the whole/two-bank routes run through model.npu().
+  std::uint32_t whole_layers = 0;
+  const char* whole_env = std::getenv("GUFO_NPU_WHOLE");
+  const char* npu_dir = std::getenv("GUFO_NPU_DIR");
+  const bool whole_enabled =
+      whole_env != nullptr
+          ? whole_env[0] != '\0' && whole_env[0] != '0'
+          : npu_dir != nullptr && npu_dir[0] != '\0';
+  if (whole_enabled && npu.n() != 0) {
+    constexpr std::uint32_t kMaxWholeSlices = 12;
+    std::uint32_t whole_ssm_layers = 0;
+    for (auto& l : self.layers_) {
+      if (!l.linear || l.ssm_in.data == nullptr || !npu_stageable(l.ssm_in) ||
+          l.ssm_in.cols != npu.k() || l.ssm_in.rows % npu.n() != 0 ||
+          l.ssm_in.rows / npu.n() > kMaxWholeSlices) {
+        continue;
+      }
+      const std::uint32_t slices = l.ssm_in.rows / npu.n();
+      std::vector<int> ids;
+      for (std::uint32_t i = 0; i < slices; ++i) {
+        const int id = npu.NewBuffer(npu.BBytes(), &npu_error);
+        if (id < 0) {
+          break;
+        }
+        npu_encode(l.ssm_in, i * npu.n(), npu.n(), id);
+        ids.push_back(id);
+      }
+      if (hipDeviceSynchronize() != hipSuccess) {
+        ids.clear();
+      }
+      for (int id : ids) {
+        npu.FinalizeWeights(id);
+      }
+      if (ids.size() == slices) {
+        l.npu_ssm_all = std::move(ids);
+        ++whole_ssm_layers;
+      }
     }
-    if (z_layers != 0 || shexp_layers != 0 || whole_layers != 0) {
-      m->npu_ = std::move(early_npu);
+    std::uint32_t whole_qkv_layers = 0;
+    for (auto& l : self.layers_) {
+      if (l.linear || l.attn_qkv.data == nullptr ||
+          !npu_stageable(l.attn_qkv) || l.attn_qkv.cols != npu.k() ||
+          l.attn_qkv.rows % npu.n() != 0 ||
+          l.attn_qkv.rows / npu.n() > kMaxWholeSlices) {
+        continue;
+      }
+      const std::uint32_t slices = l.attn_qkv.rows / npu.n();
+      std::vector<int> ids;
+      for (std::uint32_t i = 0; i < slices; ++i) {
+        const int id = npu.NewBuffer(npu.BBytes(), &npu_error);
+        if (id < 0) {
+          break;
+        }
+        npu_encode(l.attn_qkv, i * npu.n(), npu.n(), id);
+        ids.push_back(id);
+      }
+      if (hipDeviceSynchronize() != hipSuccess) {
+        ids.clear();
+      }
+      for (int id : ids) {
+        npu.FinalizeWeights(id);
+      }
+      if (ids.size() == slices) {
+        l.npu_qkv_all = std::move(ids);
+        ++whole_qkv_layers;
+      }
+    }
+    if (whole_ssm_layers != 0 || whole_qkv_layers != 0) {
+      std::fprintf(stderr,
+                   "NPU: whole ssm_in of %u layers, whole attn_qkv of %u "
+                   "layers\n",
+                   whole_ssm_layers, whole_qkv_layers);
+    }
+    whole_layers = whole_ssm_layers + whole_qkv_layers;
+  }
+  // Shared-expert NPU staging measured no prefill gain on UD-Q4_K_XL
+  // (+0.2% alone) at a clear validate-prefill divergence cost, so it is
+  // opt-in (GUFO_NPU_SHEXP=1) only, like the z staging above.
+  const char* shexp_env = std::getenv("GUFO_NPU_SHEXP");
+  const bool shexp_enabled = shexp_env != nullptr && shexp_env[0] != '\0' &&
+                             shexp_env[0] != '0';
+  std::uint32_t shexp_layers = 0;
+  for (auto& l : self.layers_) {
+    if (!shexp_enabled ||
+        l.shexp_gate.data == nullptr || l.shexp_up.data == nullptr ||
+        l.shexp_gate.type != core::GgmlType::kQ8_0 ||
+        l.shexp_up.type != core::GgmlType::kQ8_0 ||
+        l.shexp_gate.cols != npu.k() || l.shexp_up.cols != npu.k() ||
+        l.shexp_gate.rows != l.shexp_up.rows || l.shexp_gate.rows > npu.n()) {
+      continue;
+    }
+    std::vector<int> ids;
+    for (const DeviceTensor* w : {&l.shexp_gate, &l.shexp_up}) {
+      const int id = npu.NewBuffer(npu.BBytes(), &npu_error);
+      if (id < 0) {
+        break;
+      }
+      NpuEncodeWeights(w->data, w->cols, 0, w->rows, npu.k(), 0, npu.k(),
+                       npu.Device(id), nullptr);
+      ids.push_back(id);
+    }
+    if (hipDeviceSynchronize() != hipSuccess) {
+      ids.clear();
+    }
+    for (int id : ids) {
+      npu.FinalizeWeights(id);
+    }
+    if (ids.size() == 2) {
+      l.npu_shexp = std::move(ids);
+      ++shexp_layers;
     }
   }
-#endif
-  return m;
+  if (shexp_layers != 0) {
+    std::fprintf(stderr, "NPU: shared expert of %u layers\n", shexp_layers);
+  }
+  if (z_layers != 0 || shexp_layers != 0 || whole_layers != 0) {
+    npu_ = std::move(early_npu);
+  }
+  return npu_ != nullptr;
 }
+#else
+bool DeviceModel::EnsureNpuStaged() const { return false; }
+#endif
 
 }  // namespace gufo::models::qwen4exp::rocm
