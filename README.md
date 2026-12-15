@@ -47,11 +47,16 @@ UD-Q4 variant: swap `-m` to `/home/mo/ai/chameleon/chameleon-ud/chameleon-ud-Q4.
 | Coding xhigh/8k (204 req) | **193.0 t/s** | 183.8 t/s | 1,532 t/s | 88.4% |
 | LCB-25 xhigh/32k (25 req) | **176.0 t/s** | 153.1 t/s | 2,222 t/s | 86.2% |
 
-### Quality (coding)
+### Coding quality (temp 0)
 
-- **HumanEval:** 160/164 pass (vs 158/164 stock)
-- **LiveCodeBench-25 xhigh/32k temp0:** 13/25 (tie with stock)
-- **LCB-25 low/8k temp0:** 11/25 (tie, but Chameleon uses 72k reasoning tokens vs 94k stock)
+| Benchmark | Chameleon GSQ | Stock Swift GSQ | Notes |
+|---|---:|---:|---|
+| **HumanEval** | **160/164** | 158/164 | +2 pass |
+| **LCB-25 xhigh/32k** | 13/25 | 13/25 | Tie; Chameleon wall 2,078s vs 2,212s |
+| **LCB-25 low/8k** | 11/25 | 11/25 | Tie; Chameleon 72k reasoning vs 94k stock |
+| **Frontier xhigh** | 19/19 | 18/19 script (19/19 effective) | Chameleon +1 |
+
+**Best results:** HumanEval 160/164, Frontier 19/19. LCB ties at equal scores with lower reasoning-token cost and faster wall time.
 
 Full tables: [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md) · Raw logs: HF repo `results/`
 
