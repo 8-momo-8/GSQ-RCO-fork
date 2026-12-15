@@ -164,7 +164,14 @@ __device__ __forceinline__ float Bf16ToF32(std::uint16_t h) {
   return __uint_as_float(static_cast<std::uint32_t>(h) << 16);
 }
 
-/// Reads element i of a Q8_0 / F32 / BF16 / F16 row.
+/// IQ4_NL codebook (mirrors ggml_dequant.hpp's kValuesIq4Nl).
+__device__ __forceinline__ constexpr float Iq4NlCodebook(int code) {
+  constexpr int8_t kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                  1,   13,   25,  38,  53,  69,  89,  113};
+  return static_cast<float>(kValues[code & 15]);
+}
+
+/// Reads element i of a Q8_0 / F32 / BF16 / F16 / IQ4_NL row.
 __device__ __forceinline__ float RowElement(const void* row, WeightType type,
                                             std::uint32_t i) {
   switch (type) {
@@ -181,6 +188,16 @@ __device__ __forceinline__ float RowElement(const void* row, WeightType type,
           static_cast<const void*>(blk + 2))[i % 32];
       return __half2float(d) * static_cast<float>(q);
     }
+    case WeightType::kIQ4_NL: {
+      // block_iq4_nl: fp16 scale + 16 packed nibble bytes (32 values);
+      // low nibbles are elements 0..15, high nibbles 16..31.
+      const auto* blk = static_cast<const std::uint8_t*>(row) + (i / 32) * 18;
+      const __half d = *reinterpret_cast<const __half*>(blk);
+      const uint32_t within = i % 32;
+      const uint8_t packed = blk[2 + (within % 16)];
+      const int code = within >= 16 ? (packed >> 4) : (packed & 0x0F);
+      return __half2float(d) * Iq4NlCodebook(code);
+    }
   }
   return 0.0f;
 }
@@ -195,6 +212,8 @@ __device__ __forceinline__ std::size_t RowBytes(WeightType type,
       return static_cast<std::size_t>(k) * 2;
     case WeightType::kQ8_0:
       return static_cast<std::size_t>(k / 32) * 34;
+    case WeightType::kIQ4_NL:
+      return static_cast<std::size_t>(k / 32) * 18;
   }
   return 0;
 }

@@ -47,7 +47,10 @@ bool AnyActive(std::span<const Item> items) {
   return active;
 }
 
-WeightType EmbeddingType(core::GgmlType type) {
+/// The SmallGemm/embedding row formats (also used for router rows);
+/// nullopt for tensors those kernels cannot read (IQ types etc.), whose
+/// callers fall back to the quantized-vector route instead of throwing.
+std::optional<WeightType> EmbeddingType(core::GgmlType type) {
   switch (type) {
     case core::GgmlType::kBF16:
       return WeightType::kBF16;
@@ -57,8 +60,10 @@ WeightType EmbeddingType(core::GgmlType type) {
       return WeightType::kQ8_0;
     case core::GgmlType::kF32:
       return WeightType::kF32;
+    case core::GgmlType::kIQ4_NL:
+      return WeightType::kIQ4_NL;
     default:
-      throw std::logic_error("unsupported qwen4exp embedding format");
+      return std::nullopt;
   }
 }
 
@@ -358,9 +363,13 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                               hipMemcpyHostToDevice, stream_),
                error))
       return false;
-    EmbedTokens(model_->token_embd().data,
-                EmbeddingType(model_->token_embd().type), base.tokens,
-                base.mtp_embd, rows, c.hidden_size, 1, stream_);
+    {
+      const auto embd_type = EmbeddingType(model_->token_embd().type);
+      if (!embd_type)
+        return Fail(error, "unsupported qwen4exp embedding format");
+      EmbedTokens(model_->token_embd().data, *embd_type, base.tokens,
+                  base.mtp_embd, rows, c.hidden_size, 1, stream_);
+    }
     RmsNormRows(base.mtp_embd, l.nextn_enorm.f32(), base.mtp_embd, rows,
                 c.hidden_size, 1, c.rms_eps, stream_);
     for (std::size_t i = 0; i < items.size(); ++i) {
@@ -837,11 +846,25 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
     }
     // The whole-pass route where it takes the shape: each row as its own
     // 1-8 row call computes it, and the small projections in fuller blocks.
-    if (!SmallGemmWholeRows(w.data, EmbeddingType(w.type), x, out, rows, w.rows,
-                            w.cols, stream_))
-      SmallGemm(w.data, EmbeddingType(w.type), x, out, rows, w.rows, w.cols,
-                stream_);
-    return true;
+    // IQ-typed dense rows (GSQ) have no SmallGemm route and must not reach
+    // the Q8_0 project path below: run them in decode-row chunks through
+    // Dense(), whose per-type kernels read them natively.
+    if (!EmbeddingType(w.type)) {
+      for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
+        if (!Dense(w, x + std::size_t{r} * w.cols,
+                   out + std::size_t{r} * w.rows,
+                   std::min(kDecodeRows, rows - r), error))
+          return false;
+      }
+      return true;
+    }
+    {
+      const auto wt = *EmbeddingType(w.type);
+      if (!SmallGemmWholeRows(w.data, wt, x, out, rows, w.rows, w.cols,
+                              stream_))
+        SmallGemm(w.data, wt, x, out, rows, w.rows, w.cols, stream_);
+      return true;
+    }
   }
   // More rows than the scratch quantizes at once: project them in chunks
   // that fit. Rows are independent, so the result is unchanged.
@@ -960,7 +983,7 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
       (l.router.type == core::GgmlType::kF32 ||
        l.router.type == core::GgmlType::kF16 ||
        l.router.type == core::GgmlType::kBF16) &&
-      RouterBatch(l.router.data, EmbeddingType(l.router.type), x, base.router,
+      RouterBatch(l.router.data, *EmbeddingType(l.router.type), x, base.router,
                   base.ids, base.weights, rows, l.router.rows, l.router.cols,
                   c.num_experts, c.num_experts_used, router_batch_state_,
                   route_groups_, route_order_, stream_);
@@ -1515,9 +1538,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                error)) {
       return false;
     }
-    EmbedTokens(model_->token_embd().data,
-                EmbeddingType(model_->token_embd().type), base.tokens, base.res,
-                rows, c.hidden_size, c.hc_count, stream_);
+    {
+      const auto embd_type = EmbeddingType(model_->token_embd().type);
+      if (!embd_type)
+        return Fail(error, "unsupported qwen4exp embedding format");
+      EmbedTokens(model_->token_embd().data, *embd_type, base.tokens, base.res,
+                  rows, c.hidden_size, c.hc_count, stream_);
+    }
     for (std::size_t i = 0; i < items.size(); ++i) {
       items[i].session->vision_input_.Inject(
           base.res + std::size_t{offsets[i]} * c.HcDim(),
