@@ -150,3 +150,31 @@ re-runs reproduce the Gufo rows' ranking (fork ≈ upstream within
 - **Single-user decode:** mtp (bench) / pack (API code) / auto.
 - **GSQ:** pack only (mtp serving broken).
 - **Loom/Ciru:** fastest per-token decode; use for single-user work.
+
+## 9. Update 2026-12-15: 32k prefill, backends at depth, think-on agents
+
+Single-pass prefill at 32,768 tokens (bench, UD, clang 23):
+GPU-only **3835 tok/s**, NPU two-bank **3969-3984 tok/s** (two-bank
+engages per Forward call ≥4096 tok; ≥8192 for bank overlap — bench
+depth-fill in <4096 chunks does not engage it, and decode never
+uses the NPU).
+
+Backends at 32k depth (`bench -p 2048 -n 256 -d 32768`, GPU-only):
+
+| Backend | pp2048 @d32768 | tg256 @d32768 |
+|---|--:|--:|
+| mtp | 3213 | **161.3** (re-measured 156.83–161.5 across runs) |
+| pack | 3337 | 157.5 |
+| auto | 3174 | 154.1 (picked pack path) |
+
+Agent runs with thinking on (xhigh): fork x4 hard tasks generated
+105,655 tokens (58 ok requests, median decode 59.5/req shared,
+draft acc 70.6%) but hit `invalid qwen4exp continuation frontier`
+at ~85k context under auto backend switching — fixed in
+`05bd5b1a`/`ac3e187c` (feed predictor after DFlash2 rounds; clamp
+draft frontier to kept hidden rows on catch-up). Verified: long
+sampled/greedy 4096-token generations and multi-turn follow-ups to
+89k context complete with zero frontier errors; bench hashes and
+speeds unchanged. Loom single think-off: decode median 157.2
+(vs 149.0 think-on), 9832 tokens in 71s. Loom x4 at `-j 4` requires
+`-c 262144` (full 1M rows exhaust the pool at load).
