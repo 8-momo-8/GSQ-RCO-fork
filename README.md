@@ -52,16 +52,16 @@ export GUFO_NPU_DIR=$PWD/../tools/npu
 
 Download model files from the HF repo link above. UD-Q4 variant: swap `-m` to `chameleon-ud-Q4.gguf`, `--mmproj` to `mmproj-F16.gguf`, and `--served-model-name` to `CHAM-UD`.
 
-## Measured performance (temp 0, Strix Halo)
+## Measured performance (temp 0, Strix Halo, re-measured 2026-12-15)
 
 ### Speed vs stock Swift GSQ
 
 | Metric | Chameleon GSQ (NPU+GPU) | GPU-only | Stock Swift GSQ | Δ |
 |---|---:|---:|---:|---:|
-| **Prefill pp8192** | 3,696 t/s | — | 3,576 t/s | **+3.3%** |
-| **Prefill pp2048 @ 32k depth** | 3,075 t/s | **3,030 t/s** | 3,038 t/s | +1.2% |
-| **Decode tg128** | 88–90 t/s | — | 76–91 t/s | ±15% variance |
-| **Decode tg256 @ 32k** | **173.4 t/s** | **191.3 t/s** | 171.2 t/s | **+1.3%** |
+| **Prefill pp8192** | 3,715 t/s | — | 3,576 t/s | **+3.9%** |
+| **Prefill pp2048 @ 32k depth** | 3,084 t/s | **3,030 t/s** | 3,038 t/s | +1.5% |
+| **Decode tg128** | 86–90 t/s | — | 76–91 t/s | ±15% variance |
+| **Decode tg256 @ 32k** | **180.0 t/s** | **191.3 t/s** | 171.2 t/s | **+5.1%** |
 | **Draft acceptance @ 32k** | 94.3% | **98.7%** | 94.3% | tie / +4.4% |
 
 ### Live serve medians (per-request from logs)
