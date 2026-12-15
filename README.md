@@ -6,14 +6,19 @@ upstream are listed here. License: MIT.
 
 ## Fork additions
 
-- **NPU two-bank prefill** (Qwen4 GGUF): whole-projection XDNA offload,
-  two 4096-token banks in lock-step. `GUFO_NPU_DIR=tools/npu`, prompts
-  ≥4096 tokens. Measured +5–6% prefill at 8192. Programs in
-  `tools/npu/runtime_mk/`. Z/shexp staging opt-in, no measured gain.
+- **NPU prefill offload** (Qwen4 GGUF): whole-projection XDNA offload
+  by default (`GUFO_NPU_DIR=tools/npu`, chunks ≥4096 tokens); two-bank
+  lock-step prefill is opt-in (`GUFO_TWO_BANK=1`, ≥8192 tokens). The
+  device opens lazily at the first qualifying chunk, so decode-only
+  sessions never open it (eager open + part stacking cost ~20–27%
+  in-process decode). Programs in `tools/npu/runtime_mk/`.
+  Z/shexp staging opt-in, no measured gain.
 - **`--speculative auto`**: MTP + DFlash2 attached together, per-request
   selection by committed tok/s EMA (sampled requests stay on DFlash2).
 - **DF2P `.pack` DFlash2 drafter**: pack reader + Q4_0 GEMV.
-- **GSQ-RCO IQ3_XXS / IQ4_XS** expert support in the Qwen4 engine.
+- **GSQ-RCO IQ3_XXS / IQ3_S / IQ4_XS** expert support in the Qwen4
+  engine, including IQ4_NL row decode so GSQ MTP runs instead of
+  failing on the embedding format.
 - **Loom tweaks** (provider is upstream): `GUFO_LOOM_PRESET` env
   selection, pack-drafter content-hash fingerprinting, per-request
   candidate copies; `tools/loom/xdna.py` XDNA census tooling.
@@ -66,8 +71,15 @@ GUFO_LOOM_PRESET=vision-dflash-1m-c8 ./build/release/gufo serve llm \
 
 UD-Q4_K_XL, `gufo bench -p 2048 -n 128 -d 0`: AR 61.5 tok/s decode,
 mtp **87.4**, `.pack` 83.8 (64% accept), auto 85.2. Prefill pp32768: 3835 GPU-only → **3984 tok/s** with NPU two-bank. Prefill pp8192:
-3789 GPU-only → **3966–4018** with NPU two-bank. Validate-2048:
-RMSE 0.5697, cosine 0.989383.
+3789 GPU-only → 3857 whole-projection → **3966–4066** with NPU
+two-bank. Validate-2048: RMSE 0.5697, cosine 0.989383.
+
+GSQ Swift IQ3_S (53.62 GiB, same bench): prefill pp8192 3466 tok/s
+whole-NPU (**3749** two-bank), pp32768 3412 (**3672** two-bank);
+fresh decode tg128 mtp **102.4**, pack 91.9, auto 96.0. At 32k
+depth (`-p 2048 -n 256 -d 32768`, prompt lookup active): pack
+**177.5** tok/s GPU-only, 172.9 with two-bank, 160.9 with the
+whole-projection default (lookup 152–176 accepted across runs).
 
 Official serving bench (`tools/gufo/serving_bench.py`, c4, 38k prompt):
 fork auto aggregate **3116 tok/s** (prefill med 3302, decode med 102.4),
@@ -89,7 +101,12 @@ Full tables and methods: `DETAILED-BENCHMARKS.md` in
 
 ## Known issues
 
-- GSQ + `--speculative mtp` serving: HTTP 500 (use `.pack`).
+- Two-bank prefill rounding can flip near-tie greedy tokens vs the
+  GPU-only path, and on repetitive corpora that paraphrase can lose
+  prompt-lookup hits (UD pack @32k tg 157 → 110 in one run). That is
+  why two-bank is opt-in; whole-projection measured bit-identical to
+  GPU-only on the same workload. Run without `GUFO_NPU_DIR` for
+  exact GPU-only parity.
 - Greedy speculative output can differ from AR at near-tie tokens on
   wide verify paths (pre-existing; verification stays exact).
 - Loom UD package fails kernel compilation on the bundled runtime;
