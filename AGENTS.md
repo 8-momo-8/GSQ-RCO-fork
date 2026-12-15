@@ -100,6 +100,13 @@ For reported coding-agent loops, also replay the affected workflow with
 Retain numerical quality tests and the standard speed benchmark. Keep these
 tests in `tests/functional/`, outside hosted model CI; avoid full sweeps.
 
+## Parallel tool calls
+
+When operations are independent, emit them as parallel tool calls in a
+single turn — one call per file or operation. Never combine independent
+operations into one shell command (for example, `ls` on four files in a
+single command) when separate calls would do.
+
 ## Profiling and kernels
 
 Apply [.agents/skills/optimize-kernel/SKILL.md](.agents/skills/optimize-kernel/SKILL.md).
