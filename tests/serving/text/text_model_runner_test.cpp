@@ -1530,10 +1530,11 @@ void TestProviderToolDialectSelection() {
     Expect(!accepts(grammar, call) && !accepts(grammar, "See " + call),
            "a request without calls bans the dialect's call marker");
   }
-  // A repeating tool-call cycle in the history bans calls for this request
-  // even though tools are declared, so the model summarizes instead of
-  // continuing the cycle indefinitely; one pass of the same calls still
-  // constrains calls normally.
+  // A repeating tool-call cycle in the history first appends a reminder
+  // (the model may continue with a different step; calls stay allowed),
+  // and bans calls for this request only when the cycle repeats despite an
+  // earlier reminder, so the model summarizes instead of continuing the
+  // cycle indefinitely. One pass of the same calls is untouched.
   for (const bool cycle : {true, false}) {
     ChatRequest request;
     request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
@@ -1564,9 +1565,29 @@ void TestProviderToolDialectSelection() {
     Expect(constrained && sampling.constraint,
            "a tool history constrains the request");
     const auto& grammar = *sampling.constraint->grammar;
-    Expect(accepts(grammar, call) != cycle && accepts(grammar, "Plain answer."),
-           cycle ? "a repeating tool-call cycle bans the call marker"
-                 : "one pass of calls keeps the call marker");
+    Expect(accepts(grammar, call) && accepts(grammar, "Plain answer."),
+           "a first repeating cycle still allows calls");
+    Expect(constrained->messages.size() ==
+                   request.messages.size() + (cycle ? 1 : 0) &&
+               (!cycle || constrained->messages.back().content.find(
+                              "are repeating in a cycle") != std::string::npos),
+           cycle ? "a repeating cycle appends the loop reminder"
+                 : "one pass of calls adds no reminder");
+    if (cycle) {
+      // The same cycle again, now with the reminder already in the history:
+      // calls are banned for this request.
+      request.messages.push_back(constrained->messages.back());
+      gufo::sampling::SamplingConfig banned_sampling;
+      std::optional<Constraint::ToolFormat> banned_format;
+      const auto banned = gufo::server::ConstrainChatRequest(
+          request, runner, &banned_sampling, &banned_format);
+      Expect(banned && banned_sampling.constraint,
+             "a cycle after the reminder still constrains the request");
+      const auto& banned_grammar = *banned_sampling.constraint->grammar;
+      Expect(accepts(banned_grammar, "Plain answer.") &&
+                 !accepts(banned_grammar, call),
+             "a cycle after the reminder bans the call marker");
+    }
   }
   // ToolGrammarSyntax and ReasoningGrammarMarkers select the grammar's
   // spelling; parsing keeps the published dialect.

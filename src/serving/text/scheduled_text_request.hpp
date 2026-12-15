@@ -153,6 +153,9 @@ struct ScheduledRequest {
   bool preview_stops{false};
   std::size_t generated_output_bytes{0};
   StopSequenceFilter stop_filter;
+  // Set when the generated tokens end in a repeating cycle (see
+  // PublishSelection); CompleteIfStopped finishes the request for it.
+  bool repetition_stopped{false};
   LogprobDecoder logprob_decoder;
 
   std::mutex output_mutex;

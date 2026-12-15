@@ -918,6 +918,11 @@ struct TextGenerationScheduler::Impl {
         CompleteCancelled(request);
         return true;
       }
+      if (request->repetition_stopped) {
+        CompleteSuccess(request,
+                        TextGenerationBackend::FinishReason::kStopSequence);
+        return true;
+      }
       return false;
     } catch (...) {
       CompleteFailure(request, std::current_exception());
@@ -1758,6 +1763,43 @@ struct TextGenerationScheduler::Impl {
                                   "logprobs exceed buffered output limit");
   }
 
+  // Exact repeating-cycle detection on the generated token tail (the same
+  // thresholds as the sampler's reasoning-loop guard): true when the tail
+  // ends with at least max(4, ceil(96/p)) consecutive copies of a p-token
+  // block, for some period p in [6, 128]. The 2-point prefilter keeps the
+  // amortized cost near O(max period) per token.
+  bool RepeatedGenerationCycle(
+      const std::shared_ptr<ScheduledRequest>& request) const {
+    constexpr std::size_t kMinPeriod = 6;
+    constexpr std::size_t kMaxPeriod = 128;
+    constexpr std::size_t kMinRepeats = 4;
+    constexpr std::size_t kMinTotal = 96;
+    const auto& tokens = request->result.tokens;
+    const std::size_t n = tokens.size();
+    if (n < kMinTotal)
+      return false;
+    const auto tail = std::span(tokens).subspan(n > 1024 ? n - 1024 : 0);
+    const std::size_t m = tail.size();
+    const auto last = tail[m - 1];
+    const std::size_t max_period = std::min(kMaxPeriod, m / kMinRepeats);
+    for (std::size_t period = kMinPeriod; period <= max_period; ++period) {
+      if (tail[m - 1 - period] != last || tail[m - 1 - 2 * period] != last)
+        continue;
+      const std::size_t repeats =
+          std::max(kMinRepeats, (kMinTotal + period - 1) / period);
+      if (m < period * repeats)
+        continue;
+      bool matched = true;
+      for (std::size_t copy = 2; copy <= repeats && matched; ++copy)
+        for (std::size_t offset = 0; offset < period; ++offset)
+          if (tail[m - copy * period + offset] != tail[m - period + offset])
+            matched = false;
+      if (matched)
+        return true;
+    }
+    return false;
+  }
+
   [[nodiscard]] bool PublishSelection(
       const std::shared_ptr<ScheduledRequest>& request,
       const TextDecodeSelection& selection) {
@@ -1789,6 +1831,10 @@ struct TextGenerationScheduler::Impl {
     request->generated_output_bytes += selection.piece.size();
     const auto* logprobs = RetainLogprobs(request, selection.logprobs);
     request->result.tokens.push_back(selection.token);
+    if (!request->repetition_stopped && RepeatedGenerationCycle(request)) {
+      request->repetition_stopped = true;
+      request->result.stop_sequence = "(repetition)";
+    }
     if (incremental_text_is_exact) {
       auto& ends = request->result.piece_ends;
       ends.push_back((ends.empty() ? 0 : ends.back()) + selection.piece.size());

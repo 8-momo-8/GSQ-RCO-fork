@@ -34,22 +34,64 @@ struct SelectedToolDialect {
   const ext::ToolDialect* dialect{nullptr};
 };
 
-// A tool loop primed by the history: the calls of the current task segment
-// (after the last user turn; tool results are not user turns) end with an
-// ordered sequence that already ran verbatim, or with the same call three
-// times. Pattern-trained models continue such a cycle indefinitely with
-// empty reasoning, and sampling penalties do not break it: the repeated
-// calls are prompt tokens with logits far above the penalty adjustment.
-// The caller then bans tool calls for this one request, as for a request
-// that allows none, so the model must summarize in text instead.
-bool RepeatingToolCallCycle(const ChatRequest& request) {
+// A loop primed by the history: the tool calls (or assistant texts) of the
+// current task segment (after the last user turn; tool results are not user
+// turns) end with an ordered sequence that already ran verbatim, or with
+// the same call three times. Pattern-trained models continue such a cycle
+// indefinitely with empty reasoning, and sampling penalties do not break
+// it: the repeated calls are prompt tokens with logits far above the
+// penalty adjustment. The caller first appends a reminder (the model may
+// continue with a different step), and bans tool calls for the request
+// only when the cycle repeats despite an earlier reminder.
+inline constexpr std::string_view kLoopReminderMarker =
+    "are repeating in a cycle";
+inline constexpr std::string_view kLoopReminderText =
+    "System note: the responses above are repeating in a cycle and have "
+    "already produced identical results. Do not repeat the same tool call "
+    "or response again: choose a different next step, or summarize the "
+    "results so far and finish.";
+
+bool TrailingCycle(const std::vector<std::string>& sequence,
+                   std::size_t longest) {
+  for (std::size_t length = 2; length <= longest; ++length) {
+    bool repeated = true;
+    for (std::size_t offset = 0; offset < length; ++offset) {
+      if (sequence[sequence.size() - length + offset] !=
+          sequence[sequence.size() - 2 * length + offset]) {
+        repeated = false;
+        break;
+      }
+    }
+    if (repeated)
+      return true;
+  }
+  return false;
+}
+
+std::string_view Trimmed(std::string_view text) {
+  const auto first = text.find_first_not_of(" \t\r\n");
+  if (first == std::string_view::npos)
+    return {};
+  return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+bool RepeatingHistoryCycle(const ChatRequest& request) {
   std::vector<std::string> calls;
+  std::vector<std::string> texts;
   for (std::size_t index = request.messages.size(); index > 0; --index) {
     const auto& message = request.messages[index - 1];
-    if (message.role == tokenization::ChatRole::kUser)
-      break;
+    if (message.role == tokenization::ChatRole::kUser) {
+      // A loop reminder from an earlier request is transparent here: the
+      // segment it follows is still the current task.
+      if (message.content.find(kLoopReminderMarker) == std::string::npos)
+        break;
+      continue;
+    }
     if (message.role != tokenization::ChatRole::kAssistant)
       continue;
+    if (const auto content = Trimmed(message.content);
+        !content.empty() && content.size() >= 20)
+      texts.emplace_back(content);
     for (const auto& call : message.tool_calls) {
       std::string identity = call.name;
       for (const auto& argument : call.arguments) {
@@ -62,25 +104,17 @@ bool RepeatingToolCallCycle(const ChatRequest& request) {
     }
   }
   std::ranges::reverse(calls);
-  if (calls.size() < 3)
-    return false;
-  if (calls[calls.size() - 1] == calls[calls.size() - 2] &&
+  std::ranges::reverse(texts);
+  if (calls.size() >= 3 && calls[calls.size() - 1] == calls[calls.size() - 2] &&
       calls[calls.size() - 2] == calls[calls.size() - 3])
     return true;
-  const std::size_t longest = std::min<std::size_t>(16, calls.size() / 2);
-  for (std::size_t length = 2; length <= longest; ++length) {
-    bool repeated = true;
-    for (std::size_t offset = 0; offset < length; ++offset) {
-      if (calls[calls.size() - length + offset] !=
-          calls[calls.size() - 2 * length + offset]) {
-        repeated = false;
-        break;
-      }
-    }
-    if (repeated)
-      return true;
-  }
-  return false;
+  if (calls.size() >= 4 &&
+      TrailingCycle(calls, std::min<std::size_t>(16, calls.size() / 2)))
+    return true;
+  if (texts.size() >= 2 && texts.back() == texts[texts.size() - 2])
+    return true;
+  return texts.size() >= 4 &&
+         TrailingCycle(texts, std::min<std::size_t>(8, texts.size() / 2));
 }
 
 SelectedToolDialect SelectToolDialect(const std::string& id) {
@@ -130,13 +164,19 @@ std::optional<ChatRequest> ConstrainChatRequest(
   // the history still reaches for a tool, and must answer in text instead
   // (#1232; Open WebUI ends tool loops with tools [] and tool_choice "none").
   // Without calls in the history the marker stays ordinary text (#373).
-  // A repeating tool-call cycle in the history gets the same ban for this
-  // request only: the model must summarize in text, and the ban clears once
-  // its answer breaks the cycle.
+  // A repeating cycle in the history gets a reminder first (the model may
+  // continue with a different step); only a cycle that repeats despite an
+  // earlier reminder gets the call ban for this request, so the model must
+  // summarize in text instead of continuing the cycle indefinitely.
   const bool repeat_cycle =
-      !request.response_format && RepeatingToolCallCycle(request);
+      !request.response_format && RepeatingHistoryCycle(request);
+  const bool reminder_seen =
+      repeat_cycle &&
+      std::ranges::any_of(request.messages, [](const auto& message) {
+        return message.content.find(kLoopReminderMarker) != std::string::npos;
+      });
   const bool forbid_calls =
-      repeat_cycle ||
+      (repeat_cycle && reminder_seen) ||
       (!request.response_format &&
        (request.tools.empty() ||
         request.tool_choice == ChatRequest::ToolChoice::kNone) &&
@@ -175,7 +215,7 @@ std::optional<ChatRequest> ConstrainChatRequest(
                                 : sampling::JsonConstraint::WithoutTools(
                                       *selected.dialect->syntax, end);
   }
-  if (!request.tools.empty() && !repeat_cycle &&
+  if (!request.tools.empty() && !forbid_calls &&
       request.tool_choice != ChatRequest::ToolChoice::kNone) {
     std::vector<sampling::JsonConstraint::Tool> tools;
     const bool required =
@@ -247,6 +287,9 @@ std::optional<ChatRequest> ConstrainChatRequest(
         grammar, reasoning.close, reasoning.open, strict_close,
         strict_close != 0);
   sampling->constraint = runner.BindConstraint(grammar);
+  if (repeat_cycle && !reminder_seen && !forbid_calls)
+    constrained.messages.emplace_back(tokenization::ChatRole::kUser,
+                                      std::string(kLoopReminderText));
   return constrained;
 }
 
