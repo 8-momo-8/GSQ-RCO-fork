@@ -1530,12 +1530,13 @@ void TestProviderToolDialectSelection() {
     Expect(!accepts(grammar, call) && !accepts(grammar, "See " + call),
            "a request without calls bans the dialect's call marker");
   }
-  // A repeating tool-call cycle in the history first appends a reminder
-  // (the model may continue with a different step; calls stay allowed),
-  // and bans calls for this request only when the cycle repeats despite an
-  // earlier reminder, so the model summarizes instead of continuing the
-  // cycle indefinitely. One pass of the same calls is untouched.
-  for (const bool cycle : {true, false}) {
+  // A tool-call cycle in the history appends a reminder once it ran three
+  // times (the model may continue with a different step; calls stay
+  // allowed), and bans calls plus forces reasoning on when it runs a
+  // fourth time, so the model summarizes instead of continuing the cycle
+  // indefinitely. One or two passes are untouched, and so is the same call
+  // with different results (polling): identity includes the result.
+  for (const int passes : {1, 2, 3, 4}) {
     ChatRequest request;
     request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
     request.tool_choice = ChatRequest::ToolChoice::kAuto;
@@ -1543,20 +1544,21 @@ void TestProviderToolDialectSelection() {
         {.name = "record",
          .parameters_json =
              R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})"}};
-    const auto add_call = [&request](const char* id, const char* text) {
+    const auto add_call = [&request](const std::string& id, const char* text,
+                                     const char* result = "ok") {
       auto& assistant = request.messages.emplace_back(
           gufo::tokenization::ChatRole::kAssistant, "");
       assistant.tool_calls.push_back(
           {.id = id,
            .name = "record",
            .arguments = {{.name = "text", .value = text}}});
-      request.messages.emplace_back(gufo::tokenization::ChatRole::kTool, "ok");
+      auto& tool = request.messages.emplace_back(
+          gufo::tokenization::ChatRole::kTool, result);
+      tool.tool_call_id = id;
     };
-    add_call("c1", "a");
-    add_call("c2", "b");
-    if (cycle) {
-      add_call("c3", "a");
-      add_call("c4", "b");
+    for (int pass = 0; pass < passes; ++pass) {
+      add_call("c" + std::to_string(2 * pass), "a");
+      add_call("c" + std::to_string(2 * pass + 1), "b");
     }
     gufo::sampling::SamplingConfig sampling;
     std::optional<Constraint::ToolFormat> format;
@@ -1565,33 +1567,54 @@ void TestProviderToolDialectSelection() {
     Expect(constrained && sampling.constraint,
            "a tool history constrains the request");
     const auto& grammar = *sampling.constraint->grammar;
-    Expect(accepts(grammar, call) && accepts(grammar, "Plain answer."),
-           "a first repeating cycle still allows calls");
-    Expect(constrained->messages.size() ==
-                   request.messages.size() + (cycle ? 1 : 0) &&
-               (!cycle || constrained->messages.back().content.find(
+    const bool reminded = passes == 3;
+    const bool banned = passes == 4;
+    Expect(
+        accepts(grammar, "Plain answer.") && (accepts(grammar, call) != banned),
+        banned ? "a cycle run four times bans the call marker"
+               : "calls below the loop threshold stay allowed");
+    Expect(
+        constrained->messages.size() ==
+                request.messages.size() + (reminded ? 1 : 0) &&
+            (!reminded || constrained->messages.back().content.find(
                               "are repeating in a cycle") != std::string::npos),
-           cycle ? "a repeating cycle appends the loop reminder"
-                 : "one pass of calls adds no reminder");
-    if (cycle) {
-      // The same cycle a third time (the reminder is server-side only and
-      // never reaches the client history): calls are banned for this
-      // request and reasoning is forced on.
-      add_call("c5", "a");
-      add_call("c6", "b");
-      gufo::sampling::SamplingConfig banned_sampling;
-      std::optional<Constraint::ToolFormat> banned_format;
-      const auto banned = gufo::server::ConstrainChatRequest(
-          request, runner, &banned_sampling, &banned_format);
-      Expect(banned && banned_sampling.constraint,
-             "a cycle after the reminder still constrains the request");
-      const auto& banned_grammar = *banned_sampling.constraint->grammar;
-      Expect(accepts(banned_grammar, "Plain answer.") &&
-                 !accepts(banned_grammar, call) &&
-                 banned->reasoning.enabled.value_or(false),
-             "a cycle repeated again bans the call marker and forces "
-             "reasoning on");
+        reminded ? "a cycle run three times appends the loop reminder"
+                 : "calls below the loop threshold add no reminder");
+    Expect(constrained->reasoning.enabled.value_or(false) == banned,
+           banned ? "a banned cycle forces reasoning on"
+                  : "calls below the loop threshold keep the client's "
+                    "reasoning setting");
+  }
+  {
+    // The same call five times with a different result each time is
+    // progress (polling), not a loop.
+    ChatRequest request;
+    request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
+    request.tool_choice = ChatRequest::ToolChoice::kAuto;
+    request.tools = {
+        {.name = "record",
+         .parameters_json =
+             R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})"}};
+    for (int attempt = 0; attempt < 5; ++attempt) {
+      auto& assistant = request.messages.emplace_back(
+          gufo::tokenization::ChatRole::kAssistant, "");
+      assistant.tool_calls.push_back(
+          {.id = "p" + std::to_string(attempt),
+           .name = "record",
+           .arguments = {{.name = "text", .value = "check"}}});
+      auto& tool = request.messages.emplace_back(
+          gufo::tokenization::ChatRole::kTool,
+          "attempt " + std::to_string(attempt) + " pending");
+      tool.tool_call_id = "p" + std::to_string(attempt);
     }
+    gufo::sampling::SamplingConfig sampling;
+    std::optional<Constraint::ToolFormat> format;
+    const auto constrained =
+        gufo::server::ConstrainChatRequest(request, runner, &sampling, &format);
+    Expect(constrained && sampling.constraint &&
+               constrained->messages.size() == request.messages.size() &&
+               accepts(*sampling.constraint->grammar, call),
+           "the same call with different results is not a loop");
   }
   // ToolGrammarSyntax and ReasoningGrammarMarkers select the grammar's
   // spelling; parsing keeps the published dialect.

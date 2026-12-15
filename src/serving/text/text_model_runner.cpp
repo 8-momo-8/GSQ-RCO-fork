@@ -10,6 +10,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 #include "src/formats/json/cpp/json.hpp"
@@ -95,9 +96,18 @@ std::string_view Trimmed(std::string_view text) {
   return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
 }
 
-// 0: no cycle. 1: a cycle repeated once (remind). 2: a cycle repeated
-// again despite the reminder (ban calls / force thinking).
+// 0: no cycle. 1: a cycle ran three times (remind). 2: a cycle ran again
+// (ban calls / force thinking). A call's identity includes its result:
+// the same call with a different result is progress (polling, retries
+// after a change), not a loop. Thresholds stay well clear of legitimate
+// short cycles such as edit-then-test alternation.
 int RepeatingHistoryLevel(const ChatRequest& request) {
+  std::unordered_map<std::string, std::string> results;
+  for (const auto& message : request.messages) {
+    if (message.role == tokenization::ChatRole::kTool &&
+        !message.tool_call_id.empty())
+      results.emplace(message.tool_call_id, message.content);
+  }
   std::vector<std::string> calls;
   std::vector<std::string> texts;
   // Tool calls count only in the current task segment (after the last user
@@ -132,23 +142,27 @@ int RepeatingHistoryLevel(const ChatRequest& request) {
         identity.push_back('=');
         identity.append(argument.value);
       }
+      if (const auto found = results.find(call.id); found != results.end()) {
+        identity.push_back('\x1e');
+        identity.append(found->second);
+      }
       calls.push_back(std::move(identity));
     }
   }
   std::ranges::reverse(calls);
   std::ranges::reverse(texts);
   int level = 0;
-  if (calls.size() >= 3) {
+  if (calls.size() >= 4) {
     const int run = TrailingRun(calls);
-    if (run >= 4)
+    if (run >= 6)
       level = std::max(level, 2);
-    else if (run >= 3)
+    else if (run >= 5)
       level = std::max(level, 1);
     const int repeats =
         TrailingRepeats(calls, std::min<std::size_t>(16, calls.size() / 2));
-    if (repeats >= 3)
+    if (repeats >= 4)
       level = std::max(level, 2);
-    else if (repeats == 2)
+    else if (repeats == 3)
       level = std::max(level, 1);
   }
   if (texts.size() >= 2) {
