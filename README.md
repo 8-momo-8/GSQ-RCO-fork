@@ -28,6 +28,9 @@ upstream are listed here. License: MIT.
   reasoning phase; inactive without a reasoning budget).
 - **Bench:** coherent-corpus workload + acceptance accounting
   (upstream's tiled pattern inflates speculative numbers).
+- **Chameleon speed results:** measured prefill/decode comparison tables for
+  the LoRA-merged Chameleon GSQ/UD models vs stock bases on Strix Halo —
+  [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md).
 - **Merged from upstream:** #2002, #2018, #2029, #2034, #2035, #2045,
   cache #2000/#2025, serve #1974/#2021, ext #2016, qwen #2023.
 
