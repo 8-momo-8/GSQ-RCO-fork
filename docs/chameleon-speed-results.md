@@ -53,7 +53,8 @@ Model files: <https://huggingface.co/8-momo-8/chameleon>
 | tg128 (first run) | **87.99** | ≈80.2 | **+9.7%** |
 | tg128 (rerun A) | 90.00 | 91.40 | −1.5% |
 | tg128 (rerun B) | 88.46 | 75.70 | +16.9% ⚠ |
-| tg256 @ d32768 (C) | **173.38** | 171.21 | **+1.3%** |
+| tg256 @ d32768 (C) | **173.38** | 171.21 | **+1.3%** | |
+| tg256 @ d32768 (**GPU-only**, C cell, no NPU) | **191.33** | — not measured | — |
 
 | Cell | Chameleon UD | Stock UD | Δ Chameleon |
 |---|---:|---:|---:|
@@ -79,6 +80,15 @@ Model files: <https://huggingface.co/8-momo-8/chameleon>
 | pp16384 / tg128 | 62/97 (63.9%) | — | — |
 | pp32768 / tg128 | 62/97 (63.9%) | 49/81 (60.5%) | 58/96 (60.4%) |
 | tg256 @ d32768 (C) | 217/230 comb. (94.3%), DFlash 34/47 (72.3%) | 214/227 comb. (94.3%), DFlash 38/51 (74.5%) | — |
+| tg256 @ d32768 (**GPU-only**) | 221/224 comb. (98.7%), DFlash 39/42 (92.9%) | — | — |
+
+> **GPU-only note:** the C cell re-run with `GUFO_NPU_DIR` unset (DFlash2
+> still on GPU) gives pp2048 @ d32768 **3,029.74 t/s** (vs 3,074.56 NPU+GPU,
+> −1.5% — NPU offload is worth ~1.5% at 2k prompts, more at 8k+ where the
+> two-bank path engages) and tg256 @ d32768 **191.33 t/s** (vs 173.38
+> NPU+GPU; decode is GPU-side either way, the delta is acceptance/sample
+> variance on this 256-token cell — 98.7% vs 94.3% combined). Live-serve
+> decode median for Chameleon on LCB-25 xhigh was 176.0 t/s.
 
 ---
 
@@ -163,7 +173,49 @@ wall time is the capped failures.
 
 ---
 
-## 5 · Findings
+## 5 · Usual run command (4 sessions, 100 GB disk cache) — Chameleon, improved params
+
+The author's usual long-context serve setup (recovered from chat history:
+4 parallel sessions `-j 4`, 100 GB component disk cache, `xhigh` effort,
+port 8089), adapted for Chameleon with the improved parameters — **NPU
+prefill on** and the **DFlash2 `.pack`** drafter:
+
+```sh
+cd /home/mo/ai/gufolab/GSQ-RCO-fork/build/npu-port
+export GUFO_NPU_DIR=/home/mo/ai/gufolab/GSQ-RCO-fork/tools/npu
+
+./gufo serve llm \
+  -m /home/mo/ai/chameleon/chameleon-gsq/chameleon-gsq.gguf \
+  --mmproj /home/mo/ai/chameleon/chameleon-gsq/mmproj-Qwen4-35B-A3B-BF16.gguf \
+  --speculative dflash2 \
+  --dflash-model /home/mo/ai/gufolab/models/gsq-rco-iq3/dflash2-q4_0-sel4.pack \
+  --reasoning-effort xhigh \
+  --cache-disk /home/mo/ai/gufolab/models/ud-gufo-cache \
+  --cache-disk-bytes 100000000000 \
+  -j 4 -i 127.0.0.1 -p 8089 \
+  --served-model-name CHAM-GSQ
+```
+
+UD-Q4 variant — swap three args:
+
+```sh
+  -m /home/mo/ai/chameleon/chameleon-ud/chameleon-ud-Q4.gguf \
+  --mmproj /home/mo/ai/chameleon/chameleon-ud/mmproj-F16.gguf \
+  --served-model-name CHAM-UD
+```
+
+Notes: `-j 4` = 4 parallel sessions; `--cache-disk-bytes 100000000000` =
+100 GB on-disk component cache (long-context checkpoint reuse; the cache is
+content-addressed, so the existing `ud-gufo-cache` directory is kept).
+Sampling stays `temperature 0` for reproducible quality (see §6);
+`--reasoning-effort xhigh` sets the server default, clients can still
+override per request. For the measured bench configuration used in §1–§4
+(single-session `-j 2 -c 65536`, no disk cache), see the serving example on
+the HF card instead.
+
+---
+
+## 6 · Findings
 
 - **Prefill parity at scale, small Chameleon edge on reruns.** The merged
   files recover the runtime-LoRA prefill tax measured earlier (−17–22% with
