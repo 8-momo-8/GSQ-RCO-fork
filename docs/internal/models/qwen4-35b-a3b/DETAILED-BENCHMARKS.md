@@ -178,3 +178,10 @@ sampled/greedy 4096-token generations and multi-turn follow-ups to
 speeds unchanged. Loom single think-off: decode median 157.2
 (vs 149.0 think-on), 9832 tokens in 71s. Loom x4 at `-j 4` requires
 `-c 262144` (full 1M rows exhaust the pool at load).
+
+GSQ IQ3_S (Swift, uncensored) at 32k single-pass prefill, NPU on
+(`bench -p 32768 -n 128 -d 0`, npu-port binary): AR pp 3657 tok/s;
+mtp pp 3118 (incl. MTP prompt priming) / tg128 93.1; pack pp 3660 /
+tg128 79.9 (49/81); auto pp 3092 / tg128 83.4. GSQ mtp crash fixed
+by IQ4_NL row decode + fallible embedding-type mapping (d8e5a98b);
+all three GSQ backends share one greedy hash on this bench.
