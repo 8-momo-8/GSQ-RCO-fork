@@ -632,16 +632,22 @@ inline bool NpuWholeEnabled() {
   return on;
 }
 
-/// Two-bank prefill is opt-in (GUFO_TWO_BANK=1): its block-float rounding
-/// can flip near-tie greedy tokens vs the GPU path, which on repetitive
-/// corpora also loses prompt-lookup hits (UD pack @d32768 tg 157 -> 110).
-/// Whole-projection single-bank offload measured bit-identical there
-/// with most of the prefill gain retained, so it stays the default.
-inline bool NpuTwoBankEnabled() {
-  static const bool on = [] {
+/// Two-bank prefill defaults on automatically for IQ-expert (GSQ-RCO)
+/// builds and off otherwise; GUFO_TWO_BANK=0/1 overrides either way.
+/// Its block-float rounding can flip near-tie greedy tokens vs the GPU
+/// path, which on repetitive corpora also loses prompt-lookup hits
+/// (UD pack @d32768 tg 157 -> 110), so UD builds stay on the
+/// parity-preserving whole-projection default (measured bit-identical
+/// there). GSQ builds measured faster prefill and decode with no
+/// lookup loss under two-bank, hence the automatic split.
+inline bool NpuTwoBankEnabled(bool iq_experts) {
+  static const int forced = [] {
     const char* v = std::getenv("GUFO_TWO_BANK");
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+    if (v == nullptr)
+      return -1;
+    return v[0] != '\0' && v[0] != '0' ? 1 : 0;
   }();
+  const bool on = forced >= 0 ? forced == 1 : iq_experts;
   return on && NpuWholeEnabled();
 }
 

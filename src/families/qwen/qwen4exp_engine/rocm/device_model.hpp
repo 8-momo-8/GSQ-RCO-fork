@@ -283,6 +283,12 @@ public:
   /// The NPU GEMM engine, or null when the NPU is not in use.
   NpuGemm* npu() const noexcept { return npu_.get(); }
   [[nodiscard]] bool WantsNpu() const noexcept { return npu_wanted_; }
+  /// Whether any trunk layer's routed experts are stored in an IQ format
+  /// (the GSQ-RCO IQ mixture). Two-bank NPU prefill defaults on only for
+  /// these builds: measured faster prefill and decode with no
+  /// prompt-lookup loss there, while UD builds stay on the
+  /// parity-preserving whole-projection default (see engine.cpp).
+  [[nodiscard]] bool HasIqExperts() const noexcept;
   /// Open the NPU (once) and stage its weights; false when unconfigured
   /// or staging failed (GPU fallbacks then apply everywhere).
   bool EnsureNpuStaged() const;

@@ -466,10 +466,11 @@ bool TbAttnEnabled() {
 bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
                               std::uint32_t n_logits, std::uint32_t* nA,
                               std::uint32_t* nB) const {
-  // A healthy configured NPU uses two-bank prefill by default; the measured
-  // planner itself rejects short or unsupported chunks. GUFO_TWO_BANK=0
-  // restores ordinary chunking.
-  if (!NpuTwoBankEnabled()) {
+  // Two-bank prefill is automatic for IQ-expert (GSQ-RCO) builds and
+  // off for UD builds (see NpuTwoBankEnabled); the measured planner
+  // itself rejects short or unsupported chunks. GUFO_TWO_BANK=0/1
+  // overrides the automatic choice.
+  if (!NpuTwoBankEnabled(model_->HasIqExperts())) {
     return false;
   }
   NpuGemm* npu = model_->npu();

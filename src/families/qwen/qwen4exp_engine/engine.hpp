@@ -225,9 +225,10 @@ private:
   std::unique_ptr<ext::qwen::qwen4exp::Stages> stages_;
   /// Rows of a narrow prompt pass (WeightSource::PreferredPrefillChunk).
   std::uint32_t prefill_chunk_{0};
-  /// GUFO_TWO_BANK and GUFO_NPU_WHOLE are set: serving chunks widen to the
-  /// 8192-token bank assembly so the two-bank NPU prefill engages in serve,
-  /// not only under bench (which calls Forward with a full chunk directly).
+  /// Two-bank automatic (IQ-expert builds; GUFO_TWO_BANK overrides)
+  /// with GUFO_NPU_WHOLE set: serving chunks widen to the 8192-token
+  /// bank assembly so the two-bank NPU prefill engages in serve, not
+  /// only under bench (which calls Forward with a full chunk directly).
   bool two_bank_prefill_{false};
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;

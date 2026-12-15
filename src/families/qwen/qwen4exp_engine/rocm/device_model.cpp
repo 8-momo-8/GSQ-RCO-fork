@@ -1511,6 +1511,22 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   return m;
 }
 
+bool DeviceModel::HasIqExperts() const noexcept {
+  for (const auto& l : layers_) {
+    switch (l.ffn_gate_exps.type) {
+      case core::GgmlType::kIQ2_XXS:
+      case core::GgmlType::kIQ2_XS:
+      case core::GgmlType::kIQ2_S:
+      case core::GgmlType::kIQ3_XXS:
+      case core::GgmlType::kIQ3_S:
+        return true;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
 #ifdef GUFO_NPU
 bool DeviceModel::EnsureNpuStaged() const {
   if (!npu_wanted_)

@@ -206,3 +206,19 @@ All backends share one greedy hash per workload (d0 `ddf44b9f…`,
 0.995343. Back-to-back bench variance on this APU is ±10–25% on
 tg256 @d32768 (clock/thermal state); ranges across repeats:
 mtp 140–164, pack 130–177 tok/s.
+
+Automatic two-bank selection (2026-12-15): two-bank prefill now
+defaults on for IQ-expert (GSQ-RCO) builds and off for UD builds,
+detected from routed-expert storage types; `GUFO_TWO_BANK=0/1`
+overrides either way. Verified with only `GUFO_NPU_DIR` set: GSQ
+pp8192 3744.76 tok/s with two-bank engaged, UD pp8192 3854.88
+whole-projection (no engagement), GSQ with `GUFO_TWO_BANK=0`
+3484.82. No env var is needed for the per-model defaults.
+
+Draft-width sweep (GSQ pack @32k, two-bank): forced width 5
+measured 173.7-177.7 tok/s interleaved vs adaptive 168.6-172.8,
+same output hash. But width 5 also measured GSQ fresh decode
+75.2 vs 91.9 adaptive (-18%), GSQ whole @32k 143.8 vs 160.9,
+GSQ GPU-only @32k 159.5 vs 177.5, UD whole @32k 114.7 vs 157.3,
+UD fresh 70.8 vs 83.8. A fixed width cap is rejected; the
+confidence-adaptive policy stays.

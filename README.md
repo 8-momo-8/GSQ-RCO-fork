@@ -8,11 +8,13 @@ upstream are listed here. License: MIT.
 
 - **NPU prefill offload** (Qwen4 GGUF): whole-projection XDNA offload
   by default (`GUFO_NPU_DIR=tools/npu`, chunks ≥4096 tokens); two-bank
-  lock-step prefill is opt-in (`GUFO_TWO_BANK=1`, ≥8192 tokens). The
-  device opens lazily at the first qualifying chunk, so decode-only
-  sessions never open it (eager open + part stacking cost ~20–27%
-  in-process decode). Programs in `tools/npu/runtime_mk/`.
-  Z/shexp staging opt-in, no measured gain.
+  lock-step prefill (≥8192 tokens) is automatic for GSQ-RCO IQ-expert
+  builds and off for UD builds — measured decode loss there, none on
+  GSQ. `GUFO_TWO_BANK=0/1` overrides either way. The device opens
+  lazily at the first qualifying chunk, so decode-only sessions never
+  open it (eager open + part stacking cost ~20–27% in-process
+  decode). Programs in `tools/npu/runtime_mk/`. Z/shexp staging
+  opt-in, no measured gain.
 - **`--speculative auto`**: MTP + DFlash2 attached together, per-request
   selection by committed tok/s EMA (sampled requests stay on DFlash2).
 - **DF2P `.pack` DFlash2 drafter**: pack reader + Q4_0 GEMV.
@@ -104,8 +106,9 @@ Full tables and methods: `DETAILED-BENCHMARKS.md` in
 - Two-bank prefill rounding can flip near-tie greedy tokens vs the
   GPU-only path, and on repetitive corpora that paraphrase can lose
   prompt-lookup hits (UD pack @32k tg 157 → 110 in one run). That is
-  why two-bank is opt-in; whole-projection measured bit-identical to
-  GPU-only on the same workload. Run without `GUFO_NPU_DIR` for
+  why two-bank defaults off for UD builds (whole-projection measured
+  bit-identical to GPU-only there) and on only for GSQ IQ builds,
+  where no lookup loss was measured. Run without `GUFO_NPU_DIR` for
   exact GPU-only parity.
 - Greedy speculative output can differ from AR at near-tie tokens on
   wide verify paths (pre-existing; verification stays exact).

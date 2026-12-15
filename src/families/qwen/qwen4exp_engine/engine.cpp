@@ -252,9 +252,13 @@ std::shared_ptr<Model> Model::Load(
   const bool npu_configured = m->device_->WantsNpu();
   const bool whole_npu =
       env_enabled_or_default("GUFO_NPU_WHOLE", npu_configured);
+  // Two-bank defaults on automatically for IQ-expert (GSQ-RCO) builds,
+  // where it measured faster prefill and decode with no prompt-lookup
+  // loss, and off for UD builds, where its rounding flip cost up to
+  // 30% decode on repetitive text. GUFO_TWO_BANK=0/1 overrides either.
   m->two_bank_prefill_ =
       npu_configured && whole_npu &&
-      env_enabled_or_default("GUFO_TWO_BANK", false);
+      env_enabled_or_default("GUFO_TWO_BANK", m->device_->HasIqExperts());
   if (m->mtp_weights_ && m->device_->output().format_state != nullptr) {
     // Draft tables copy head rows, which only a GGUF matrix addresses.
     ext::qwen::qwen4exp::Tensor head;
