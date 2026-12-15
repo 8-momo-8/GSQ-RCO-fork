@@ -254,7 +254,7 @@ std::shared_ptr<Model> Model::Load(
       env_enabled_or_default("GUFO_NPU_WHOLE", npu_configured);
   m->two_bank_prefill_ =
       npu_configured && whole_npu &&
-      env_enabled_or_default("GUFO_TWO_BANK", true);
+      env_enabled_or_default("GUFO_TWO_BANK", false);
   if (m->mtp_weights_ && m->device_->output().format_state != nullptr) {
     // Draft tables copy head rows, which only a GGUF matrix addresses.
     ext::qwen::qwen4exp::Tensor head;

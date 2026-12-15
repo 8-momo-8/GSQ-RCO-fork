@@ -632,14 +632,15 @@ inline bool NpuWholeEnabled() {
   return on;
 }
 
-/// Two-bank prefill is the measured default when whole-projection NPU mode is
-/// available; GUFO_TWO_BANK=0 keeps the ordinary chunking policy.
+/// Two-bank prefill is opt-in (GUFO_TWO_BANK=1): its block-float rounding
+/// can flip near-tie greedy tokens vs the GPU path, which on repetitive
+/// corpora also loses prompt-lookup hits (UD pack @d32768 tg 157 -> 110).
+/// Whole-projection single-bank offload measured bit-identical there
+/// with most of the prefill gain retained, so it stays the default.
 inline bool NpuTwoBankEnabled() {
   static const bool on = [] {
     const char* v = std::getenv("GUFO_TWO_BANK");
-    if (v != nullptr)
-      return v[0] != '\0' && v[0] != '0';
-    return NpuWholeEnabled();
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
   }();
   return on && NpuWholeEnabled();
 }
