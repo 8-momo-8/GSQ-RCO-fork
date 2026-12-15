@@ -1105,7 +1105,6 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                                ? std::numeric_limits<std::uint64_t>::max()
                                : claimed + fixed);
   }
-  const auto& runner_ids = disk ? ids : given;
   auto runner = std::make_shared<Qwen4expTextRunner>(
       std::move(model), max_context, use_mtp,
       options.speculative.max_draft_tokens, ids.model, ids.draft,

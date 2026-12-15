@@ -10,6 +10,13 @@
 #include "src/runtime/lora/text_adapter.hpp"
 
 namespace gufo::hip {
+// One FP32 rank vector per verification row (up to eight chains of eight) at
+// the largest rank, 128 KiB. A slot reserves this even before its first
+// adapter is registered.
+inline constexpr std::size_t kLoraScratchFloats = 64 * kLowRankMaxRank;
+inline constexpr std::size_t kLoraScratchBytes =
+    kLoraScratchFloats * sizeof(float);
+
 struct DeviceLoraFactor {
   const float *a, *b;
   std::uint32_t site, inputs, outputs, rank;
