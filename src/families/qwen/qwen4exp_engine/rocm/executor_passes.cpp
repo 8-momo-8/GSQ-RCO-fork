@@ -491,11 +491,16 @@ bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
   if (prefix != 0 && session.position_ < prefix) {
     return false;
   }
-  // The pair path carries no MTP or layer hooks. (The BF16 residual
-  // carries across ranges through res16_io; DFlash2 captures ride
-  // per-bank window-plan segments, published merged at the chunk end.)
-  if (session.mtp_enabled_ || hook_ || prompt_layer_hook_ ||
-      reduce_output_hook_) {
+  // The pair path carries no layer hooks. (The BF16 residual carries
+  // across ranges through res16_io; DFlash2 captures ride per-bank
+  // window-plan segments, published merged at the chunk end.) MTP
+  // sessions may pair: the predictor does not run during the pair
+  // pass, and the next DraftCatchUp (Feed's pre-pass feed or the
+  // decode catch-up) feeds it kv-only from the kept hidden rows,
+  // exactly as after DFlash2 rounds; the hidden_base_ clamp there
+  // covers a full chunk of lag. Without this, speculative serving
+  // sessions (mtp_enabled_) could never engage two-bank prefill.
+  if (hook_ || prompt_layer_hook_ || reduce_output_hook_) {
     return false;
   }
   const Config& c = config();

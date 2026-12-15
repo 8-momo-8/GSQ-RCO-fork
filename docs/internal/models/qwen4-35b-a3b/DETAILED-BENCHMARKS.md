@@ -222,3 +222,16 @@ same output hash. But width 5 also measured GSQ fresh decode
 GSQ GPU-only @32k 159.5 vs 177.5, UD whole @32k 114.7 vs 157.3,
 UD fresh 70.8 vs 83.8. A fixed width cap is rejected; the
 confidence-adaptive policy stays.
+
+MTP + two-bank coexistence (2026-12-15): CanForwardPair no longer
+rejects mtp_enabled_ sessions; the predictor catches up kv-only
+from kept hidden rows after a pair pass (same mechanism as
+DFlash2 round-end feeding). Verified in serving: GSQ auto with a
+23,140-token prompt engages two-bank (n=8192 banks=4096+4096),
+prefill 2926 tok/s over 3 chunks with 6 checkpoint captures,
+decode acceptance 77.2%, no frontier errors; following GSQ
+single agent run clean (19 requests incl. the API probe, decode
+median 99.7, 0 failures). Short bench aggregate after the patch:
+GSQ auto pp8192 3360.58 tok/s (two-bank) / tg128 93.99; UD auto
+pp8192 3651.15 (whole) / tg128 84.19 — warm-machine numbers,
+below fresh-clock peaks (3745 / 3855).
