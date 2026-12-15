@@ -56,12 +56,13 @@ Download model files from the HF repo link above. UD-Q4 variant: swap `-m` to `c
 
 ### Speed vs stock Swift GSQ
 
-| Metric | Chameleon GSQ | Stock Swift GSQ | Δ |
-|---|---:|---:|---:|
-| **Prefill pp8192** | 3,696 t/s | 3,576 t/s | **+3.3%** |
-| **Decode tg128** | 88–90 t/s | 76–91 t/s | ±15% variance |
-| **Decode tg256 @ 32k** | **173.4 t/s** | 171.2 t/s | **+1.3%** |
-| **Draft acceptance @ 32k** | 94.3% | 94.3% | tie |
+| Metric | Chameleon GSQ (NPU+GPU) | GPU-only | Stock Swift GSQ | Δ |
+|---|---:|---:|---:|---:|
+| **Prefill pp8192** | 3,696 t/s | — | 3,576 t/s | **+3.3%** |
+| **Prefill pp2048 @ 32k depth** | 3,075 t/s | **3,030 t/s** | 3,038 t/s | +1.2% |
+| **Decode tg128** | 88–90 t/s | — | 76–91 t/s | ±15% variance |
+| **Decode tg256 @ 32k** | **173.4 t/s** | **191.3 t/s** | 171.2 t/s | **+1.3%** |
+| **Draft acceptance @ 32k** | 94.3% | **98.7%** | 94.3% | tie / +4.4% |
 
 ### Live serve medians (per-request from logs)
 
