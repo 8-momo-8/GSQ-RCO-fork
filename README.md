@@ -65,7 +65,7 @@ GUFO_LOOM_PRESET=vision-dflash-1m-c8 ./build/release/gufo serve llm \
 ## Verified benchmarks (this machine only)
 
 UD-Q4_K_XL, `gufo bench -p 2048 -n 128 -d 0`: AR 61.5 tok/s decode,
-mtp **87.4**, `.pack` 83.8 (64% accept), auto 85.2. Prefill pp8192:
+mtp **87.4**, `.pack` 83.8 (64% accept), auto 85.2. Prefill pp32768: 3835 GPU-only → **3984 tok/s** with NPU two-bank. Prefill pp8192:
 3789 GPU-only → **3966–4018** with NPU two-bank. Validate-2048:
 RMSE 0.5697, cosine 0.989383.
 
