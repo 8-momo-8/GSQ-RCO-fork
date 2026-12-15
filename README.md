@@ -76,7 +76,7 @@ mtp 2722.
 
 API (explain/code/prose, think-off): pack pooled 109.3 (code 132.5),
 auto 107.3 (code 135.0), mtp 97.5. Deep context: mtp 145.0 @8192,
-155.6 @32768 (prompt-lookup copies).
+156.83 @32768 (prompt-lookup copies, post-frontier-fix).
 
 Real agent work (OpenCode subagents, server-log exact): fork single
 long task decode median 108.8 tok/s, 63% draft acceptance, cache to

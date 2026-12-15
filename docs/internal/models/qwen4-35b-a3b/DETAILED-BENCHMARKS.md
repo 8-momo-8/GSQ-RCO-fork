@@ -20,7 +20,7 @@ No converted/requantized weights anywhere; native storage only.
 
 Prefill scaling (AR): pp4096 3655 · pp8192 3789 · pp16384 3742 (GPU-only).
 Deep-context decode (lookup active): mtp tg256 @d8192 **145.0**, @d32768
-**155.6** tok/s (lookup 132/132, 146/146 accepted). Validate-prefill 2048:
+**156.83** tok/s (lookup 132/132, 146/146 accepted; re-measured after the continuation-frontier fix). Validate-prefill 2048:
 RMSE 0.5697, cosine 0.989383 (clang 23); 0.6527 under ROCm clang 24.
 
 Upstream in-process numbers are **not** tg-comparable (its bench still
