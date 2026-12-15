@@ -41,6 +41,8 @@ UD-Q4 variant: swap `-m` to `/home/mo/ai/chameleon/chameleon-ud/chameleon-ud-Q4.
 
 ### Live serve medians (per-request from logs)
 
+Short-prompt serve prefill (1.5–2.5k t/s) is overhead-bound; headline rates apply to 2k–32k prompts.
+
 | Workload | Chameleon decode | Stock decode | Chameleon prefill | Acceptance |
 |---|---:|---:|---:|---:|
 | Intelligence xhigh (150 req) | **140.4 t/s** | 133.8 t/s | 1,808 t/s | 75.9% |
