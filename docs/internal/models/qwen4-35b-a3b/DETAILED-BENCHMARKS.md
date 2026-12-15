@@ -18,7 +18,7 @@ No converted/requantized weights anywhere; native storage only.
 | DFlash2 GGUF Q4_K_M | 3380 | 83.9 (60.9% acc) |
 | `--speculative auto` (new) | 3519 | 85.2 |
 
-Prefill scaling (AR): pp4096 3655 · pp8192 3789 · pp16384 3742 (GPU-only).
+Prefill scaling (AR): pp4096 3655 · pp8192 3789 · pp16384 3742 · pp32768 3835 (GPU-only); pp32768 3984 with NPU two-bank.
 Deep-context decode (lookup active): mtp tg256 @d8192 **145.0**, @d32768
 **156.83** tok/s (lookup 132/132, 146/146 accepted; re-measured after the continuation-frontier fix). Validate-prefill 2048:
 RMSE 0.5697, cosine 0.989383 (clang 23); 0.6527 under ROCm clang 24.
