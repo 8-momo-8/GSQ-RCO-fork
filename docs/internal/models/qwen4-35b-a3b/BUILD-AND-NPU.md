@@ -337,3 +337,26 @@ rows; fork batches them genuinely. Standalone loom-serve was not
 tested here. Per-token decode speed still favors Loom/Ciru by ~2.6x
 at equal concurrency of one; at four concurrent agents fork's
 batching closes the wall-clock gap (158 vs 140 tok/s generated).
+
+## Fork x4 with thinking on vs off, and Loom x4 (2026-12-15)
+
+Same four hard tasks (big6 analysis, big7 dedup, big8 tests, big9
+migration), 4 parallel OpenCode subagents each, server-log exact:
+
+| Run | Requests | Generated | Wall | Decode median/req | Draft acc | Big-prefill median |
+|---|---|---|---|---|---|---|
+| Fork x4 think-off | 85 | 32,716 | 207s | 56.4 | 64.9% | 3245 |
+| Fork x4 think-on | 58 ok + 5 failed | 105,655 | 625s | 59.5 | 70.6% | 3112 |
+| Loom x4 think-on (sessions=4, -c 262144) | 57 | 109,412 | 557s | 62.7 | 12.2% | 3588 |
+| Loom single think-on | 13 | 11,468 | 79s | 149.0 | 18.8% | ~3600-3830 |
+| Loom single think-off | 13 | 9,832 | 71s | 157.2 | 17.8% | 2932-3905 |
+| Fork single think-off (long) | 18 | 6,194 | 64s | 108.8 | 63.4% | 3287-3535 |
+
+Notes: think-on runs generate ~3x tokens (reasoning), so wall
+times are not identical work. Fork think-on x4 hit a server bug:
+`invalid qwen4exp continuation frontier` stream errors at ~85k
+context under auto backend switching (5 failed requests, dedup
+agent stopped; its generator/compact outputs were already valid,
+0 mismatches verified independently). Loom at sessions=4 needs
+`-c 262144` (full 1M context commits exhaust the pool at -j 4);
+its decode phases then batch (batched-w4) like fork.
