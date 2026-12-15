@@ -185,3 +185,24 @@ mtp pp 3118 (incl. MTP prompt priming) / tg128 93.1; pack pp 3660 /
 tg128 79.9 (49/81); auto pp 3092 / tg128 83.4. GSQ mtp crash fixed
 by IQ4_NL row decode + fallible embedding-type mapping (d8e5a98b);
 all three GSQ backends share one greedy hash on this bench.
+
+GSQ IQ3_S (Swift) after lazy-NPU + frontier fixes, NPU on
+(`bench`, npu-port binary, `GUFO_NPU_DIR` set; whole-projection is
+the default NPU path, two-bank opt-in):
+
+| Mode | Value |
+|---|---|
+| AR prefill pp2048 / pp8192 / pp32768 | 3313 / 3466 / 3412 tok/s |
+| AR decode tg128 | 60.3 tok/s |
+| mtp decode tg128 (d0) | 102.4 tok/s (69/105) |
+| pack decode tg128 (d0) | 91.9 tok/s (59/91) |
+| auto decode tg128 (d0) | 96.0 tok/s (64/101) |
+| mtp tg256 @d32768 (lookup 148/148) | 140.2 tok/s |
+| pack tg256 @d32768 (lookup 156/156) | 160.8 tok/s |
+| auto tg256 @d32768 (lookup 149/149) | 140.6 tok/s |
+
+All backends share one greedy hash per workload (d0 `ddf44b9f…`,
+@d32768 `6089acb7…`). Validate-prefill 2048: RMSE 0.2993, cosine
+0.995343. Back-to-back bench variance on this APU is ±10–25% on
+tg256 @d32768 (clock/thermal state); ranges across repeats:
+mtp 140–164, pack 130–177 tok/s.
