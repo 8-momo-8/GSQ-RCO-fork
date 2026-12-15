@@ -16,8 +16,8 @@ License: MIT (see `LICENSE`).
   on DFlash2).
 - **DF2P `.pack` DFlash2 drafter** support (Q4_0 GEMV) alongside GGUF drafters.
 - **GSQ-RCO IQ3_XXS / IQ4_XS** expert support in the Qwen4 engine.
-- **Loom package serving** (GUFO's provider, incl. Ciru MASTERCLASS) and
-  `tools/loom/xdna.py` XDNA program-set census tooling.
+- **Loom XDNA census tooling** (`tools/loom/xdna.py` card/gate/merge
+  workflow for `program-xdna` ports; the Loom provider itself is upstream).
 - Reasoning-loop guard in the sampler (exact repeating cycles in the
   reasoning tail end the reasoning phase).
 
@@ -119,6 +119,71 @@ long task decode median 108.8 tok/s (63% draft acceptance, cache to
 same tasks decodes faster per request (149–157 median single-user)
 with ~10% faster chunk prefill; fork leads on draft acceptance and
 matches on aggregate wall-clock throughput when batching.
+
+
+## System used for measurements
+
+| Component | Detail |
+|---|---|
+| CPU/APU | AMD Ryzen AI MAX+ 395 (16 cores / 32 threads) + Radeon 8060S (`gfx1151`, 40 CU) |
+| Memory | 128 GiB LPDDR5X unified (134,143,856,640 bytes reported) |
+| Kernel | `7.3.8-1-cachyos` x86_64 |
+| HIP / ROCm | HIP 7.17.0 (`hipconfig`), ROCm libraries under `/opt/rocm` |
+| XRT (NPU build) | `xrt-amdxdna 2.26` (nix store), headers `/usr/include/xrt` |
+| NPU | XDNA2 present (`/dev/accel0`, `amdxdna` driver loaded) |
+
+## Toolchain used to build
+
+| Tool | Version |
+|---|---|
+| HIP compiler | clang 23.1.5 (`/usr/bin/clang++`) — pinned for both build dirs |
+| Host C++ | GCC 16.2.1 |
+| CMake | 4.5.1 |
+| Ninja | 1.13.2 (release build); Unix Makefiles (npu-port build) |
+| Python | 3.14.10 |
+| Rust / Cargo | 1.100.1 (CLI dispatch) |
+| Build type | RelWithDebInfo, `GPU_TARGETS=gfx1151` |
+
+ROCm's bundled AMD clang 24.0.0git (`/opt/rocm/lib/llvm/bin/clang++`) is
+installed but **not** used: measured slower prefill and worse
+validate divergence on this fork (see Detailed benchmarks §5).
+
+## Fork additions in detail
+
+- **NPU prefill (GGUF engine):** runtime-M whole-projection offload +
+  two-bank lock-step prefill for prompts ≥4096 tokens
+  (`GUFO_NPU_DIR=tools/npu`); z-projection and shared-expert staging
+  opt-in (`GUFO_NPU_Z=1`, `GUFO_NPU_SHEXP=1`, no measured gain).
+- **`--speculative auto`:** MTP and DFlash2 drafters combined;
+  per-request selection by committed tokens/sec EMA (sampled
+  requests stay on DFlash2).
+- **DF2P `.pack` drafter:** memory-mapped pack reader + native Q4_0
+  GEMV for `dflash2-q4_0-sel4.pack`-style drafters (GGUF drafters
+  unchanged).
+- **GSQ-RCO models:** IQ3_XXS/IQ4_XS expert support in the Qwen4
+  engine (`gsq_iq_prefill`, `gsq_iq_dense` kernels).
+- **Loom provider tweaks** (the provider itself is upstream):
+  `GUFO_LOOM_PRESET` preset selection by env, pack-drafter
+  fingerprinting by content hash, per-request candidate copies.
+- **Sampler:** reasoning-loop guard (exact repeating cycles in the
+  reasoning tail force reasoning end; inactive without a budget).
+- **Bench:** coherent-corpus workload (replaces the tiled pattern that
+  inflated speculative numbers) + acceptance accounting.
+- Fixes landed from upstream: #2002, #2018, #2029, #2034, #2035, #2045,
+  cache #2000/#2025, serve #1974/#2021, ext #2016, qwen #2023,
+  expert_stream #1961 (see `DETAILED-BENCHMARKS.md`).
+
+## Release / push
+
+Branch `gsq-rco-iq3` tracks `origin` (8-momo-8/GSQ-RCO-fork). Tags use
+`v<upstream-version>-gsq-rco.N` (e.g. `v0.41.0-gsq-rco.1`).
+
+```sh
+git push origin gsq-rco-iq3
+git tag v0.42.0-gsq-rco.1
+git push origin v0.42.0-gsq-rco.1
+# Then create the GitHub release from the tag with the highlights above.
+```
 
 ## Known issues
 
