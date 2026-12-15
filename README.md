@@ -52,6 +52,14 @@ export GUFO_NPU_DIR=$PWD/../tools/npu
 
 Download model files from the HF repo link above. UD-Q4 variant: swap `-m` to `chameleon-ud-Q4.gguf`, `--mmproj` to `mmproj-F16.gguf`, and `--served-model-name` to `CHAM-UD`.
 
+### Test system (2026-12-15)
+
+- **Machine:** Ryzen AI MAX+ 395 (16 cores / 32 threads), Radeon 8060S (`gfx1151`, 40 CU, 128 GiB unified memory), XDNA2 NPU (`/dev/accel/accel0`)
+- **Kernel:** Linux 7.3.8-1-cachyos (PREEMPT_DYNAMIC, built with clang/LLD 23.1.5); in-tree `amdgpu` and `amdxdna` drivers
+- **ROCm:** 10.2.0, HIP 7.17.0
+- **Compiler:** system GCC 16.2.1 (host) + clang 23.1.5 (HIP) for this build; ROCm AMD clang 24.0.0 also installed
+- **Gufo:** RelWithDebInfo, `gfx1151` + NPU on (`build/npu-port`), commit `34b6e56d`, Extension API 0.3.97
+
 ## Measured performance (temp 0, Strix Halo, re-measured 2026-12-15)
 
 ### Speed vs stock Swift GSQ

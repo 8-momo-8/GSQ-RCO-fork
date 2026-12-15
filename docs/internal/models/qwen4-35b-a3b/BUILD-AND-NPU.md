@@ -11,6 +11,22 @@ Numerics: with the same HIP compiler (below), both binaries produce
 **identical** logits on the GPU path (validate-prefill RMSE
 0.569711 / cosine 0.989383 on UD-Q4_K_XL, `--validate-prefill 2048`).
 
+## Test system snapshot (2026-12-15)
+
+| Component | Detail |
+|---|---|
+| Kernel | Linux `7.3.8-1-cachyos` (`#1 SMP PREEMPT_DYNAMIC`, built 2026-12-06 with clang/LLD 23.1.5) |
+| CPU | AMD Ryzen AI MAX+ 395, 16 cores / 32 threads, 5,188 MHz max, AVX-512 (F/DQ/IFMA/CD) |
+| Memory | 124 GiB visible (128 GiB LPDDR5X unified, minus carveouts) |
+| GPU | Radeon 8060S, `gfx1151`, 40 CU, 2,900 MHz max (PCI `c5:00.0` rev c1) |
+| GPU driver | in-tree `amdgpu` (`amdgpu.ko.zst`, srcversion `F467A87F3021ED5E90310A5`) |
+| NPU | AMD XDNA2, Strix Halo rev 11 (PCI `c6:00.1`), device `/dev/accel/accel0` |
+| NPU driver | in-tree `amdxdna` (GPL, srcversion `E27BC72D97A6CD774D5612F`) |
+| ROCm | Platform 10.2.0, HIP 7.17.0 (`/opt/rocm`) |
+| Compilers | This build (`build/npu-port`): host `/usr/bin/c++` = GCC 16.2.1, HIP `/usr/bin/clang++` = clang 23.1.5. ROCm AMD clang 24.0.0git (`bdc35841`) at `/opt/rocm/lib/llvm/bin/clang++` is installed but was not used for this build dir |
+| Gufo build | `build/npu-port/gufo`, RelWithDebInfo, `GPU_TARGETS=gfx1151`, `GUFO_ENABLE_NPU=ON`, commit `34b6e56d`, Extension API 0.3.97, discovery selection, version string `development (unknown)` |
+| NPU runtime | `GUFO_NPU_DIR=tools/npu`: `runtime_mk` (runtime-M), `final_4096x2560x1024_128x64x128.xclbin`, `fabric-clock.sh`. Serve log engages it as prefill offload: whole `ssm_in` of 30 layers + whole `attn_qkv` of 10 layers, two-bank at `n=8192`; decode stays on GPU |
+
 ## Build commands (Strix Halo, gfx1151)
 
 GPU-only (Ninja):
