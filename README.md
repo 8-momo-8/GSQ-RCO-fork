@@ -8,25 +8,49 @@ Downstream fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) optimized f
 **Engine branch:** `gsq-rco-iq3` (tag `v0.42.0-gsq-rco.4`)  
 **Latest results:** [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md)
 
-### Usual run command (4 sessions, 100 GB disk cache)
+### Build from source
+
+You need to build the engine first (GPU-only or NPU-enabled):
 
 ```sh
-cd /home/mo/ai/gufolab/GSQ-RCO-fork/build/npu-port
-export GUFO_NPU_DIR=/home/mo/ai/gufolab/GSQ-RCO-fork/tools/npu
+git clone https://github.com/8-momo-8/GSQ-RCO-fork.git
+cd GSQ-RCO-fork && git checkout gsq-rco-iq3
+
+# GPU only (no XRT required)
+cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_CXX_COMPILER=/usr/bin/c++ -DCMAKE_HIP_COMPILER=/usr/bin/clang++ \
+  -DGPU_TARGETS=gfx1151 -DGUFO_ENABLE_NPU=OFF
+ninja -C build/release gufo
+
+# + NPU (needs XRT headers and libxrt_coreutil.so.2)
+cmake -S . -B build/npu-port -G "Unix Makefiles" \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_CXX_COMPILER=/usr/bin/c++ -DCMAKE_HIP_COMPILER=/usr/bin/clang++ \
+  -DGPU_TARGETS=gfx1151 -DGUFO_ENABLE_NPU=ON \
+  -DGUFO_XRT_INCLUDE_DIR=/usr/include \
+  -DGUFO_XRT_LIB_DIR=<dir with libxrt_coreutil.so.2>
+make -C build/npu-port gufo -j16
+```
+
+### Run (after building)
+
+```sh
+cd GSQ-RCO-fork/build/npu-port
+export GUFO_NPU_DIR=$PWD/../tools/npu
 
 ./gufo serve llm \
-  -m /home/mo/ai/chameleon/chameleon-gsq/chameleon-gsq.gguf \
-  --mmproj /home/mo/ai/chameleon/chameleon-gsq/mmproj-Qwen4-35B-A3B-BF16.gguf \
+  -m chameleon-gsq.gguf \
+  --mmproj mmproj-Qwen4-35B-A3B-BF16.gguf \
   --speculative dflash2 \
-  --dflash-model /home/mo/ai/gufolab/models/gsq-rco-iq3/dflash2-q4_0-sel4.pack \
+  --dflash-model dflash2-q4_0-sel4.pack \
   --reasoning-effort xhigh \
-  --cache-disk /home/mo/ai/gufolab/models/ud-gufo-cache \
+  --cache-disk ./cache \
   --cache-disk-bytes 100000000000 \
   -j 4 -i 127.0.0.1 -p 8089 \
   --served-model-name CHAM-GSQ
 ```
 
-UD-Q4 variant: swap `-m` to `/home/mo/ai/chameleon/chameleon-ud/chameleon-ud-Q4.gguf`, `--mmproj` to `/home/mo/ai/chameleon/chameleon-ud/mmproj-F16.gguf`, and `--served-model-name` to `CHAM-UD`.
+Download model files from the HF repo link above. UD-Q4 variant: swap `-m` to `chameleon-ud-Q4.gguf`, `--mmproj` to `mmproj-F16.gguf`, and `--served-model-name` to `CHAM-UD`.
 
 ## Measured performance (temp 0, Strix Halo)
 
