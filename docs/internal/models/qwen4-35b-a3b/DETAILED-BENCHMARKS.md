@@ -235,3 +235,16 @@ median 99.7, 0 failures). Short bench aggregate after the patch:
 GSQ auto pp8192 3360.58 tok/s (two-bank) / tg128 93.99; UD auto
 pp8192 3651.15 (whole) / tg128 84.19 — warm-machine numbers,
 below fresh-clock peaks (3745 / 3855).
+
+Pack-only aggregate (2026-12-15, `--speculative dflash2` with the
+sel4 `.pack`, NPU on with automatic per-model two-bank):
+
+| Model | pp8192 | tg128 (after 8192 prompt) | tg256 @d32768 (lookup) |
+|---|--:|--:|--:|
+| GSQ IQ3_S | 3751.89 | 80.24 (49/81) | 172.77 (176/176) |
+| UD-Q4_K_XL | 3863.64 | 83.92 (55/86) | 157.41 (146/167) |
+
+Pack prefill matches `--speculative none` peaks (GSQ 3748.57,
+UD 3851.82 same session) — no priming penalty. UD hashes
+unchanged (fresh `57609799…`, @32k `6da8febe…` whole-projection
+parity); GSQ @32k hash `bf2e9f7c…` (two-bank path).
