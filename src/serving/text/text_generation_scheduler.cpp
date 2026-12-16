@@ -1846,25 +1846,33 @@ struct TextGenerationScheduler::Impl {
       const std::shared_ptr<ScheduledRequest>& request) {
     constexpr std::size_t kShingle = 8;
     constexpr std::size_t kCheckEvery = 64;
-    constexpr double kMinRepeatFraction = 0.85;
     struct Scale {
       std::size_t test_tokens;
       std::size_t lag_tokens;
       std::size_t max_baseline;
       std::size_t min_segment;
+      double min_repeat_fraction;
     };
     constexpr Scale kScales[] = {
+        // Tight loops: catch the first repeat of a short block early.
+        {.test_tokens = 128,
+         .lag_tokens = 128,
+         .max_baseline = 2048,
+         .min_segment = 256,
+         .min_repeat_fraction = 0.90},
         // Short-period loops: detectable just past one repeat period.
         {.test_tokens = 256,
          .lag_tokens = 256,
          .max_baseline = 4096,
-         .min_segment = 1024},
+         .min_segment = 1024,
+         .min_repeat_fraction = 0.85},
         // Long-period loops (a re-emitted passage thousands of tokens
         // long): the baseline reaches far back, the test window is wide.
         {.test_tokens = 512,
          .lag_tokens = 1024,
          .max_baseline = 16384,
-         .min_segment = 2048},
+         .min_segment = 2048,
+         .min_repeat_fraction = 0.85},
     };
     const auto& tokens = request->result.tokens;
     const std::size_t n = tokens.size();
@@ -1948,7 +1956,7 @@ struct TextGenerationScheduler::Impl {
       }
       if (tested == 0 ||
           static_cast<double>(repeated) / static_cast<double>(tested) <
-              kMinRepeatFraction)
+              scale.min_repeat_fraction)
         continue;
       return true;
     }
