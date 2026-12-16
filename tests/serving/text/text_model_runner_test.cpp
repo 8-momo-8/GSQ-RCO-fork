@@ -1884,6 +1884,77 @@ void TestProviderToolDialectSelection() {
                ? "six repeated calls with changing results add a reminder"
                : "eight repeated calls with changing results ban calls");
   }
+  for (const int passes : {5, 6, 8}) {
+    // Growing-argument loop: the same tool call extends its query by a word
+    // or character each turn without progress.
+    ChatRequest request;
+    request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
+    request.tool_choice = ChatRequest::ToolChoice::kAuto;
+    request.tools = {
+        {.name = "record",
+         .parameters_json =
+             R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})"}};
+    std::string argument = "same";
+    for (int attempt = 0; attempt < passes; ++attempt) {
+      auto& assistant = request.messages.emplace_back(
+          gufo::tokenization::ChatRole::kAssistant, "");
+      assistant.tool_calls.push_back(
+          {.id = "d" + std::to_string(attempt),
+           .name = "record",
+           .arguments = {{.name = "text", .value = argument}}});
+      auto& tool = request.messages.emplace_back(
+          gufo::tokenization::ChatRole::kTool,
+          "no result yet " + std::to_string(attempt));
+      tool.tool_call_id = "d" + std::to_string(attempt);
+      argument += "x";
+    }
+    gufo::sampling::SamplingConfig sampling;
+    std::optional<Constraint::ToolFormat> format;
+    const auto constrained =
+        gufo::server::ConstrainChatRequest(request, runner, &sampling, &format);
+    const bool reminded = passes == 6;
+    const bool banned = passes == 8;
+    Expect(constrained && sampling.constraint &&
+               constrained->messages.size() ==
+                   request.messages.size() + (reminded ? 1 : 0) &&
+               constrained->reasoning.enabled.value_or(false) == banned &&
+               (accepts(*sampling.constraint->grammar, call) != banned),
+           passes == 5   ? "short growing-argument calls stay allowed"
+           : passes == 6 ? "six growing-argument calls add a reminder"
+                         : "eight growing-argument calls ban calls");
+  }
+  {
+    // Distinct arguments sharing a long prefix are progress, not a loop.
+    ChatRequest request;
+    request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
+    request.tool_choice = ChatRequest::ToolChoice::kAuto;
+    request.tools = {
+        {.name = "record",
+         .parameters_json =
+             R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})"}};
+    for (int attempt = 0; attempt < 8; ++attempt) {
+      auto& assistant = request.messages.emplace_back(
+          gufo::tokenization::ChatRole::kAssistant, "");
+      assistant.tool_calls.push_back(
+          {.id = "f" + std::to_string(attempt),
+           .name = "record",
+           .arguments = {{.name = "text",
+                          .value = "/very/long/shared/prefix/file" +
+                                   std::to_string(attempt) + ".txt"}}});
+      auto& tool =
+          request.messages.emplace_back(gufo::tokenization::ChatRole::kTool,
+                                        "contents " + std::to_string(attempt));
+      tool.tool_call_id = "f" + std::to_string(attempt);
+    }
+    gufo::sampling::SamplingConfig sampling;
+    std::optional<Constraint::ToolFormat> format;
+    const auto constrained =
+        gufo::server::ConstrainChatRequest(request, runner, &sampling, &format);
+    Expect(constrained && sampling.constraint &&
+               constrained->messages.size() == request.messages.size() &&
+               accepts(*sampling.constraint->grammar, call),
+           "distinct arguments sharing a prefix are not a drifting loop");
+  }
   for (const int passes : {1, 2, 3}) {
     // Plain-chat loops have no tool grammar; repeated assistant texts still
     // get the reminder without adding a constraint.

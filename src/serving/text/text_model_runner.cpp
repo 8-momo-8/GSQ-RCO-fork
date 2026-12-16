@@ -186,6 +186,26 @@ int RepeatingHistoryLevel(const ChatRequest& request) {
     else if (repeats == 4)
       level = std::max(level, 1);
   }
+  // Drifting arguments loop: the model keeps calling the same tool and
+  // growing the same argument by a word or two each turn without progress
+  // (for example an endlessly refined search query). A pure prefix-extension
+  // chain does not flag distinct requests whose arguments merely share a path.
+  int drifting = 0;
+  for (std::size_t index = call_shapes.size(); index > 1; --index) {
+    const auto& previous = call_shapes[index - 2];
+    const auto& current = call_shapes[index - 1];
+    const std::size_t growth =
+        current.size() > previous.size() ? current.size() - previous.size() : 0;
+    if (previous.empty() || growth == 0 ||
+        !std::string_view(current).starts_with(previous) ||
+        growth > std::max<std::size_t>(8, previous.size() / 4))
+      break;
+    ++drifting;
+  }
+  if (drifting >= 7)
+    level = std::max(level, 2);
+  else if (drifting >= 5)
+    level = std::max(level, 1);
   if (texts.size() >= 2) {
     const int run = TrailingRun(texts);
     if (run >= 3)
