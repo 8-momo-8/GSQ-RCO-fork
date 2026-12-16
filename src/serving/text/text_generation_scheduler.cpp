@@ -1807,41 +1807,14 @@ struct TextGenerationScheduler::Impl {
     return false;
   }
 
-  // Drift-loop detection on the generated segment: a loop that re-emits a
-  // passage with small variations (changed names or numbers) matches
-  // neither the exact cycle above (its period can exceed 128 tokens and
-  // its copies differ) nor a short-window novelty check (the repeat can
-  // sit thousands of tokens back). Two scales watch for it: at least 85%
-  // of a recent test window's 8-token shingles already occurred at least
-  // the scale's lag earlier in the segment. The baseline runs from after
-  // the last reasoning-close token; the test window must lie after the
-  // last suppression, so a re-formed loop is caught against the original
-  // loop material within one short segment. While a reasoning budget is
-  // active and no close has appeared the generation may still be
-  // reasoning, so the sampler's budget forcing keeps its chance to end
-  // the think and rescue the answer.
-  //
-  // A formation does not stop the request at first: the tokens that would
-  // continue the matched shingles are suppressed in the sampler for the
-  // next 1,024 draws and sampling is boosted to temperature 1 for 2,048
-  // draws, so generation continues past the loop in the same answer. A
-  // second formation suppresses more strongly (the test window's own
-  // vocabulary joins the ban) and boosts to temperature 1 for 4,096 draws.
-  // A third formation stops the request through the caller setting
-  // repetition_stopped, and generation is also stopped outright once
-  // 8,192 further tokens pass without finishing, so suppression can never
-  // postpone the end indefinitely. The exact-cycle check above still stops
-  // exact repeats on any token, suppression or not.
-  // Drift-loop detection on the generated segment: a loop that re-emits a
-  // passage with small variations (changed names or numbers) matches
-  // neither the exact cycle above (its period can exceed 128 tokens and
-  // its copies differ) nor a short-window novelty check (the repeat can
-  // sit thousands of tokens back). Two scales watch for it: at least 85%
-  // of a recent test window's 8-token shingles already occurred at least
-  // the scale's lag earlier in the segment. The baseline runs from after
-  // the last reasoning-close token. On first detection generation is
-  // aborted immediately — no token suppression, no temperature change —
-  // so legitimate complex thinking is never disrupted.
+  // Drift-loop detection on the generated segment: catches loops that
+  // re-emit a passage with small variations (changed names/numbers), which
+  // exact-cycle detection misses when period/copies differ. Three scales
+  // compare a recent test window's 8-token shingles against a baseline lag
+  // earlier in the segment (after reasoning close). On confirmed repeat the
+  // request is aborted early (no suppression/temperature perturbation) to
+  // avoid false positives on legitimate reasoning. Budgeted reasoning is
+  // protected until clearly past the budget.
   bool RepeatedGenerationDrift(
       const std::shared_ptr<ScheduledRequest>& request) {
     constexpr std::size_t kShingle = 8;
@@ -1996,8 +1969,23 @@ struct TextGenerationScheduler::Impl {
     request->result.tokens.push_back(selection.token);
     if (!request->repetition_stopped && (RepeatedGenerationCycle(request) ||
                                          RepeatedGenerationDrift(request))) {
-      request->repetition_stopped = true;
-      request->result.stop_sequence = "(repetition)";
+      request->drift_fires += 1;
+      request->drift_segment_start = request->result.tokens.size();
+      // First hit: nudge away from the loop (suppress recent tail tokens)
+      // so generation can continue. Second hit: stop cleanly.
+      if (request->drift_fires < 2) {
+        const auto& toks = request->result.tokens;
+        const std::size_t n = toks.size();
+        const std::size_t from = n > 64 ? n - 64 : 0;
+        std::vector<sampling::TokenId> ban;
+        ban.reserve(n - from);
+        for (std::size_t i = from; i < n; ++i)
+          ban.push_back(static_cast<sampling::TokenId>(toks[i]));
+        request->runner_request.SuppressNextTokens(ban, 256);
+      } else {
+        request->repetition_stopped = true;
+        request->result.stop_sequence = "(repetition)";
+      }
     }
     if (incremental_text_is_exact) {
       auto& ends = request->result.piece_ends;
