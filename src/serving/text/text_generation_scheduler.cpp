@@ -1404,7 +1404,7 @@ struct TextGenerationScheduler::Impl {
   }
 
   // Detect inter-turn loops: prompt tail contains same token block repeated
-  // 3+ times consecutively. Nudge by suppressing that block briefly.
+  // 2+ times consecutively. Nudge by suppressing that block briefly.
   void NudgePromptLoop(const std::shared_ptr<ScheduledRequest>& request) {
     if (!request->runner_request)
       return;
