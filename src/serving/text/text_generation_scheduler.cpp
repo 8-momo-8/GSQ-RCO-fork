@@ -1811,9 +1811,9 @@ struct TextGenerationScheduler::Impl {
   // re-emit a passage with small variations (changed names/numbers), which
   // exact-cycle detection misses when period/copies differ. Three scales
   // compare a recent test window's 8-token shingles against a baseline lag
-  // earlier in the segment (after reasoning close). On first confirmed
-  // repeat the recent tail is suppressed briefly so generation can escape;
-  // a second formation aborts cleanly. Budgeted reasoning is protected
+  // earlier in the segment (after reasoning close). On confirmed repeat the
+  // request is aborted early (no suppression/temperature perturbation) to
+  // avoid false positives and speed loss. Budgeted reasoning is protected
   // until clearly past the budget.
   bool RepeatedGenerationDrift(
       const std::shared_ptr<ScheduledRequest>& request) {
@@ -1969,23 +1969,8 @@ struct TextGenerationScheduler::Impl {
     request->result.tokens.push_back(selection.token);
     if (!request->repetition_stopped && (RepeatedGenerationCycle(request) ||
                                          RepeatedGenerationDrift(request))) {
-      request->drift_fires += 1;
-      request->drift_segment_start = request->result.tokens.size();
-      // First hit: nudge away from the loop (suppress recent tail tokens)
-      // so generation can continue. Second hit: stop cleanly.
-      if (request->drift_fires < 2) {
-        const auto& toks = request->result.tokens;
-        const std::size_t n = toks.size();
-        const std::size_t from = n > 64 ? n - 64 : 0;
-        std::vector<sampling::TokenId> ban;
-        ban.reserve(n - from);
-        for (std::size_t i = from; i < n; ++i)
-          ban.push_back(static_cast<sampling::TokenId>(toks[i]));
-        request->runner_request.SuppressNextTokens(ban, 256);
-      } else {
-        request->repetition_stopped = true;
-        request->result.stop_sequence = "(repetition)";
-      }
+      request->repetition_stopped = true;
+      request->result.stop_sequence = "(repetition)";
     }
     if (incremental_text_is_exact) {
       auto& ends = request->result.piece_ends;
