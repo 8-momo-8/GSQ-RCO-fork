@@ -162,6 +162,7 @@ struct ScheduledRequest {
   // formation after the strongest suppression stops the request).
   std::size_t drift_segment_start{0};
   std::size_t drift_fires{0};
+  bool prompt_loop_checked{false};
   LogprobDecoder logprob_decoder;
 
   std::mutex output_mutex;

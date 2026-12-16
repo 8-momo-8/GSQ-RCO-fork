@@ -1403,6 +1403,50 @@ struct TextGenerationScheduler::Impl {
                         "requests")));
   }
 
+  // Detect inter-turn loops: prompt tail contains same token block repeated
+  // 3+ times consecutively. Nudge by suppressing that block briefly.
+  void NudgePromptLoop(const std::shared_ptr<ScheduledRequest>& request) {
+    if (!request->runner_request)
+      return;
+    const auto& p = request->prompt;
+    const std::size_t n = p.size();
+    if (n < 64)
+      return;
+    for (std::size_t len = 16; len <= 256 && len * 3 <= n; ++len) {
+      bool match = true;
+      for (std::size_t i = 0; i < len; ++i) {
+        if (p[n - 1 - i] != p[n - 1 - i - len]) {
+          match = false;
+          break;
+        }
+      }
+      if (!match)
+        continue;
+      std::size_t reps = 2;
+      while ((reps + 1) * len <= n) {
+        bool ok = true;
+        for (std::size_t i = 0; i < len; ++i) {
+          if (p[n - 1 - i - reps * len] != p[n - 1 - i]) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok)
+          break;
+        ++reps;
+      }
+      if (reps < 3)
+        continue;
+      std::vector<sampling::TokenId> ban;
+      ban.reserve(len);
+      const std::size_t start = n - len;
+      for (std::size_t i = start; i < n; ++i)
+        ban.push_back(static_cast<sampling::TokenId>(p[i]));
+      request->runner_request.SuppressNextTokens(ban, 64);
+      return;
+    }
+  }
+
   void Admit(std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
              std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
              std::deque<std::shared_ptr<ScheduledRequest>>& capturing,
@@ -2845,6 +2889,10 @@ struct TextGenerationScheduler::Impl {
         LeaveRunnable(*request);
         capturing.push_back(std::move(request));
       } else if (request->runner_request.prefill_complete()) {
+        if (!request->prompt_loop_checked) {
+          request->prompt_loop_checked = true;
+          NudgePromptLoop(request);
+        }
         request->decode_due = true;
         decoding.push_back(std::move(request));
       } else {
