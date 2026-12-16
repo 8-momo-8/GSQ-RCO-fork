@@ -1855,11 +1855,11 @@ struct TextGenerationScheduler::Impl {
     };
     constexpr Scale kScales[] = {
         // Tight loops: catch the first repeat of a short block early.
-        {.test_tokens = 128,
-         .lag_tokens = 128,
+        {.test_tokens = 64,
+         .lag_tokens = 64,
          .max_baseline = 2048,
-         .min_segment = 256,
-         .min_repeat_fraction = 0.90},
+         .min_segment = 128,
+         .min_repeat_fraction = 0.92},
         // Short-period loops: detectable just past one repeat period.
         {.test_tokens = 256,
          .lag_tokens = 256,
