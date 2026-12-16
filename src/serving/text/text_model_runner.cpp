@@ -109,6 +109,7 @@ int RepeatingHistoryLevel(const ChatRequest& request) {
       results.emplace(message.tool_call_id, message.content);
   }
   std::vector<std::string> calls;
+  std::vector<std::string> call_shapes;
   std::vector<std::string> texts;
   // Tool calls count only in the current task segment (after the last user
   // turn); assistant texts count across user turns too, since plain-chat
@@ -135,21 +136,24 @@ int RepeatingHistoryLevel(const ChatRequest& request) {
       continue;
     }
     for (const auto& call : message.tool_calls) {
-      std::string identity = call.name;
+      std::string shape = call.name;
       for (const auto& argument : call.arguments) {
-        identity.push_back('\x1f');
-        identity.append(argument.name);
-        identity.push_back('=');
-        identity.append(argument.value);
+        shape.push_back('\x1f');
+        shape.append(argument.name);
+        shape.push_back('=');
+        shape.append(argument.value);
       }
+      std::string identity = shape;
       if (const auto found = results.find(call.id); found != results.end()) {
         identity.push_back('\x1e');
         identity.append(found->second);
       }
       calls.push_back(std::move(identity));
+      call_shapes.push_back(std::move(shape));
     }
   }
   std::ranges::reverse(calls);
+  std::ranges::reverse(call_shapes);
   std::ranges::reverse(texts);
   int level = 0;
   if (calls.size() >= 4) {
@@ -163,6 +167,23 @@ int RepeatingHistoryLevel(const ChatRequest& request) {
     if (repeats >= 4)
       level = std::max(level, 2);
     else if (repeats == 3)
+      level = std::max(level, 1);
+  }
+  // Non-deterministic tools (web search, fetch) return slightly different
+  // results for the same call, so requiring identical results hides a repeated
+  // call that makes no progress. Catch the call shape itself at higher
+  // thresholds; the identical-result rule above still fires earlier.
+  if (call_shapes.size() >= 6) {
+    const int run = TrailingRun(call_shapes);
+    if (run >= 8)
+      level = std::max(level, 2);
+    else if (run >= 6)
+      level = std::max(level, 1);
+    const int repeats = TrailingRepeats(
+        call_shapes, std::min<std::size_t>(16, call_shapes.size() / 2));
+    if (repeats >= 5)
+      level = std::max(level, 2);
+    else if (repeats == 4)
       level = std::max(level, 1);
   }
   if (texts.size() >= 2) {

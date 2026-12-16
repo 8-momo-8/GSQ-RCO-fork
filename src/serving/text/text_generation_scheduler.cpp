@@ -1404,15 +1404,16 @@ struct TextGenerationScheduler::Impl {
   }
 
   // Detect inter-turn loops: prompt tail contains same token block repeated
-  // 2+ times consecutively. Nudge by suppressing that block briefly.
+  // 2+ times consecutively. Nudge only the opening token(s) of the repeated
+  // block so generation diverges without suppressing unrelated vocabulary.
   void NudgePromptLoop(const std::shared_ptr<ScheduledRequest>& request) {
     if (!request->runner_request)
       return;
     const auto& p = request->prompt;
     const std::size_t n = p.size();
-    if (n < 64)
+    if (n < 32)
       return;
-    for (std::size_t len = 16; len <= 256 && len * 3 <= n; ++len) {
+    for (std::size_t len = 8; len <= 256 && len * 2 <= n; ++len) {
       bool match = true;
       for (std::size_t i = 0; i < len; ++i) {
         if (p[n - 1 - i] != p[n - 1 - i - len]) {
@@ -1435,14 +1436,15 @@ struct TextGenerationScheduler::Impl {
           break;
         ++reps;
       }
-      if (reps < 3)
+      if (reps < 2)
         continue;
-      std::vector<sampling::TokenId> ban;
-      ban.reserve(len);
       const std::size_t start = n - len;
-      for (std::size_t i = start; i < n; ++i)
-        ban.push_back(static_cast<sampling::TokenId>(p[i]));
-      request->runner_request.SuppressNextTokens(ban, 64);
+      const std::size_t count = std::min<std::size_t>(2, len);
+      std::vector<sampling::TokenId> ban;
+      ban.reserve(count);
+      for (std::size_t i = 0; i < count; ++i)
+        ban.push_back(static_cast<sampling::TokenId>(p[start + i]));
+      request->runner_request.SuppressNextTokens(ban, 16);
       return;
     }
   }
@@ -1859,8 +1861,11 @@ struct TextGenerationScheduler::Impl {
   // immediately (speed-safe); strong long loops get one light nudge then
   // abort. Budgeted reasoning is protected until clearly past the budget.
   // Returns 0=no drift, 1=tight/short drift, 2=strong long drift.
-  int RepeatedGenerationDrift(
-      const std::shared_ptr<ScheduledRequest>& request) {
+  // On drift, `loop_tokens` receives the continuation tokens of the repeated
+  // shingles so the nudge suppresses only loop-advancing tokens (DRY-style)
+  // rather than the whole recent vocabulary that prompt lookup relies on.
+  int RepeatedGenerationDrift(const std::shared_ptr<ScheduledRequest>& request,
+                              std::vector<sampling::TokenId>& loop_tokens) {
     constexpr std::size_t kShingle = 8;
     constexpr std::size_t kCheckEvery = 64;
     struct Scale {
@@ -1966,16 +1971,26 @@ struct TextGenerationScheduler::Impl {
       }
       std::size_t tested = 0;
       std::size_t repeated = 0;
+      std::vector<sampling::TokenId> repeated_next;
       for (std::size_t at = test_begin; at + kShingle <= n; ++at) {
         ++tested;
         const auto found = continuation.find(shingle(tokens, at));
-        if (found != continuation.end())
+        if (found != continuation.end()) {
           ++repeated;
+          repeated_next.push_back(found->second);
+        }
       }
       if (tested == 0 ||
           static_cast<double>(repeated) / static_cast<double>(tested) <
               scale.min_repeat_fraction)
         continue;
+      std::ranges::sort(repeated_next);
+      repeated_next.erase(
+          std::unique(repeated_next.begin(), repeated_next.end()),
+          repeated_next.end());
+      if (repeated_next.size() > 8)
+        repeated_next.resize(8);
+      loop_tokens = std::move(repeated_next);
       return si == 0 ? 1 : 2;
     }
     return 0;
@@ -2015,21 +2030,23 @@ struct TextGenerationScheduler::Impl {
     const std::size_t token_count = request->result.tokens.size();
     if (!request->repetition_stopped && token_count % 32 == 0) {
       const bool cycle = RepeatedGenerationCycle(request);
-      const int drift = cycle ? 0 : RepeatedGenerationDrift(request);
+      std::vector<sampling::TokenId> loop_tokens;
+      const int drift =
+          cycle ? 0 : RepeatedGenerationDrift(request, loop_tokens);
       if (cycle || drift > 0) {
         request->drift_fires += 1;
         request->drift_segment_start = request->result.tokens.size();
         // Tight/short drift: abort immediately (speed-safe). Long strong
-        // drift: nudge once (light suppression) then abort on repeat.
+        // drift: nudge once by suppressing only the loop-continuation tokens,
+        // then abort on repeat.
         if (drift == 2 && request->drift_fires < 2) {
-          const auto& toks = request->result.tokens;
-          const std::size_t n = toks.size();
-          const std::size_t from = n > 16 ? n - 16 : 0;
-          std::vector<sampling::TokenId> ban;
-          ban.reserve(n - from);
-          for (std::size_t i = from; i < n; ++i)
-            ban.push_back(static_cast<sampling::TokenId>(toks[i]));
-          request->runner_request.SuppressNextTokens(ban, 64);
+          if (loop_tokens.empty()) {
+            const auto& toks = request->result.tokens;
+            const std::size_t n = toks.size();
+            for (std::size_t i = n > 2 ? n - 2 : 0; i < n; ++i)
+              loop_tokens.push_back(static_cast<sampling::TokenId>(toks[i]));
+          }
+          request->runner_request.SuppressNextTokens(loop_tokens, 16);
         } else {
           request->repetition_stopped = true;
           request->result.stop_sequence = "(repetition)";

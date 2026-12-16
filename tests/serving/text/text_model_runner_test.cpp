@@ -1844,6 +1844,46 @@ void TestProviderToolDialectSelection() {
                accepts(*sampling.constraint->grammar, call),
            "the same call with different results is not a loop");
   }
+  for (const int passes : {5, 6, 8}) {
+    // A nondeterministic tool (web search) returns slightly different results
+    // for the same call. Its repeated call shape still counts as a loop at the
+    // higher thresholds, so the reminder/ban breaks it.
+    ChatRequest request;
+    request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
+    request.tool_choice = ChatRequest::ToolChoice::kAuto;
+    request.tools = {
+        {.name = "record",
+         .parameters_json =
+             R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})"}};
+    for (int attempt = 0; attempt < passes; ++attempt) {
+      auto& assistant = request.messages.emplace_back(
+          gufo::tokenization::ChatRole::kAssistant, "");
+      assistant.tool_calls.push_back(
+          {.id = "w" + std::to_string(attempt),
+           .name = "record",
+           .arguments = {{.name = "text", .value = "same"}}});
+      auto& tool = request.messages.emplace_back(
+          gufo::tokenization::ChatRole::kTool,
+          "result " + std::to_string(attempt) + " extra text");
+      tool.tool_call_id = "w" + std::to_string(attempt);
+    }
+    gufo::sampling::SamplingConfig sampling;
+    std::optional<Constraint::ToolFormat> format;
+    const auto constrained =
+        gufo::server::ConstrainChatRequest(request, runner, &sampling, &format);
+    const bool reminded = passes == 6;
+    const bool banned = passes == 8;
+    Expect(constrained && sampling.constraint &&
+               (accepts(*sampling.constraint->grammar, call) != banned) &&
+               constrained->messages.size() ==
+                   request.messages.size() + (reminded ? 1 : 0) &&
+               constrained->reasoning.enabled.value_or(false) == banned,
+           passes == 5
+               ? "few repeated calls with changing results are not a loop"
+           : passes == 6
+               ? "six repeated calls with changing results add a reminder"
+               : "eight repeated calls with changing results ban calls");
+  }
   // ToolGrammarSyntax and ReasoningGrammarMarkers select the grammar's
   // spelling; parsing keeps the published dialect.
   {
