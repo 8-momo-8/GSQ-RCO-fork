@@ -1811,11 +1811,11 @@ struct TextGenerationScheduler::Impl {
   // re-emit a passage with small variations (changed names/numbers), which
   // exact-cycle detection misses when period/copies differ. Three scales
   // compare a recent test window's 8-token shingles against a baseline lag
-  // earlier in the segment (after reasoning close). On first confirmed
-  // repeat a light nudge suppresses a small tail briefly so generation can
-  // continue; a second formation aborts cleanly. Budgeted reasoning is
-  // protected until clearly past the budget.
-  bool RepeatedGenerationDrift(
+  // earlier in the segment (after reasoning close). Tight short loops abort
+  // immediately (speed-safe); strong long loops get one light nudge then
+  // abort. Budgeted reasoning is protected until clearly past the budget.
+  // Returns 0=no drift, 1=tight/short drift, 2=strong long drift.
+  int RepeatedGenerationDrift(
       const std::shared_ptr<ScheduledRequest>& request) {
     constexpr std::size_t kShingle = 8;
     constexpr std::size_t kCheckEvery = 64;
@@ -1850,7 +1850,7 @@ struct TextGenerationScheduler::Impl {
     const auto& tokens = request->result.tokens;
     const std::size_t n = tokens.size();
     if (n < kScales[0].min_segment || n % kCheckEvery != 0)
-      return false;
+      return 0;
     // The baseline runs from the segment origin (after the last
     // reasoning close); the test window must lie after the segment
     // origin so a re-formed loop is caught against the original loop
@@ -1881,7 +1881,7 @@ struct TextGenerationScheduler::Impl {
           request->sampling.reasoning_budget) {
         const auto budget = request->sampling.reasoning_budget->tokens;
         if (n <= budget + 2048)
-          return false;
+          return 0;
       } else if (!closed) {
         origin = request->drift_segment_start;
       }
@@ -1889,7 +1889,7 @@ struct TextGenerationScheduler::Impl {
     const std::size_t test_floor =
         std::max(origin, request->drift_segment_start);
     if (n - test_floor < kScales[0].min_segment)
-      return false;
+      return 0;
     const auto shingle = [](const auto& span_tokens, std::size_t at) {
       std::uint64_t hash = 1469598103934665603ULL;
       for (std::size_t i = 0; i < kShingle; ++i) {
@@ -1899,7 +1899,8 @@ struct TextGenerationScheduler::Impl {
       }
       return hash;
     };
-    for (const auto scale : kScales) {
+    for (std::size_t si = 0; si < std::size(kScales); ++si) {
+      const auto scale = kScales[si];
       if (n - test_floor < scale.min_segment ||
           n - test_floor < scale.lag_tokens + scale.test_tokens)
         continue;
@@ -1931,9 +1932,9 @@ struct TextGenerationScheduler::Impl {
           static_cast<double>(repeated) / static_cast<double>(tested) <
               scale.min_repeat_fraction)
         continue;
-      return true;
+      return si == 0 ? 1 : 2;
     }
-    return false;
+    return 0;
   }
 
   [[nodiscard]] bool PublishSelection(
@@ -1967,24 +1968,27 @@ struct TextGenerationScheduler::Impl {
     request->generated_output_bytes += selection.piece.size();
     const auto* logprobs = RetainLogprobs(request, selection.logprobs);
     request->result.tokens.push_back(selection.token);
-    if (!request->repetition_stopped && (RepeatedGenerationCycle(request) ||
-                                         RepeatedGenerationDrift(request))) {
-      request->drift_fires += 1;
-      request->drift_segment_start = request->result.tokens.size();
-      // First hit: light nudge (suppress a small recent tail briefly) so
-      // generation can continue. Second hit: abort cleanly.
-      if (request->drift_fires < 2) {
-        const auto& toks = request->result.tokens;
-        const std::size_t n = toks.size();
-        const std::size_t from = n > 16 ? n - 16 : 0;
-        std::vector<sampling::TokenId> ban;
-        ban.reserve(n - from);
-        for (std::size_t i = from; i < n; ++i)
-          ban.push_back(static_cast<sampling::TokenId>(toks[i]));
-        request->runner_request.SuppressNextTokens(ban, 64);
-      } else {
-        request->repetition_stopped = true;
-        request->result.stop_sequence = "(repetition)";
+    if (!request->repetition_stopped) {
+      const bool cycle = RepeatedGenerationCycle(request);
+      const int drift = cycle ? 0 : RepeatedGenerationDrift(request);
+      if (cycle || drift > 0) {
+        request->drift_fires += 1;
+        request->drift_segment_start = request->result.tokens.size();
+        // Tight/short drift: abort immediately (speed-safe). Long strong
+        // drift: nudge once (light suppression) then abort on repeat.
+        if (drift == 2 && request->drift_fires < 2) {
+          const auto& toks = request->result.tokens;
+          const std::size_t n = toks.size();
+          const std::size_t from = n > 16 ? n - 16 : 0;
+          std::vector<sampling::TokenId> ban;
+          ban.reserve(n - from);
+          for (std::size_t i = from; i < n; ++i)
+            ban.push_back(static_cast<sampling::TokenId>(toks[i]));
+          request->runner_request.SuppressNextTokens(ban, 64);
+        } else {
+          request->repetition_stopped = true;
+          request->result.stop_sequence = "(repetition)";
+        }
       }
     }
     if (incremental_text_is_exact) {
