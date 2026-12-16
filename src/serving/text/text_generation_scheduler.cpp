@@ -1811,10 +1811,10 @@ struct TextGenerationScheduler::Impl {
   // re-emit a passage with small variations (changed names/numbers), which
   // exact-cycle detection misses when period/copies differ. Three scales
   // compare a recent test window's 8-token shingles against a baseline lag
-  // earlier in the segment (after reasoning close). On confirmed repeat the
-  // request is aborted early (no suppression/temperature perturbation) to
-  // avoid false positives on legitimate reasoning. Budgeted reasoning is
-  // protected until clearly past the budget.
+  // earlier in the segment (after reasoning close). On first confirmed
+  // repeat the recent tail is suppressed briefly so generation can escape;
+  // a second formation aborts cleanly. Budgeted reasoning is protected
+  // until clearly past the budget.
   bool RepeatedGenerationDrift(
       const std::shared_ptr<ScheduledRequest>& request) {
     constexpr std::size_t kShingle = 8;
