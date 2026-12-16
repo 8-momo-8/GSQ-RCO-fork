@@ -1968,7 +1968,8 @@ struct TextGenerationScheduler::Impl {
     request->generated_output_bytes += selection.piece.size();
     const auto* logprobs = RetainLogprobs(request, selection.logprobs);
     request->result.tokens.push_back(selection.token);
-    if (!request->repetition_stopped) {
+    const std::size_t token_count = request->result.tokens.size();
+    if (!request->repetition_stopped && token_count % 32 == 0) {
       const bool cycle = RepeatedGenerationCycle(request);
       const int drift = cycle ? 0 : RepeatedGenerationDrift(request);
       if (cycle || drift > 0) {
