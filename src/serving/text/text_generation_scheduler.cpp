@@ -1893,12 +1893,17 @@ struct TextGenerationScheduler::Impl {
       }
       // No close token in reach: with a reasoning budget the sampler is
       // still in (or may yet enter) reasoning, and its forcing owns the
-      // rescue; without one the segment runs from the last restart.
+      // rescue. Once generation is clearly past the budget the close token
+      // may have scrolled out of the scan window; treat the rest as the
+      // answer phase so drift detection still applies.
       if (!closed && request->drift_segment_start == 0 &&
-          request->sampling.reasoning_budget)
-        return false;
-      if (!closed)
+          request->sampling.reasoning_budget) {
+        const auto budget = request->sampling.reasoning_budget->tokens;
+        if (n <= budget + 2048)
+          return false;
+      } else if (!closed) {
         origin = request->drift_segment_start;
+      }
     }
     const std::size_t test_floor =
         std::max(origin, request->drift_segment_start);
