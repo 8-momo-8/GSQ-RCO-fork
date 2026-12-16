@@ -140,6 +140,8 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
         if constexpr (std::is_same_v<Request, DecodeRequest>) {
           r.sampler->RestoreDrawState(draws[i]);
           session.lookup_.Restore(lookup_states[i]);
+          if (session.sam_enabled_)
+            session.sam_.Restore();
         }
         // Under TP the peer rank ran this member in the batch: alone here,
         // its exchanges would not match the peer's.

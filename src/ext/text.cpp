@@ -126,6 +126,17 @@ TextModelRunner::BuildReasoningBudget(std::size_t tokens,
   auto budget = std::make_shared<sampling::ReasoningBudget>();
   budget->tokens = tokens;
   budget->forced.assign(forced.begin(), forced.end());
+  // The loop guard closes a degenerate thinking cycle with a short stop note
+  // (as qwen4_fast does) so the answer is generated instead of continuing it.
+  static constexpr std::string_view kLoopNote =
+      "\n\nI am repeating myself; let me stop thinking and give a direct "
+      "answer now.";
+  const auto note = Tokenize(kLoopNote);
+  if (!note.empty()) {
+    budget->loop_forced.assign(note.begin(), note.end());
+    budget->loop_forced.insert(budget->loop_forced.end(), forced.begin(),
+                               forced.end());
+  }
   for (const auto end : tags.ends) {
     const auto token = TokenizeControl(end);
     if (token.size() != 1)

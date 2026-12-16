@@ -34,6 +34,9 @@ public:
 struct ReasoningBudget {
   std::size_t tokens{0};
   std::vector<TokenId> forced;
+  /// Forced tokens when the reasoning loop guard fires: a short stop note
+  /// followed by the same reasoning-end tokens. Empty falls back to `forced`.
+  std::vector<TokenId> loop_forced;
   std::vector<TokenId> ends;
   std::vector<TokenId> prompt;
   /// Set when the output opens reasoning itself: the budget starts after this
@@ -203,6 +206,7 @@ public:
     ReasoningPhase phase{ReasoningPhase::kOff};
     std::size_t remaining{0};
     std::size_t forced{0};
+    bool loop{false};
     std::vector<TokenId> reasoning_tail;
     // Drift suppression counters, rewound with the draw state like the
     // reasoning machine so a replayed draw suppresses identically.
@@ -211,8 +215,8 @@ public:
   };
   [[nodiscard]] DrawState SaveDrawState() const noexcept {
     return {rng_state_,           pending_sample_,   reasoning_phase_,
-            reasoning_remaining_, reasoning_forced_, reasoning_tail_,
-            suppressed_,          temperature_boost_};
+            reasoning_remaining_, reasoning_forced_, reasoning_loop_,
+            reasoning_tail_,      suppressed_,       temperature_boost_};
   }
   void RestoreDrawState(DrawState state) noexcept {
     rng_state_ = state.rng;
@@ -220,6 +224,7 @@ public:
     reasoning_phase_ = state.phase;
     reasoning_remaining_ = state.remaining;
     reasoning_forced_ = state.forced;
+    reasoning_loop_ = state.loop;
     reasoning_tail_ = std::move(state.reasoning_tail);
     suppressed_ = std::move(state.suppressed);
     temperature_boost_ = state.temperature_boost;
@@ -322,6 +327,7 @@ private:
   ReasoningPhase reasoning_phase_{ReasoningPhase::kOff};
   std::size_t reasoning_remaining_{0};
   std::size_t reasoning_forced_{0};
+  bool reasoning_loop_{false};
   /// Recent reasoning-phase tokens (capped) for the loop guard: an exact
   /// repeating tail cycle closes reasoning early, like a spent budget.
   std::vector<TokenId> reasoning_tail_;

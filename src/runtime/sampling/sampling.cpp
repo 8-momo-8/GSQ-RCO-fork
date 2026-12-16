@@ -706,13 +706,20 @@ void SamplerState::Accept(TokenId token) {
 }
 
 std::optional<TokenId> SamplerState::ForcedToken() const noexcept {
-  if (reasoning_phase_ == ReasoningPhase::kForcing)
-    return config_.reasoning_budget->forced[reasoning_forced_];
+  if (reasoning_phase_ == ReasoningPhase::kForcing) {
+    const auto& budget = *config_.reasoning_budget;
+    const auto& forced = reasoning_loop_ && !budget.loop_forced.empty()
+                             ? budget.loop_forced
+                             : budget.forced;
+    if (reasoning_forced_ < forced.size())
+      return forced[reasoning_forced_];
+  }
   return std::nullopt;
 }
 
 void SamplerState::StartReasoning() {
   reasoning_phase_ = ReasoningPhase::kOff;
+  reasoning_loop_ = false;
   const auto& budget = config_.reasoning_budget;
   if (!budget)
     return;
@@ -729,6 +736,7 @@ void SamplerState::OpenReasoning() {
   const auto& budget = *config_.reasoning_budget;
   reasoning_remaining_ = budget.tokens;
   reasoning_forced_ = 0;
+  reasoning_loop_ = false;
   reasoning_tail_.clear();
   reasoning_phase_ =
       budget.tokens == 0 ? ReasoningPhase::kForcing : ReasoningPhase::kCounting;
@@ -781,10 +789,16 @@ void SamplerState::AdvanceReasoning(TokenId token) {
                !(*budget.blank)[token])
         reasoning_phase_ = ReasoningPhase::kOff;
       return;
-    case ReasoningPhase::kForcing:
-      if (++reasoning_forced_ >= budget.forced.size())
+    case ReasoningPhase::kForcing: {
+      const auto& forced = reasoning_loop_ && !budget.loop_forced.empty()
+                               ? budget.loop_forced
+                               : budget.forced;
+      if (++reasoning_forced_ >= forced.size()) {
         reasoning_phase_ = ReasoningPhase::kOff;
+        reasoning_loop_ = false;
+      }
       return;
+    }
     case ReasoningPhase::kCounting:
     case ReasoningPhase::kWaitingUtf8:
       break;
@@ -801,8 +815,17 @@ void SamplerState::AdvanceReasoning(TokenId token) {
     reasoning_tail_.erase(reasoning_tail_.begin(),
                           reasoning_tail_.begin() + 512);
   bool spent = reasoning_phase_ == ReasoningPhase::kWaitingUtf8;
-  if (reasoning_phase_ == ReasoningPhase::kCounting)
-    spent = --reasoning_remaining_ == 0 || ReasoningLoopAtTail(reasoning_tail_);
+  if (reasoning_phase_ == ReasoningPhase::kCounting) {
+    const bool exhausted = --reasoning_remaining_ == 0;
+    const bool loop = !exhausted && ReasoningLoopAtTail(reasoning_tail_);
+    if (exhausted) {
+      reasoning_loop_ = false;
+      spent = true;
+    } else if (loop) {
+      reasoning_loop_ = true;
+      spent = true;
+    }
+  }
   if (!spent)
     return;
   if (complete) {

@@ -127,6 +127,40 @@ void TestReasoningLoopGuardForcesTheEnd() {
          "guard refires identically after restore (seeded replay)");
 }
 
+void TestReasoningLoopGuardStopsWithNote() {
+  SamplingConfig config;
+  auto budget = std::make_shared<ReasoningBudget>();
+  budget->tokens = 100000;
+  budget->forced = {3};
+  budget->loop_forced = {4, 5, 3};
+  budget->ends = {3};
+  config.reasoning_budget = budget;
+  SamplerState sampler(config);
+  const std::vector<TokenId> block{6, 7, 6, 7, 6, 7};
+  for (int rep = 0; rep < 16; ++rep)
+    for (const TokenId token : block)
+      sampler.Accept(token);
+  Expect(sampler.ForcedToken() == TokenId{4},
+         "loop guard forces the stop note before the reasoning end");
+  sampler.Accept(4);
+  Expect(sampler.ForcedToken() == TokenId{5}, "stop note token two");
+  sampler.Accept(5);
+  Expect(sampler.ForcedToken() == TokenId{3}, "reasoning end follows note");
+  sampler.Accept(3);
+  Expect(!sampler.ForcedToken() && sampler.Sample(Logits(6)) == 6,
+         "sampling resumes after the loop stop note and end");
+  // Budget exhaustion still uses the plain forced end.
+  SamplingConfig short_config;
+  auto short_budget = std::make_shared<ReasoningBudget>(*budget);
+  short_budget->tokens = 2;
+  short_config.reasoning_budget = short_budget;
+  SamplerState exhausted(short_config);
+  exhausted.Accept(6);
+  exhausted.Accept(7);
+  Expect(exhausted.ForcedToken() == TokenId{3},
+         "budget exhaustion keeps the plain reasoning end");
+}
+
 void TestTokenSuppression() {
   SamplingConfig config;
   SamplerState sampler(config);
@@ -188,8 +222,7 @@ void TestSuppressionAppliesToSample() {
   sampler.SuppressTokens(winner, 2);
   Expect(sampler.Sample(logits) != 1 && sampler.Sample(logits) != 1,
          "suppressed samples skip the winner");
-  Expect(sampler.Sample(logits) == 1,
-         "suppression expires for samples too");
+  Expect(sampler.Sample(logits) == 1, "suppression expires for samples too");
   std::vector<float> flat(8, 2.0F);
   flat[0] = 3.0F;
   flat[1] = 2.9F;
@@ -1026,6 +1059,7 @@ int main() {
   TestRawLogprobs();
   TestReasoningBudgetForcesTheEnd();
   TestReasoningLoopGuardForcesTheEnd();
+  TestReasoningLoopGuardStopsWithNote();
   TestTokenSuppression();
   TestTemperatureBoost();
   TestSuppressionAppliesToSample();

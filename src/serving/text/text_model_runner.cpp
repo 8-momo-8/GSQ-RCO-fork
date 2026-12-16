@@ -110,6 +110,8 @@ int RepeatingHistoryLevel(const ChatRequest& request) {
   }
   std::vector<std::string> calls;
   std::vector<std::string> call_shapes;
+  std::vector<std::string> call_names;
+  std::vector<std::string> call_results;
   std::vector<std::string> texts;
   // Tool calls count only in the current task segment (after the last user
   // turn); assistant texts count across user turns too, since plain-chat
@@ -144,16 +146,22 @@ int RepeatingHistoryLevel(const ChatRequest& request) {
         shape.append(argument.value);
       }
       std::string identity = shape;
+      std::string result;
       if (const auto found = results.find(call.id); found != results.end()) {
+        result = found->second;
         identity.push_back('\x1e');
-        identity.append(found->second);
+        identity.append(result);
       }
+      call_names.push_back(call.name);
+      call_results.push_back(std::move(result));
       calls.push_back(std::move(identity));
       call_shapes.push_back(std::move(shape));
     }
   }
   std::ranges::reverse(calls);
   std::ranges::reverse(call_shapes);
+  std::ranges::reverse(call_names);
+  std::ranges::reverse(call_results);
   std::ranges::reverse(texts);
   int level = 0;
   if (calls.size() >= 4) {
@@ -205,6 +213,23 @@ int RepeatingHistoryLevel(const ChatRequest& request) {
   if (drifting >= 7)
     level = std::max(level, 2);
   else if (drifting >= 5)
+    level = std::max(level, 1);
+  // Repeated identical long tool failures with changing arguments: the model
+  // keeps reissuing a broken call (for example invalid JSON arguments).
+  int retries = 0;
+  if (!call_results.empty() && call_results.back().size() >= 64) {
+    const std::string_view prefix(call_results.back().data(), 64);
+    for (std::size_t index = call_results.size(); index > 0; --index) {
+      const auto& result = call_results[index - 1];
+      if (result.size() < 64 || std::string_view(result.data(), 64) != prefix ||
+          call_names[index - 1] != call_names.back())
+        break;
+      ++retries;
+    }
+  }
+  if (retries >= 3)
+    level = std::max(level, 2);
+  else if (retries >= 2)
     level = std::max(level, 1);
   if (texts.size() >= 2) {
     const int run = TrailingRun(texts);

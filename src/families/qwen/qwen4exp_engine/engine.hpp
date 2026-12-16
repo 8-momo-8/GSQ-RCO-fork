@@ -30,6 +30,7 @@
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
+#include "src/runtime/speculative/sam_lookup.hpp"
 
 namespace gufo::hip {
 class DeviceLoraModel;
@@ -610,6 +611,10 @@ private:
   MtpLengthController draft_length_;
   /// Index of tokens_ for prompt lookup (single-session MTP drafts).
   speculative::PromptLookup<> lookup_;
+  /// Suffix-automaton fallback finder, consulted only when PromptLookup
+  /// returns no match (GUFO_SAM_LOOKUP=1). Same gates and trust policy.
+  speculative::SamLookup<> sam_;
+  bool sam_enabled_{false};
   /// `--speculative auto` backend selection: EMA of committed tokens/sec
   /// per drafter (0 = unmeasured). Sampled requests always use DFlash2.
   double auto_ema_mtp_{0.0};

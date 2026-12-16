@@ -272,8 +272,7 @@ std::shared_ptr<Model> Model::Load(
   }
   const auto env_enabled_or_default = [](const char* name, bool fallback) {
     const char* value = std::getenv(name);
-    return value == nullptr ? fallback
-                            : value[0] != '\0' && value[0] != '0';
+    return value == nullptr ? fallback : value[0] != '\0' && value[0] != '0';
   };
   const char* npu_dir = std::getenv("GUFO_NPU_DIR");
   const bool npu_configured = m->device_->WantsNpu();
@@ -519,19 +518,17 @@ std::uint32_t Model::PrefillCapacity() const noexcept {
   // need 4096-row passes (PlanNpuWhole), so widen to that minimum when
   // whole NPU is configured but two-bank is off (UD builds).
   const std::uint32_t chunk =
-      two_bank_prefill_ ? std::max<std::uint32_t>(prefill_chunk_, 8192)
-      : whole_npu_prefill_
-          ? std::max<std::uint32_t>(prefill_chunk_, 4096)
-          : prefill_chunk_;
+      two_bank_prefill_    ? std::max<std::uint32_t>(prefill_chunk_, 8192)
+      : whole_npu_prefill_ ? std::max<std::uint32_t>(prefill_chunk_, 4096)
+                           : prefill_chunk_;
   return std::min(chunk, options_.max_context);
 }
 
 std::uint32_t Model::PrefillThroughCapacity() const noexcept {
   const std::uint32_t chunk =
-      two_bank_prefill_ ? std::max<std::uint32_t>(prefill_chunk_, 8192)
-      : whole_npu_prefill_
-          ? std::max<std::uint32_t>(prefill_chunk_, 4096)
-          : prefill_chunk_;
+      two_bank_prefill_    ? std::max<std::uint32_t>(prefill_chunk_, 8192)
+      : whole_npu_prefill_ ? std::max<std::uint32_t>(prefill_chunk_, 4096)
+                           : prefill_chunk_;
   return std::min(chunk + kPrefillTailTokens, options_.max_context);
 }
 
@@ -730,6 +727,13 @@ Session::Session(std::shared_ptr<Model> model,
               Dflash2Calibration{Dflash2ChainPrior()},
               Dflash2Rate{d2_costs_}})) {
   logits_.resize(model_->VocabSize());
+  // Opt-in (GUFO_SAM_LOOKUP=1): default-on measured harmful in repetitive
+  // contexts (depth-32768 tg 226 -> 116 tok/s even as fallback-only; see
+  // EXPERIMENTS.md). PromptLookup alone is the better default copy source.
+  sam_enabled_ = [] {
+    const char* v = std::getenv("GUFO_SAM_LOOKUP");
+    return v != nullptr && std::atoi(v) != 0;
+  }();
 }
 
 bool Session::SyncDraftVocab(std::string* error_msg) {
@@ -802,6 +806,8 @@ void Session::ResetImpl(bool reuse_scratch) {
   tokens_.clear();
   ForgetDraftVocab();
   lookup_.Clear();
+  if (sam_enabled_)
+    sam_.Clear();
   ResetThinkCloseCache();
   hidden_base_ = 0;
   draft_length_.Reset();
@@ -1046,6 +1052,8 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   tokens_ = std::move(tokens);
   ForgetDraftVocab();
   lookup_.Restore(header.lookup);
+  if (sam_enabled_)
+    sam_.Restore();
   ResetThinkCloseCache();
   logits_ = std::move(logits);
   hidden_base_ = info.position - info.hidden_rows;
@@ -1606,9 +1614,18 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
   const std::size_t gate = pending.sampled || long_match
                                ? speculative::PromptLookup<>::kSampledMinMatch
                                : speculative::PromptLookup<>::kMinMatch;
-  auto match =
-      lookup_.Find(tokens_, pending.chain, gate, require_resume);
-  const std::size_t source_indexed = lookup_.IndexedTokens();
+  auto match = lookup_.Find(tokens_, pending.chain, gate, require_resume);
+  std::size_t source_indexed = lookup_.IndexedTokens();
+  if (match.length == 0 && sam_enabled_ && !require_resume) {
+    // Suffix-automaton fallback: longest earlier suffix over the whole
+    // indexed source, under the same gate (opt-in: default-on measured
+    // harmful in repetitive contexts; see EXPERIMENTS.md).
+    const auto sm = sam_.Find(tokens_, pending.chain, gate);
+    if (sm.length >= gate) {
+      match = speculative::PromptLookup<>::Match{sm.start, sm.length};
+      source_indexed = sam_.IndexedTokens();
+    }
+  }
   if (match.length == 0) {
     return false;
   }
@@ -2226,6 +2243,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // A request's first speculative step copies nothing (see
   // speculative::PromptLookup<>).
   pending->lookup_cap = lookup_.Step(base) ? cap : 0;
+  if (sam_enabled_)
+    (void)sam_.Step(base);
   if (pending->lookup_cap != 0) {
     if (sampled) {
       // Sampled requests normally index only their starting prompt. Once the
@@ -2239,11 +2258,18 @@ bool Session::PrepareDecode(const DecodeRequest& request,
           source_end > request_start) {
         lookup_.Extend(std::span<const std::int32_t>(tokens_).first(source_end),
                        false);
+        if (sam_enabled_)
+          sam_.Extend(std::span<const std::int32_t>(tokens_).first(source_end),
+                      false);
       } else {
         lookup_.Extend(tokens_, true);
+        if (sam_enabled_)
+          sam_.Extend(tokens_, true);
       }
     } else {
       lookup_.Extend(tokens_, false);
+      if (sam_enabled_)
+        sam_.Extend(tokens_, false);
     }
   }
   // A session decoding alone may verify a copy wider than the MTP
@@ -2649,9 +2675,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
   // accumulate (`invalid qwen4exp continuation frontier` at ~85k context).
   // Feed committed tokens kv-only after D2 rounds too (single-session path;
   // batched cycles already catch up via DraftCatchUpBatch).
-  if (MtpEnabled() &&
-      (keep > exec.max_speculative() ||
-       (pending.d2_proposed && !pending.batched && keep > 1))) {
+  if (MtpEnabled() && (keep > exec.max_speculative() ||
+                       (pending.d2_proposed && !pending.batched && keep > 1))) {
     // Snapshots and batched cycles keep at most max_speculative() hidden
     // rows. Catch the draft block up to the last kept row now (K/V only,
     // as for prompt rows) and keep that row's hidden.
@@ -2731,14 +2756,13 @@ bool Session::DecodeStep(std::size_t max_tokens,
   valid_ = ok;
   if (ok && model_->options_.speculative_auto && pending.speculative &&
       !result->tokens.empty()) {
-    const double seconds = std::chrono::duration<double>(
-                               std::chrono::steady_clock::now() -
-                               pending.auto_started)
-                               .count();
-    const double tps = seconds > 0.0
-                           ? static_cast<double>(result->tokens.size()) /
-                                 seconds
-                           : 0.0;
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                      pending.auto_started)
+            .count();
+    const double tps =
+        seconds > 0.0 ? static_cast<double>(result->tokens.size()) / seconds
+                      : 0.0;
     double& ema = pending.d2_proposed ? auto_ema_d2_ : auto_ema_mtp_;
     const bool neural =
         pending.d2_proposed ||

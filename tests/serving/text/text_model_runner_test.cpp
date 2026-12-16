@@ -1956,6 +1956,46 @@ void TestProviderToolDialectSelection() {
            "distinct arguments sharing a prefix are not a drifting loop");
   }
   for (const int passes : {1, 2, 3}) {
+    // Identical long tool failures with changing arguments are a retry loop.
+    ChatRequest request;
+    request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
+    request.tool_choice = ChatRequest::ToolChoice::kAuto;
+    request.tools = {
+        {.name = "record",
+         .parameters_json =
+             R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})"}};
+    const std::string error =
+        "The tool input could not be parsed as JSON, so the call was not "
+        "executed. Reissue the call with valid JSON arguments.";
+    for (int attempt = 0; attempt < passes; ++attempt) {
+      auto& assistant = request.messages.emplace_back(
+          gufo::tokenization::ChatRole::kAssistant, "");
+      assistant.tool_calls.push_back(
+          {.id = "e" + std::to_string(attempt),
+           .name = "record",
+           .arguments = {
+               {.name = "text",
+                .value = "different argument " + std::to_string(attempt)}}});
+      auto& tool = request.messages.emplace_back(
+          gufo::tokenization::ChatRole::kTool, error);
+      tool.tool_call_id = "e" + std::to_string(attempt);
+    }
+    gufo::sampling::SamplingConfig sampling;
+    std::optional<Constraint::ToolFormat> format;
+    const auto constrained =
+        gufo::server::ConstrainChatRequest(request, runner, &sampling, &format);
+    const bool reminded = passes == 2;
+    const bool banned = passes == 3;
+    Expect(constrained && sampling.constraint &&
+               constrained->messages.size() ==
+                   request.messages.size() + (reminded ? 1 : 0) &&
+               constrained->reasoning.enabled.value_or(false) == banned &&
+               (accepts(*sampling.constraint->grammar, call) != banned),
+           passes == 1   ? "one invalid tool call is not a retry loop"
+           : passes == 2 ? "two identical tool failures add a reminder"
+                         : "three identical tool failures ban calls");
+  }
+  for (const int passes : {1, 2, 3}) {
     // Plain-chat loops have no tool grammar; repeated assistant texts still
     // get the reminder without adding a constraint.
     ChatRequest request;

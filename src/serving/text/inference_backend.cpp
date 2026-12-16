@@ -50,6 +50,26 @@ bool DiskCacheEnabled(const TextDiskCacheConfig& config) {
   return !config.directory.empty() && config.capacity_bytes > 0;
 }
 
+/// Keep answer/tool-call room when a reasoning budget can consume the whole
+/// reply, as qwen4_fast's thinking budget does: leave up to 2048 tokens for
+/// the answer, or half the request when less than 4096 fit. Tiny requests
+/// (at most 512 tokens) keep the exact llama.cpp budget semantics.
+std::size_t ReservedReasoningBudget(std::size_t budget,
+                                    std::size_t max_tokens) {
+  constexpr std::size_t kMinAnswerTokens = 2048;
+  constexpr std::size_t kMinReservedRequest = 513;
+  // An explicit budget below the token limit already leaves its remainder
+  // for the answer; only a budget that can consume the whole reply gets
+  // reserved room.
+  if (max_tokens < kMinReservedRequest || budget < max_tokens) {
+    return budget;
+  }
+  const std::size_t after_reserve =
+      max_tokens > kMinAnswerTokens ? max_tokens - kMinAnswerTokens : 0;
+  const std::size_t cap = std::max(after_reserve, max_tokens / 2);
+  return std::min(budget, std::max<std::size_t>(1, cap));
+}
+
 #if defined(GUFO_HAS_TP2)
 /// Binds the runner's collective scope to the instruction index of the model
 /// call running on this rank, so a call's exchanges pair only with the same
@@ -1294,7 +1314,9 @@ InferenceBackend::Result InferenceBackend::Impl::Chat(
       !TextGenerationBackend::IsContent(initial))
     effective_sampling.reasoning_budget =
         state->scheduler->runner().BuildReasoningBudget(
-            *request.reasoning.budget_tokens, prompt->tokens, initial);
+            ReservedReasoningBudget(*request.reasoning.budget_tokens,
+                                    max_tokens),
+            prompt->tokens, initial);
   Submission submission;
 #if defined(GUFO_HAS_TP2)
   if (state->control != nullptr) {
@@ -1390,7 +1412,9 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
       !TextGenerationBackend::IsContent(initial))
     effective_sampling.reasoning_budget =
         state->scheduler->runner().BuildReasoningBudget(
-            *request.reasoning.budget_tokens, prompt->tokens, initial);
+            ReservedReasoningBudget(*request.reasoning.budget_tokens,
+                                    max_tokens),
+            prompt->tokens, initial);
   const std::string client_id =
       request.client_id.empty() ? "anonymous" : request.client_id;
   Impl::Submission submission{
