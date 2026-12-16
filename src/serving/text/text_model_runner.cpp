@@ -258,14 +258,25 @@ std::optional<ChatRequest> ConstrainChatRequest(
       request.response_format ? 0 : RepeatingHistoryLevel(request);
   const bool repeat_cycle = repeat_level >= 1;
   const bool escalate = repeat_level >= 2;
+  const bool has_calls = std::ranges::any_of(
+      request.messages,
+      [](const auto& message) { return !message.tool_calls.empty(); });
   const bool forbid_calls =
-      escalate ||
-      (!request.response_format &&
-       (request.tools.empty() ||
-        request.tool_choice == ChatRequest::ToolChoice::kNone) &&
-       std::ranges::any_of(request.messages, [](const auto& message) {
-         return !message.tool_calls.empty();
-       }));
+      escalate || (!request.response_format &&
+                   (request.tools.empty() ||
+                    request.tool_choice == ChatRequest::ToolChoice::kNone) &&
+                   has_calls);
+  // Plain-chat text loops carry no tool grammar to constrain: still append
+  // the repetition reminder so the model changes its reply instead of
+  // repeating the same assistant message turn after turn.
+  if (repeat_cycle && !request.response_format && !has_calls &&
+      (request.tools.empty() ||
+       request.tool_choice == ChatRequest::ToolChoice::kNone)) {
+    auto reminded = request;
+    reminded.messages.emplace_back(tokenization::ChatRole::kUser,
+                                   std::string(kLoopReminderText));
+    return reminded;
+  }
   if (!request.response_format && !forbid_calls &&
       (request.tools.empty() ||
        request.tool_choice == ChatRequest::ToolChoice::kNone))

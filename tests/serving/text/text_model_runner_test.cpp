@@ -1884,6 +1884,34 @@ void TestProviderToolDialectSelection() {
                ? "six repeated calls with changing results add a reminder"
                : "eight repeated calls with changing results ban calls");
   }
+  for (const int passes : {1, 2, 3}) {
+    // Plain-chat loops have no tool grammar; repeated assistant texts still
+    // get the reminder without adding a constraint.
+    ChatRequest request;
+    request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
+    for (int pass = 0; pass < passes; ++pass) {
+      request.messages.emplace_back(gufo::tokenization::ChatRole::kAssistant,
+                                    "The birthday email is above.");
+      if (pass + 1 < passes)
+        request.messages.emplace_back(gufo::tokenization::ChatRole::kUser,
+                                      "again");
+    }
+    gufo::sampling::SamplingConfig sampling;
+    std::optional<Constraint::ToolFormat> format;
+    const auto constrained =
+        gufo::server::ConstrainChatRequest(request, runner, &sampling, &format);
+    const bool reminded = passes >= 2;
+    Expect(reminded
+               ? (constrained &&
+                  constrained->messages.size() == request.messages.size() + 1 &&
+                  constrained->messages.back().content.find(
+                      "are repeating in a cycle") != std::string::npos)
+               : (!constrained ||
+                  constrained->messages.size() == request.messages.size()),
+           passes == 1   ? "one assistant text is not a loop"
+           : passes == 2 ? "two repeated assistant texts add a reminder"
+                         : "three repeated assistant texts add a reminder");
+  }
   // ToolGrammarSyntax and ReasoningGrammarMarkers select the grammar's
   // spelling; parsing keeps the published dialect.
   {
