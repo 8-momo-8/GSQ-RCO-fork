@@ -7,6 +7,9 @@ use std::borrow::Cow;
 
 pub const KIND_REQUEST: u8 = 1;
 pub const KIND_INSTRUCTION: u8 = 2;
+/// Rank 0 stops serving: rank 1 finishes its work and exits cleanly. It is
+/// the last command, outside any request, and carries nothing.
+pub const KIND_GOODBYE: u8 = 3;
 
 const MAX_PROMPT_TOKENS: usize = 1 << 20;
 const MAX_BATCH_MEMBERS: usize = 8;
@@ -82,6 +85,7 @@ pub struct Instruction<'a> {
     pub drafts: u32,
     pub lookahead: u32,
     pub prompt_end: u32,
+    pub prefill_plan: u32,
 }
 
 impl Default for Instruction<'_> {
@@ -110,6 +114,7 @@ impl Default for Instruction<'_> {
             drafts: 0,
             lookahead: 0,
             prompt_end: 0,
+            prefill_plan: 0,
         }
     }
 }
@@ -131,6 +136,9 @@ pub struct Command<'a> {
     pub stop_at_eos: bool,
     pub constraint_source: Option<ConstraintSource<'a>>,
     pub reasoning_budget: Option<u64>,
+    /// The output state the reasoning budget starts in
+    /// (`ext::InitialOutputState`, 0 to 3); zero without a budget.
+    pub reasoning_initial: u8,
     pub instruction: Instruction<'a>,
 }
 
@@ -150,6 +158,7 @@ impl Default for Command<'_> {
             stop_at_eos: true,
             constraint_source: None,
             reasoning_budget: None,
+            reasoning_initial: 0,
             instruction: Instruction::default(),
         }
     }
@@ -167,6 +176,7 @@ fn has_request_fields(command: &Command) -> bool {
         || !command.stop_at_eos
         || command.constraint_source.is_some()
         || command.reasoning_budget.is_some()
+        || command.reasoning_initial != 0
 }
 
 /// An instruction names one model call and its arguments; every argument the
@@ -205,9 +215,9 @@ fn validate_instruction(sequence: u64, instruction: &Instruction) -> Result<()> 
     if batch == i.batch.is_empty() || (i.op != op::DECODE_BATCH && i.batch_drafts != 0) {
         return Err(Error::invalid("TP instruction batch does not match its operation"));
     }
-    if i.op != op::PREFILL && (i.lookahead != 0 || i.prompt_end != 0) {
+    if i.op != op::PREFILL && (i.lookahead != 0 || i.prompt_end != 0 || i.prefill_plan != 0) {
         return Err(Error::invalid(
-            "TP instruction carries a lookahead or prompt end it does not use",
+            "TP instruction carries a lookahead, prompt end or prefill plan it does not use",
         ));
     }
     let max_prompt = MAX_PROMPT_TOKENS as u64;
@@ -304,6 +314,8 @@ pub fn validate(command: &Command) -> Result<()> {
                 || command.prompt_context.len() > MAX_PROMPT_CONTEXT_BYTES
                 || command.prompt_tokens.iter().any(|&token| token < 0)
                 || command.sampling.logprobs > MAX_LOGPROBS + 1
+                || command.reasoning_initial > 3
+                || (command.reasoning_budget.is_none() && command.reasoning_initial != 0)
                 || command.constraint_source.as_ref().is_some_and(|source| {
                     // Every string must fit its 32-bit length.
                     source.response_format_json.len() > u32::MAX as usize
@@ -324,6 +336,15 @@ pub fn validate(command: &Command) -> Result<()> {
             }
             validate_instruction(command.sequence, &command.instruction)
         }
+        KIND_GOODBYE => {
+            if command.sequence != 0
+                || has_request_fields(command)
+                || command.instruction != Instruction::default()
+            {
+                return Err(Error::invalid("TP goodbye carries a request or an instruction"));
+            }
+            Ok(())
+        }
         _ => Err(Error::invalid("TP control command kind is invalid")),
     }
 }
@@ -338,6 +359,9 @@ pub fn encode(command: &Command, out: &mut Writer) -> Result<()> {
     )?;
     out.u64(command.sequence);
     out.u32(u32::from(command.kind));
+    if command.kind == KIND_GOODBYE {
+        return Ok(());
+    }
     if command.kind == KIND_REQUEST {
         out.u32(command.max_tokens);
         out.u32(u32::from(command.cache_prompt));
@@ -394,6 +418,7 @@ pub fn encode(command: &Command, out: &mut Writer) -> Result<()> {
         }
         if let Some(budget) = command.reasoning_budget {
             out.u64(budget);
+            out.u32(u32::from(command.reasoning_initial));
         }
     } else {
         let i = &command.instruction;
@@ -421,6 +446,7 @@ pub fn encode(command: &Command, out: &mut Writer) -> Result<()> {
         out.u32(i.batch_drafts);
         out.u32(i.lookahead);
         out.u32(i.prompt_end);
+        out.u32(i.prefill_plan);
         out.u32(i.drafts);
         out.u32(i.batch.len() as u32);
         for member in i.batch.iter() {
@@ -528,6 +554,11 @@ fn decode_request<'a>(read: &mut Reader<'a>, command: &mut Command<'a>) -> Resul
     if flags & 8 != 0 {
         command.reasoning_budget =
             Some(read.u64().ok_or_else(|| truncated("request reasoning budget"))?);
+        let initial = read.u32().ok_or_else(|| truncated("request reasoning budget"))?;
+        if initial > 3 {
+            return Err(Error::invalid("TP control request reasoning budget is invalid"));
+        }
+        command.reasoning_initial = initial as u8;
     }
     Ok(())
 }
@@ -565,13 +596,15 @@ fn decode_instruction<'a>(read: &mut Reader<'a>, command: &mut Command<'a>) -> R
         positions.push(position.ok_or_else(invalid)?);
     }
     i.positions = Cow::Owned(positions);
-    let tail = (|| Some((read.u32()?, read.u32()?, read.u32()?, read.u32()?, read.u32()?)))();
-    let (batch_drafts, lookahead, prompt_end, drafts, batch_size) = tail.ok_or_else(invalid)?;
+    let tail =
+        (|| Some((read.u32()?, read.u32()?, read.u32()?, read.u32()?, read.u32()?, read.u32()?)))();
+    let (batch_drafts, lookahead, prompt_end, prefill_plan, drafts, batch_size) =
+        tail.ok_or_else(invalid)?;
     if batch_size as usize > MAX_BATCH_MEMBERS {
         return Err(invalid());
     }
-    (i.batch_drafts, i.lookahead, i.prompt_end, i.drafts) =
-        (batch_drafts, lookahead, prompt_end, drafts);
+    (i.batch_drafts, i.lookahead, i.prompt_end, i.prefill_plan, i.drafts) =
+        (batch_drafts, lookahead, prompt_end, prefill_plan, drafts);
     let mut batch = Vec::with_capacity(batch_size as usize);
     for _ in 0..batch_size {
         let member = (|| {
@@ -606,6 +639,7 @@ pub fn decode(payload: &[u8], sequence: u64) -> Result<Command<'_>> {
             command.kind = KIND_INSTRUCTION;
             decode_instruction(&mut read, &mut command)?;
         }
+        3 => command.kind = KIND_GOODBYE,
         _ => return Err(Error::invalid("TP control command kind is invalid")),
     }
     if read.remaining() != 0 {

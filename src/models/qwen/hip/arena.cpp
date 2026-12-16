@@ -21,7 +21,6 @@
 namespace gufo::hip {
 namespace {
 
-constexpr std::size_t kMaxTargetLayerTaps = 5;
 constexpr std::array<std::uint8_t, 8> kCompactSnapshotMagic = {
     'G', 'Q', 'K', 'V', 'S', 'N', 'P', '1'};
 constexpr std::uint32_t kCompactSnapshotVersion = 1;
@@ -420,9 +419,11 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   AddAllocation(maximum_weight, sizeof(hip_bfloat16), &scratch);
 
   auto& state = usage.request_state_bytes;
-  // KvBytes goes through DeclareState, so recurrent-only stacks (no
-  // Context region) already estimate zero KV here.
-  CheckedAdd(KvBytes(config, max_context, policy), &state);
+  const auto declaration = DeclareState(config, max_context, policy);
+  const auto count = gufo::mem::DemandMapped() ? gufo::mem::StateBytes::kPages
+                                               : gufo::mem::StateBytes::kSize;
+  CheckedAdd(declaration.ContextBytes(count), &state);
+  CheckedAdd(declaration.Bytes(LoraScratchId(config), count), &scratch);
 
   CheckedAdd(RecurrentStateBytes(config, policy), &state);
   return usage;

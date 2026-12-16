@@ -643,6 +643,15 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     AssignError(error_msg, "executor needs an operator table");
     return nullptr;
   }
+  if (model.tp_world_size() > 1 &&
+      (!options.all_reduce || !options.reduce_status)) {
+    AssignError(error_msg, "a split model needs a TP all-reduce");
+    return nullptr;
+  }
+  if (model.tp_world_size() > 1 && options.dflash2_layers[0] != 0) {
+    AssignError(error_msg, "TP=2 runs without a DFlash2 drafter");
+    return nullptr;
+  }
   std::unique_ptr<Executor> e(new Executor());
   e->model_ = &model;
   e->ngram_ = ngram;
@@ -1077,13 +1086,20 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     if (!e->stages_->Attach({e->stage_scratch_, bytes, e->stream_, limits},
                             error_msg))
       return nullptr;
-    const std::uint32_t hooks = e->stages_->Hooks();
+    const std::uint32_t hooks = options.stage_hooks;
     e->prompt_layer_hook_ = (hooks & fn::kPromptLayers) != 0;
     e->allow_decode_graphs_ = (hooks & fn::kNoDecodeGraphs) == 0;
     e->allow_decode_overlap_ = (hooks & fn::kNoDecodeOverlap) == 0;
     e->reduce_output_hook_ = (hooks & fn::kReduceOutputs) != 0;
     if (e->prompt_layer_hook_)
       e->prompt_layers_ = layers;
+  }
+  // A TP pass queues host work for every exchange (QueuePartial), which a
+  // replayed graph would skip, and the two ranks would time their own
+  // decode layouts; TP=2 keeps the serial, eager dispatch.
+  if (model.tp_world_size() > 1) {
+    e->allow_decode_graphs_ = false;
+    e->allow_decode_overlap_ = false;
   }
   if (!e->CalibrateDecodeOverlap(error_msg))
     return nullptr;
@@ -1126,7 +1142,14 @@ void Executor::SteerOutput(const DeviceLayer& l, float* out, std::uint32_t rows,
   if (pass_lora_ == nullptr || !pass_lora_->Steering())
     return;
   const auto layer = LayerHandle(l).index();
-  if (layer == ext::qwen::qwen4exp::Layer::kMtp)
+  const bool draft = layer == ext::qwen::qwen4exp::Layer::kMtp;
+  if (fuse_steer_ && out == s_.block_out) {
+    // The combine that reads this write applies its term.
+    steer_ = draft ? hip::SteeringTerm{}
+                   : pass_lora_->SoleSteer(SteerSite(layer, moe));
+    return;
+  }
+  if (draft)
     return;
   pass_lora_->Steer(SteerSite(layer, moe), out, {rows, 0, config().hidden_size},
                     stream_);

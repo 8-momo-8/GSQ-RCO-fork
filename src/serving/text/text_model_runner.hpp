@@ -134,6 +134,13 @@ public:
                                           const PrefillYield& yield = {});
     [[nodiscard]] TextDecodeSelection SelectNext();
     void Advance();
+    /// Bans `tokens` from the sampler's next `draws` distributions
+    /// (scheduler drift-loop suppression); see SamplerState::SuppressTokens.
+    void SuppressNextTokens(std::span<const sampling::TokenId> tokens,
+                            std::size_t draws);
+    /// Samples at temperature 1 for the next `draws` draws (scheduler
+    /// drift-loop escape); see SamplerState::BoostTemperature.
+    void BoostTemperature(std::size_t draws);
     [[nodiscard]] TextDecodeStep DecodeStep(std::size_t max_tokens);
     /// The sampler has a constraint and draws no random numbers
     /// (TextRunnerCapabilities::constrained_multi_token_decode).
@@ -326,12 +333,15 @@ private:
 /// with (none for a provider syntax) and `tool_dialect` the runner's dialect
 /// identity, which the response parsers select by. Throws
 /// std::invalid_argument for an identity that is neither built in nor
-/// registered.
+/// registered. `initial_override` replaces runner.InitialOutputState(request),
+/// for a TP2 worker that rebuilds rank 0's constraint without the request's
+/// messages.
 [[nodiscard]] std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
     std::optional<sampling::JsonConstraint::ToolFormat>* tool_format = nullptr,
-    std::string* tool_dialect = nullptr);
+    std::string* tool_dialect = nullptr,
+    std::optional<InitialOutputState> initial_override = std::nullopt);
 
 }  // namespace gufo::server
 

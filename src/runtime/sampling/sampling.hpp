@@ -8,6 +8,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -203,10 +204,15 @@ public:
     std::size_t remaining{0};
     std::size_t forced{0};
     std::vector<TokenId> reasoning_tail;
+    // Drift suppression counters, rewound with the draw state like the
+    // reasoning machine so a replayed draw suppresses identically.
+    std::unordered_map<TokenId, std::size_t> suppressed;
+    std::size_t temperature_boost{0};
   };
   [[nodiscard]] DrawState SaveDrawState() const noexcept {
     return {rng_state_,           pending_sample_,   reasoning_phase_,
-            reasoning_remaining_, reasoning_forced_, reasoning_tail_};
+            reasoning_remaining_, reasoning_forced_, reasoning_tail_,
+            suppressed_,          temperature_boost_};
   }
   void RestoreDrawState(DrawState state) noexcept {
     rng_state_ = state.rng;
@@ -215,6 +221,8 @@ public:
     reasoning_remaining_ = state.remaining;
     reasoning_forced_ = state.forced;
     reasoning_tail_ = std::move(state.reasoning_tail);
+    suppressed_ = std::move(state.suppressed);
+    temperature_boost_ = state.temperature_boost;
   }
 
   /// Starts a request: tokens initialize repetition only; generated counts
@@ -222,6 +230,17 @@ public:
   void ResetHistory(std::span<const TokenId> tokens);
   void Accept(TokenId token);
   void Accept(std::span<const TokenId> tokens);
+  /// Bans `tokens` from the next `draws` distributions (drift-loop
+  /// continuation suppression by the scheduler): a suppressed token is
+  /// never sampled while its remaining draws last. A forced reasoning
+  /// end still wins over suppression.
+  void SuppressTokens(std::span<const TokenId> tokens, std::size_t draws);
+  /// Samples at temperature 1 for the next `draws` distributions instead
+  /// of the configured temperature (drift-loop escape by the scheduler):
+  /// randomness breaks a repetition attractor that token bans alone do
+  /// not. A forced reasoning end still wins; grammar constraints are
+  /// unaffected (the boost applies only on the unconstrained path).
+  void BoostTemperature(std::size_t draws);
 
   [[nodiscard]] SamplingDistribution Distribution(
       std::span<const float> logits) const;
@@ -265,6 +284,13 @@ private:
       std::span<const float> logits) const;
   [[nodiscard]] SamplingDistribution DistributionConstrainedTopK(
       std::span<const float> logits) const;
+  [[nodiscard]] SamplingDistribution DistributionUnmasked(
+      std::span<const float> logits) const;
+  [[nodiscard]] bool Suppressed(TokenId token) const noexcept {
+    const auto found = suppressed_.find(token);
+    return found != suppressed_.end() && found->second > 0;
+  }
+  void AgeSuppressed() const;
   void StartReasoning();
   void OpenReasoning();
   void AdvanceReasoning(TokenId token);
@@ -289,6 +315,8 @@ private:
   mutable bool constraint_restricts_{false};
   std::vector<TokenId> history_;
   std::vector<TokenPenalty> penalty_counts_;
+  mutable std::unordered_map<TokenId, std::size_t> suppressed_;
+  mutable std::size_t temperature_boost_{0};
   std::uint64_t rng_state_{0};
   std::optional<TokenId> pending_sample_;
   ReasoningPhase reasoning_phase_{ReasoningPhase::kOff};

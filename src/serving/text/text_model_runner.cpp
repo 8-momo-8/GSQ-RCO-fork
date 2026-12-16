@@ -214,7 +214,8 @@ std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
     std::optional<sampling::JsonConstraint::ToolFormat>* tool_format,
-    std::string* tool_dialect) {
+    std::string* tool_dialect,
+    std::optional<InitialOutputState> initial_override) {
   // Output parsing needs the model's dialect even without tool constraints
   // (for example Qwen's whitespace boundary after </think>).
   const auto dialect_id = runner.ToolDialectId();
@@ -344,7 +345,9 @@ std::optional<ChatRequest> ConstrainChatRequest(
   // reasoning reports a text state, so kAuto with reasoning disabled is a
   // model whose lowest effort still thinks (Inkling): the grammar leaves it
   // room, as the response parsers do.
-  const auto initial = runner.InitialOutputState(constrained);
+  const auto initial = initial_override.has_value()
+                           ? *initial_override
+                           : runner.InitialOutputState(constrained);
   if (initial == ext::InitialOutputState::kReasoning)
     grammar = sampling::JsonConstraint::WithReasoning(grammar, reasoning.close,
                                                       {}, strict_close);
@@ -1785,6 +1788,21 @@ void TextRunnerPool::Request::Advance() {
   impl_->state_reusable = true;
 }
 
+void TextRunnerPool::Request::SuppressNextTokens(
+    std::span<const sampling::TokenId> tokens, std::size_t draws) {
+  if (!*this) {
+    throw std::logic_error("text runner request is empty");
+  }
+  impl_->sampler.SuppressTokens(tokens, draws);
+}
+
+void TextRunnerPool::Request::BoostTemperature(std::size_t draws) {
+  if (!*this) {
+    throw std::logic_error("text runner request is empty");
+  }
+  impl_->sampler.BoostTemperature(draws);
+}
+
 bool TextRunnerPool::Request::greedy_constrained() const noexcept {
   return impl_ && impl_->sampler.HasConstraint() &&
          !impl_->sampler.config().uses_random_sampling();
@@ -2008,8 +2026,10 @@ void TextRunnerPool::Idle() const {
     sample = impl_->ExpertSample(sample, *reserve);
     impl_->RelieveExperts(sample, *reserve);
   }
-  if (impl_->component_cache)
+  if (impl_->component_cache) {
     (void)impl_->component_cache->RelieveHostPressure(sample, reserve);
+    (void)impl_->component_cache->RetireAgedDisk();
+  }
 }
 
 std::optional<std::uint64_t> TextRunnerPool::AdmissionShortfall() const {

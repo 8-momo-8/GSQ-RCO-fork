@@ -44,6 +44,16 @@ struct State {
       "<tool_call>\n{\"name\": \"qprobe\", \"arguments\": {\"zz\": "
       "7}}\n</tool_call>"};
   std::string reasoning_close{"</think>"};
+  // The document a request naming Q7copy9 renders in its prompt.
+  std::string copy_text;
+  // The output reader withholds tool calls, as packages' readers do.
+  bool withhold_calls{false};
+  // Nonempty: a decode epoch fails with this error, as Loom formats it.
+  std::string decode_error;
+  // Opening with fewer epoch spans fails as Loom's compiler rejects a
+  // kernel; the spans the last open asked for.
+  std::uint32_t reject_spans_below{0};
+  std::uint32_t opened_spans{0};
 };
 
 State& state();

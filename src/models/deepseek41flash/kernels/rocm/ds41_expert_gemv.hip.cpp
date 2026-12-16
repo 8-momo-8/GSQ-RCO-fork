@@ -1,6 +1,6 @@
 /* Single-token routed-expert projections for the V4.1 Flash IQ1_S, IQ1_M,
- * IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q2_K and Q4_K weights with FP32
- * activations. Each slot multiplies its own expert, ids[slot]; a wave
+ * IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, MXFP4, Q2_K and Q4_K weights with
+ * FP32 activations. Each slot multiplies its own expert, ids[slot]; a wave
  * covers 4 rows and a lane takes one 32-value sub-block (task t) of each
  * 256-value block, summed over the 8 tasks at the end.
  *
@@ -154,30 +154,49 @@ __device__ __forceinline__ float Iq1DotR(uint32_t grid, float c,
   return __builtin_fmaf(c, sum, dot);
 }
 
-/* Accumulate<32> over a register-resident x slice (same FMA chain). */
-__device__ __forceinline__ float AccumulateR(float acc, const float (&w)[32],
-                                             const float (&xr)[32]) {
-#pragma unroll
-  for (int i = 0; i < 32; i += 4) {
-    acc = __builtin_fmaf(w[i], xr[i], acc);
-    acc = __builtin_fmaf(w[i + 1], xr[i + 1], acc);
-    acc = __builtin_fmaf(w[i + 2], xr[i + 2], acc);
-    acc = __builtin_fmaf(w[i + 3], xr[i + 3], acc);
-  }
+/* Accumulate 8 weights over a register-resident x slice or memory slice
+ * (identical FMA chain so grouped and ungrouped launches agree bit for bit). */
+__device__ __forceinline__ float Accumulate8(float acc, const float* w,
+                                             const float* x) {
+#pragma clang fp reassociate(off)
+  const float4 a = *reinterpret_cast<const float4*>(x);
+  const float4 b = *reinterpret_cast<const float4*>(x + 4);
+  acc = __builtin_fmaf(w[0], a.x, acc);
+  acc = __builtin_fmaf(w[1], a.y, acc);
+  acc = __builtin_fmaf(w[2], a.z, acc);
+  acc = __builtin_fmaf(w[3], a.w, acc);
+  acc = __builtin_fmaf(w[4], b.x, acc);
+  acc = __builtin_fmaf(w[5], b.y, acc);
+  acc = __builtin_fmaf(w[6], b.z, acc);
+  acc = __builtin_fmaf(w[7], b.w, acc);
   return acc;
 }
 
-/* Eight grid magnitudes (one per byte) with the sign bits of `signs`. The
- * entry arrives as its u32 halves (never cast the u64 entry to float: the
- * conversion lowers to a quarter-rate ldexp); -v is the float with its sign
- * bit flipped, one xor instead of a compare and select. */
+__device__ __forceinline__ float AccumulateR8(float acc, const float* w,
+                                              const float (&xr)[32], int base) {
+#pragma clang fp reassociate(off)
+  acc = __builtin_fmaf(w[0], xr[base], acc);
+  acc = __builtin_fmaf(w[1], xr[base + 1], acc);
+  acc = __builtin_fmaf(w[2], xr[base + 2], acc);
+  acc = __builtin_fmaf(w[3], xr[base + 3], acc);
+  acc = __builtin_fmaf(w[4], xr[base + 4], acc);
+  acc = __builtin_fmaf(w[5], xr[base + 5], acc);
+  acc = __builtin_fmaf(w[6], xr[base + 6], acc);
+  acc = __builtin_fmaf(w[7], xr[base + 7], acc);
+  return acc;
+}
+
+/* Eight signed grid magnitudes (one per byte) with the sign bits of `signs`.
+ * The sub-block scale is factored out onto the dot product (1-2 FMAs instead
+ * of 32 multiplies). The entry arrives as its u32 halves (never cast the u64
+ * entry to float: the conversion lowers to a quarter-rate ldexp); -v is the
+ * float with its sign bit flipped, one xor instead of a compare and select. */
 __device__ __forceinline__ void Iq2Group(uint32_t glo, uint32_t ghi,
-                                         uint32_t signs, float scale,
-                                         float* w) {
+                                         uint32_t signs, float* w) {
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const uint32_t b = (((i < 4) ? glo : ghi) >> (8 * (i & 3))) & 0xFFu;
-    const float v = static_cast<float>(b) * scale;
+    const float v = static_cast<float>(b);
     w[i] = __uint_as_float(__float_as_uint(v) ^ (((signs >> i) & 1u) << 31));
   }
 }
@@ -374,7 +393,7 @@ struct Format<16> {
   static constexpr int kBlockBytes = 66;
   static constexpr bool kIq1Grid = false;
   static constexpr int kIq2Words = 512;
-  static constexpr bool kXReg = true;
+  static constexpr bool kXReg = false;
   struct Raw {
     uint32_t d, qs, aux;
   };
@@ -388,6 +407,7 @@ struct Format<16> {
     return r;
   }
   struct Decoded {
+    float scale;
     float w[32];
   };
   static __device__ __forceinline__ Decoded Decode(const Raw& a, int,
@@ -396,30 +416,48 @@ struct Format<16> {
     Decoded r;
     const float d = HalfBits(a.d);
     const uint32_t qs = a.qs, aux = a.aux;
-    const float scale = d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
+    r.scale = d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
       const uint32_t idx = (qs >> (8 * l)) & 0xFF;
       Iq2Group(tab.words[2 * idx], tab.words[2 * idx + 1],
-               tab.signs[(aux >> (7 * l)) & 127], scale, r.w + 8 * l);
+               tab.signs[(aux >> (7 * l)) & 127], r.w + 8 * l);
     }
     return r;
   }
   static __device__ __forceinline__ float AccDecoded(float acc,
                                                      const Decoded& r, int,
                                                      const float* x) {
-    return acc + Accumulate<32>(0.0f, r.w, x);
+#pragma clang fp reassociate(off)
+    float dot = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l)
+      dot = Accumulate8(dot, r.w + 8 * l, x + 8 * l);
+    return __builtin_fmaf(r.scale, dot, acc);
   }
   template<bool kReg>
   static __device__ __forceinline__ float AccT(float acc, const Raw& a, int,
                                                const float* x,
                                                const float (&xr)[32],
-                                               const uint32_t* g,
+                                               const uint32_t*,
                                                const Iq2Tab& tab) {
-    const Decoded r = Decode(a, 0, g, tab);
-    if constexpr (kReg)
-      return acc + AccumulateR(0.0f, r.w, xr);
-    return acc + Accumulate<32>(0.0f, r.w, x);
+#pragma clang fp reassociate(off)
+    const float d = HalfBits(a.d);
+    const uint32_t qs = a.qs, aux = a.aux;
+    const float scale = d * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
+    float dot = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      float w[8];
+      const uint32_t idx = (qs >> (8 * l)) & 0xFF;
+      Iq2Group(tab.words[2 * idx], tab.words[2 * idx + 1],
+               tab.signs[(aux >> (7 * l)) & 127], w);
+      if constexpr (kReg)
+        dot = AccumulateR8(dot, w, xr, 8 * l);
+      else
+        dot = Accumulate8(dot, w, x + 8 * l);
+    }
+    return __builtin_fmaf(scale, dot, acc);
   }
   static __device__ __forceinline__ float Acc(float acc, const Raw& a, int t,
                                               const float* x, const uint32_t* g,
@@ -457,6 +495,7 @@ struct Format<17> {
     return r;
   }
   struct Decoded {
+    float low, high;
     float w[32];
   };
   static __device__ __forceinline__ Decoded Decode(const Raw& a, int t,
@@ -465,31 +504,53 @@ struct Format<17> {
     Decoded r;
     const float d = HalfBits(a.d);
     const uint32_t sc = (a.sc >> (8 * (t & 1))) & 0xFF;
-    const float low = d * (0.5f + static_cast<float>(sc & 0xF)) * 0.25f;
-    const float high = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+    r.low = d * (0.5f + static_cast<float>(sc & 0xF)) * 0.25f;
+    r.high = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
       const uint32_t q = ((l < 2 ? a.s0 : a.s1) >> (16 * (l & 1))) & 0xFFFF;
       Iq2Group(tab.words[2 * (q & 0x1FF)], tab.words[2 * (q & 0x1FF) + 1],
-               tab.signs[q >> 9], l < 2 ? low : high, r.w + 8 * l);
+               tab.signs[q >> 9], r.w + 8 * l);
     }
     return r;
   }
   static __device__ __forceinline__ float AccDecoded(float acc,
                                                      const Decoded& r, int,
                                                      const float* x) {
-    return acc + Accumulate<32>(0.0f, r.w, x);
+#pragma clang fp reassociate(off)
+    float dot0 = Accumulate8(0.0f, r.w, x);
+    dot0 = Accumulate8(dot0, r.w + 8, x + 8);
+    float dot1 = Accumulate8(0.0f, r.w + 16, x + 16);
+    dot1 = Accumulate8(dot1, r.w + 24, x + 24);
+    acc = __builtin_fmaf(r.low, dot0, acc);
+    return __builtin_fmaf(r.high, dot1, acc);
   }
   template<bool kReg>
   static __device__ __forceinline__ float AccT(float acc, const Raw& a, int t,
                                                const float* x,
                                                const float (&xr)[32],
-                                               const uint32_t* g,
+                                               const uint32_t*,
                                                const Iq2Tab& tab) {
-    const Decoded r = Decode(a, t, g, tab);
-    if constexpr (kReg)
-      return acc + AccumulateR(0.0f, r.w, xr);
-    return acc + Accumulate<32>(0.0f, r.w, x);
+#pragma clang fp reassociate(off)
+    const float d = HalfBits(a.d);
+    const uint32_t sc = (a.sc >> (8 * (t & 1))) & 0xFF;
+    const float low = d * (0.5f + static_cast<float>(sc & 0xF)) * 0.25f;
+    const float high = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+    float dot0 = 0.0f, dot1 = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      float w[8];
+      const uint32_t q = ((l < 2 ? a.s0 : a.s1) >> (16 * (l & 1))) & 0xFFFF;
+      Iq2Group(tab.words[2 * (q & 0x1FF)], tab.words[2 * (q & 0x1FF) + 1],
+               tab.signs[q >> 9], w);
+      float& dot = l < 2 ? dot0 : dot1;
+      if constexpr (kReg)
+        dot = AccumulateR8(dot, w, xr, 8 * l);
+      else
+        dot = Accumulate8(dot, w, x + 8 * l);
+    }
+    acc = __builtin_fmaf(low, dot0, acc);
+    return __builtin_fmaf(high, dot1, acc);
   }
   static __device__ __forceinline__ float Acc(float acc, const Raw& a, int t,
                                               const float* x, const uint32_t* g,
@@ -526,6 +587,7 @@ struct Format<22> {
     return r;
   }
   struct Decoded {
+    float low, high;
     float w[32];
   };
   static __device__ __forceinline__ Decoded Decode(const Raw& a, int t,
@@ -535,32 +597,56 @@ struct Format<22> {
     const float d = HalfBits(a.d);
     const uint32_t qh = (a.qh >> (8 * (t & 1))) & 0xFF;
     const uint32_t sc = (a.sc >> (8 * (t & 1))) & 0xFF;
-    const float low = d * (0.5f + static_cast<float>(sc & 0xF)) * 0.25f;
-    const float high = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+    r.low = d * (0.5f + static_cast<float>(sc & 0xF)) * 0.25f;
+    r.high = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
       const uint32_t idx =
           ((a.qs >> (8 * l)) & 0xFF) | ((qh << (8 - 2 * l)) & 0x300);
       Iq2Group(tab.words[2 * idx], tab.words[2 * idx + 1],
-               (a.signs >> (8 * l)) & 0xFF, l < 2 ? low : high, r.w + 8 * l);
+               (a.signs >> (8 * l)) & 0xFF, r.w + 8 * l);
     }
     return r;
   }
   static __device__ __forceinline__ float AccDecoded(float acc,
                                                      const Decoded& r, int,
                                                      const float* x) {
-    return acc + Accumulate<32>(0.0f, r.w, x);
+#pragma clang fp reassociate(off)
+    float dot0 = Accumulate8(0.0f, r.w, x);
+    dot0 = Accumulate8(dot0, r.w + 8, x + 8);
+    float dot1 = Accumulate8(0.0f, r.w + 16, x + 16);
+    dot1 = Accumulate8(dot1, r.w + 24, x + 24);
+    acc = __builtin_fmaf(r.low, dot0, acc);
+    return __builtin_fmaf(r.high, dot1, acc);
   }
   template<bool kReg>
   static __device__ __forceinline__ float AccT(float acc, const Raw& a, int t,
                                                const float* x,
                                                const float (&xr)[32],
-                                               const uint32_t* g,
+                                               const uint32_t*,
                                                const Iq2Tab& tab) {
-    const Decoded r = Decode(a, t, g, tab);
-    if constexpr (kReg)
-      return acc + AccumulateR(0.0f, r.w, xr);
-    return acc + Accumulate<32>(0.0f, r.w, x);
+#pragma clang fp reassociate(off)
+    const float d = HalfBits(a.d);
+    const uint32_t qh = (a.qh >> (8 * (t & 1))) & 0xFF;
+    const uint32_t sc = (a.sc >> (8 * (t & 1))) & 0xFF;
+    const float low = d * (0.5f + static_cast<float>(sc & 0xF)) * 0.25f;
+    const float high = d * (0.5f + static_cast<float>(sc >> 4)) * 0.25f;
+    float dot0 = 0.0f, dot1 = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      float w[8];
+      const uint32_t idx =
+          ((a.qs >> (8 * l)) & 0xFF) | ((qh << (8 - 2 * l)) & 0x300);
+      Iq2Group(tab.words[2 * idx], tab.words[2 * idx + 1],
+               (a.signs >> (8 * l)) & 0xFF, w);
+      float& dot = l < 2 ? dot0 : dot1;
+      if constexpr (kReg)
+        dot = AccumulateR8(dot, w, xr, 8 * l);
+      else
+        dot = Accumulate8(dot, w, x + 8 * l);
+    }
+    acc = __builtin_fmaf(low, dot0, acc);
+    return __builtin_fmaf(high, dot1, acc);
   }
   static __device__ __forceinline__ float Acc(float acc, const Raw& a, int t,
                                               const float* x, const uint32_t* g,
@@ -600,6 +686,7 @@ struct Format<18> {
     return r;
   }
   struct Decoded {
+    float scale;
     float w[32];
   };
   static __device__ __forceinline__ Decoded Decode(const Raw& a, int,
@@ -608,32 +695,52 @@ struct Format<18> {
     Decoded r;
     const float d = HalfBits(a.d);
     const uint32_t aux = a.aux;
-    const float scale = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+    r.scale = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
       const uint32_t q = l < 2 ? a.q0 : a.q1;
       const uint32_t lo = (q >> (16 * (l & 1))) & 0xFF,
                      hi = (q >> (16 * (l & 1) + 8)) & 0xFF;
       Iq2Group(tab.words[lo], tab.words[hi], tab.signs[(aux >> (7 * l)) & 127],
-               scale, r.w + 8 * l);
+               r.w + 8 * l);
     }
     return r;
   }
   static __device__ __forceinline__ float AccDecoded(float acc,
                                                      const Decoded& r, int,
                                                      const float* x) {
-    return acc + Accumulate<32>(0.0f, r.w, x);
+#pragma clang fp reassociate(off)
+    float dot = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l)
+      dot = Accumulate8(dot, r.w + 8 * l, x + 8 * l);
+    return __builtin_fmaf(r.scale, dot, acc);
   }
   template<bool kReg>
   static __device__ __forceinline__ float AccT(float acc, const Raw& a, int,
                                                const float* x,
                                                const float (&xr)[32],
-                                               const uint32_t* g,
+                                               const uint32_t*,
                                                const Iq2Tab& tab) {
-    const Decoded r = Decode(a, 0, g, tab);
-    if constexpr (kReg)
-      return acc + AccumulateR(0.0f, r.w, xr);
-    return acc + Accumulate<32>(0.0f, r.w, x);
+#pragma clang fp reassociate(off)
+    const float d = HalfBits(a.d);
+    const uint32_t aux = a.aux;
+    const float scale = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+    float dot = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      float w[8];
+      const uint32_t q = l < 2 ? a.q0 : a.q1;
+      const uint32_t lo = (q >> (16 * (l & 1))) & 0xFF,
+                     hi = (q >> (16 * (l & 1) + 8)) & 0xFF;
+      Iq2Group(tab.words[lo], tab.words[hi], tab.signs[(aux >> (7 * l)) & 127],
+               w);
+      if constexpr (kReg)
+        dot = AccumulateR8(dot, w, xr, 8 * l);
+      else
+        dot = Accumulate8(dot, w, x + 8 * l);
+    }
+    return __builtin_fmaf(scale, dot, acc);
   }
   static __device__ __forceinline__ float Acc(float acc, const Raw& a, int t,
                                               const float* x, const uint32_t* g,
@@ -646,6 +753,179 @@ struct Format<18> {
                                                const uint32_t* g,
                                                const Iq2Tab& tab) {
     return AccT<true>(acc, a, t, nullptr, xr, g, tab);
+  }
+};
+
+/* IQ3_S (110 bytes): d, qs[64], qh[8], signs[32], scales[4]. Task t takes
+ * qs[8 t ..], qh[t], signs[4 t ..] and the scale nibble t % 2 of scales[t / 2]
+ * (weight = d (1 + 2 s) * +-magnitude). Group l reads grid entries
+ * qs[2 l] | bit 2 l of qh and qs[2 l + 1] | bit 2 l + 1, four magnitudes each,
+ * with its own sign byte. */
+template<>
+struct Format<21> {
+  static constexpr int kBlockBytes = 110;
+  static constexpr bool kIq1Grid = false;
+  static constexpr int kIq2Words = 512;
+  static constexpr bool kXReg = true;
+  struct Raw {
+    uint32_t d, q0, q1, signs, qh, sc;
+  };
+  static __device__ __forceinline__ Raw Load(const uint8_t* b, int t) {
+    Raw r{};
+    __builtin_memcpy(&r.d, b, 2);
+    uint64_t v;
+    __builtin_memcpy(&v, b + 2 + 8 * t, 8);
+    r.q0 = static_cast<uint32_t>(v);
+    r.q1 = static_cast<uint32_t>(v >> 32);
+    __builtin_memcpy(&r.qh, b + 66 + t, 1);
+    __builtin_memcpy(&r.signs, b + 74 + 4 * t, 4);
+    __builtin_memcpy(&r.sc, b + 106 + (t >> 1), 1);
+    return r;
+  }
+  struct Decoded {
+    float scale;
+    float w[32];
+  };
+  static __device__ __forceinline__ float Scale(const Raw& a, int t) {
+    return HalfBits(a.d) *
+           static_cast<float>(1 + 2 * ((a.sc >> (4 * (t & 1))) & 0xFu));
+  }
+  static __device__ __forceinline__ void Group(const Raw& a, int l,
+                                               const Iq2Tab& tab, float* w) {
+    const uint32_t q = l < 2 ? a.q0 : a.q1;
+    const uint32_t lo = (q >> (16 * (l & 1))) & 0xFF,
+                   hi = (q >> (16 * (l & 1) + 8)) & 0xFF;
+    const uint32_t i0 = lo | ((a.qh << (8 - 2 * l)) & 0x100u),
+                   i1 = hi | ((a.qh << (7 - 2 * l)) & 0x100u);
+    Iq2Group(tab.words[i0], tab.words[i1], (a.signs >> (8 * l)) & 0xFFu, w);
+  }
+  static __device__ __forceinline__ Decoded Decode(const Raw& a, int t,
+                                                   const uint32_t*,
+                                                   const Iq2Tab& tab) {
+    Decoded r;
+    r.scale = Scale(a, t);
+#pragma unroll
+    for (int l = 0; l < 4; ++l)
+      Group(a, l, tab, r.w + 8 * l);
+    return r;
+  }
+  static __device__ __forceinline__ float AccDecoded(float acc,
+                                                     const Decoded& r, int,
+                                                     const float* x) {
+#pragma clang fp reassociate(off)
+    float dot = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l)
+      dot = Accumulate8(dot, r.w + 8 * l, x + 8 * l);
+    return __builtin_fmaf(r.scale, dot, acc);
+  }
+  template<bool kReg>
+  static __device__ __forceinline__ float AccT(float acc, const Raw& a, int t,
+                                               const float* x,
+                                               const float (&xr)[32],
+                                               const uint32_t*,
+                                               const Iq2Tab& tab) {
+#pragma clang fp reassociate(off)
+    const float scale = Scale(a, t);
+    float dot = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      float w[8];
+      Group(a, l, tab, w);
+      if constexpr (kReg)
+        dot = AccumulateR8(dot, w, xr, 8 * l);
+      else
+        dot = Accumulate8(dot, w, x + 8 * l);
+    }
+    return __builtin_fmaf(scale, dot, acc);
+  }
+  static __device__ __forceinline__ float Acc(float acc, const Raw& a, int t,
+                                              const float* x, const uint32_t* g,
+                                              const Iq2Tab& tab) {
+    float xr[32] = {};
+    return AccT<false>(acc, a, t, x, xr, g, tab);
+  }
+  static __device__ __forceinline__ float AccR(float acc, const Raw& a, int t,
+                                               const float (&xr)[32],
+                                               const uint32_t* g,
+                                               const Iq2Tab& tab) {
+    return AccT<true>(acc, a, t, nullptr, xr, g, tab);
+  }
+};
+
+/* MXFP4 (17 bytes per 32 values; eight of them make the 136-byte block of
+ * 256 that every format here uses): an E8M0 exponent e and 16 bytes of E2M1
+ * codes, the low nibbles the first 16 values and the high nibbles the last 16.
+ * A code is a sign bit and an index into {0, 1, 2, 3, 4, 6, 8, 12}; the
+ * weight is the code's value times 2^(e - 128). */
+template<>
+struct Format<39> {
+  static constexpr int kBlockBytes = 136;
+  static constexpr bool kIq1Grid = false;
+  static constexpr int kIq2Words = 0;
+  static constexpr bool kXReg = false;
+  struct Raw {
+    uint32_t e;
+    uint32_t qs[4];
+  };
+  static __device__ __forceinline__ Raw Load(const uint8_t* b, int t) {
+    Raw r{};
+    __builtin_memcpy(&r.e, b + 17 * t, 1);
+    __builtin_memcpy(r.qs, b + 17 * t + 1, 16);
+    return r;
+  }
+  struct Decoded {
+    float scale;
+    float w[32];
+  };
+  /* 2^(e - 128), as ggml's GGML_E8M0_TO_FP32_HALF forms it. */
+  static __device__ __forceinline__ float Scale(uint32_t e) {
+    return __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+  }
+  template<int kShift>
+  static __device__ __forceinline__ void Codes(uint32_t codes, float* w) {
+    const uint32_t c = codes >> kShift;
+    const uint32_t magnitude =
+        __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, c & 0x07070707u);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float v = static_cast<float>((magnitude >> (8 * i)) & 0xFFu);
+      w[i] = __uint_as_float(__float_as_uint(v) ^
+                             (((c >> (8 * i + 3)) & 1u) << 31));
+    }
+  }
+  static __device__ __forceinline__ Decoded Decode(const Raw& a, int,
+                                                   const uint32_t*,
+                                                   const Iq2Tab&) {
+    Decoded r;
+    r.scale = Scale(a.e);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      Codes<0>(a.qs[j], r.w + 4 * j);
+      Codes<4>(a.qs[j], r.w + 16 + 4 * j);
+    }
+    return r;
+  }
+  static __device__ __forceinline__ float AccDecoded(float acc,
+                                                     const Decoded& r, int,
+                                                     const float* x) {
+#pragma clang fp reassociate(off)
+    float dot = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l)
+      dot = Accumulate8(dot, r.w + 8 * l, x + 8 * l);
+    return __builtin_fmaf(r.scale, dot, acc);
+  }
+  static __device__ __forceinline__ float Acc(float acc, const Raw& a, int t,
+                                              const float* x, const uint32_t* g,
+                                              const Iq2Tab& tab) {
+    return AccDecoded(acc, Decode(a, t, g, tab), t, x);
+  }
+  static __device__ __forceinline__ float AccR(float acc, const Raw& a, int t,
+                                               const float (&xr)[32],
+                                               const uint32_t* grid,
+                                               const Iq2Tab& tab) {
+    return Acc(acc, a, t, xr, grid, tab);
   }
 };
 
@@ -775,13 +1055,16 @@ __device__ __forceinline__ const uint64_t* Iq2GridTable() {
 }
 
 /* Stages one format's grid words and the sign table in LDS (the caller
- * synchronizes): the IQ2 u64 entries as lo/hi word pairs, the IQ3_XXS u32
- * entries as they are. */
+ * synchronizes): the IQ2 u64 entries as lo/hi word pairs, the IQ3 u32 entries
+ * as they are. */
 template<int kType>
 __device__ __forceinline__ void StageIq2(uint32_t* words, uint8_t* signs) {
   if constexpr (kType == 18) {
     for (uint32_t i = threadIdx.x; i < 256; i += blockDim.x)
       words[i] = iq3xxs_grid[i];
+  } else if constexpr (kType == 21) {
+    for (uint32_t i = threadIdx.x; i < 512; i += blockDim.x)
+      words[i] = iq3s_grid[i];
   } else {
     for (uint32_t i = threadIdx.x; i < Format<kType>::kIq2Words / 2;
          i += blockDim.x) {
@@ -799,7 +1082,8 @@ __device__ __forceinline__ void StageIq2(uint32_t* words, uint8_t* signs) {
 /* Row sums of one expert matrix; with kSwiGLU, a wave takes the same rows
  * of the gate (w) and up (w_up) matrices and stores
  * route_w[slot] * silu(min(gate, limit)) * clamp(up, +-limit). */
-template<int kType, int U, bool kSwiGLU, bool kTable, bool kPair = false>
+template<int kType, int U, bool kSwiGLU, bool kTable, bool kPair = false,
+         int kTiles = 1>
 __global__ void __launch_bounds__(kWave* kWaves)
     expert_gemv_kernel(const uint8_t* __restrict__ w,
                        const uint8_t* __restrict__ w_up,
@@ -822,15 +1106,20 @@ __global__ void __launch_bounds__(kWave* kWaves)
   y += (uint64_t)blockIdx.y * m;
   if (id < 0) {  // dropped slot, or one a grouped launch computes
     if (zero_dropped && id != kSkipSlot) {
-      for (uint32_t r = threadIdx.x; r < kRows; r += blockDim.x)
-        if (blockIdx.x * kRows + r < m)
-          y[blockIdx.x * kRows + r] = 0.0f;
+      for (int tile = 0; tile < kTiles; ++tile) {
+        const uint32_t base_row = (blockIdx.x * kTiles + tile) * kRows;
+        for (uint32_t r = threadIdx.x; r < kRows; r += blockDim.x)
+          if (base_row + r < m)
+            y[base_row + r] = 0.0f;
+      }
     }
     return;
   }
   if constexpr (F::kIq1Grid) {
-    for (uint32_t i = threadIdx.x; i < NGRID_IQ1S; i += blockDim.x)
-      grid[i] = iq1s_grid_gpu[i];
+    const auto* src = reinterpret_cast<const uint4*>(iq1s_grid_gpu);
+    auto* dst = reinterpret_cast<uint4*>(grid);
+    for (uint32_t i = threadIdx.x; i < NGRID_IQ1S / 4; i += blockDim.x)
+      dst[i] = src[i];
     __syncthreads();
   }
   if constexpr (F::kIq2Words) {
@@ -841,38 +1130,69 @@ __global__ void __launch_bounds__(kWave* kWaves)
   const int lane = threadIdx.x % kWave;
   const int wave = threadIdx.x / kWave;
   const int t = lane % 8;
-  const uint32_t row = blockIdx.x * kRows + wave * (kPair ? 8 : 4) + lane / 8;
-  if (row >= m)
-    return;
   const float* xt = x + (uint64_t)(blockIdx.y / slots_per_x) * x_slot + 32 * t;
   const uint32_t blocks_per_row = k / 256;
-  /* The resident layout keeps its original address arithmetic; a runtime
-   * choice here rescheduled the IQ2 loops with dependency delays. */
-  const uint64_t row_bytes = (uint64_t)row * blocks_per_row * F::kBlockBytes;
-  const uint64_t offset = (uint64_t)id * expert_bytes + row_bytes;
-  const uint8_t* base =
-      kTable ? table_row(w_table, id) + row_bytes : w + offset;
-  const uint8_t* base_up =
-      kSwiGLU ? (kTable ? table_row(w_up_table, id) + row_bytes : w_up + offset)
-      : kPair ? base + (uint64_t)4 * blocks_per_row * F::kBlockBytes
-              : nullptr;
-  float acc = 0.0f;
-  float acc_up = 0.0f;
-  uint32_t blk = 0;
-  for (; blk + U <= blocks_per_row; blk += U) {
-    typename F::Raw raw[U];
-    typename F::Raw raw_up[kTwo ? U : 1];
+  const uint64_t row_stride = (uint64_t)blocks_per_row * F::kBlockBytes;
+  for (int tile = 0; tile < kTiles; ++tile) {
+    const uint32_t row = (blockIdx.x * kTiles + tile) * kRows +
+                         wave * (kPair ? 8 : 4) + lane / 8;
+    if (row >= m)
+      return;
+    /* The resident layout keeps its original address arithmetic; a runtime
+     * choice here rescheduled the IQ2 loops with dependency delays. */
+    const uint64_t row_bytes = (uint64_t)row * row_stride;
+    const uint64_t offset = (uint64_t)id * expert_bytes + row_bytes;
+    const uint8_t* base =
+        kTable ? table_row(w_table, id) + row_bytes : w + offset;
+    const uint8_t* base_up =
+        kSwiGLU
+            ? (kTable ? table_row(w_up_table, id) + row_bytes : w_up + offset)
+        : kPair ? base + 4 * row_stride
+                : nullptr;
+    float acc = 0.0f;
+    float acc_up = 0.0f;
+    uint32_t blk = 0;
+    for (; blk + U <= blocks_per_row; blk += U) {
+      typename F::Raw raw[U];
+      typename F::Raw raw_up[kTwo ? U : 1];
 #pragma unroll
-    for (int u = 0; u < U; ++u) {
-      raw[u] = F::Load(base + (uint64_t)(blk + u) * F::kBlockBytes, t);
-      if constexpr (kTwo)
-        raw_up[u] = F::Load(base_up + (uint64_t)(blk + u) * F::kBlockBytes, t);
+      for (int u = 0; u < U; ++u) {
+        raw[u] = F::Load(base + (uint64_t)(blk + u) * F::kBlockBytes, t);
+        if constexpr (kTwo)
+          raw_up[u] =
+              F::Load(base_up + (uint64_t)(blk + u) * F::kBlockBytes, t);
+      }
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        const float* xb = xt + (blk + u) * 256;
+        if constexpr (kTwo && F::kXReg) {
+          /* x loads once per block, feeding the gate and up accumulations. */
+          float xr[32];
+#pragma unroll
+          for (int i = 0; i < 32; i += 4) {
+            const float4 f = *reinterpret_cast<const float4*>(xb + i);
+            xr[i] = f.x;
+            xr[i + 1] = f.y;
+            xr[i + 2] = f.z;
+            xr[i + 3] = f.w;
+          }
+          acc = F::AccR(acc, raw[u], t, xr, grid, tab);
+          acc_up = F::AccR(acc_up, raw_up[u], t, xr, grid, tab);
+        } else {
+          acc = F::Acc(acc, raw[u], t, xb, grid, tab);
+          if constexpr (kTwo)
+            acc_up = F::Acc(acc_up, raw_up[u], t, xb, grid, tab);
+        }
+      }
     }
-#pragma unroll
-    for (int u = 0; u < U; ++u) {
-      const float* xb = xt + (blk + u) * 256;
+    for (; blk < blocks_per_row; ++blk) {
+      const typename F::Raw raw =
+          F::Load(base + (uint64_t)blk * F::kBlockBytes, t);
+      typename F::Raw raw_up{};
+      if constexpr (kTwo)
+        raw_up = F::Load(base_up + (uint64_t)blk * F::kBlockBytes, t);
+      const float* xb = xt + blk * 256;
       if constexpr (kTwo && F::kXReg) {
-        /* x loads once per block, feeding the gate and up accumulations. */
         float xr[32];
 #pragma unroll
         for (int i = 0; i < 32; i += 4) {
@@ -882,62 +1202,37 @@ __global__ void __launch_bounds__(kWave* kWaves)
           xr[i + 2] = f.z;
           xr[i + 3] = f.w;
         }
-        acc = F::AccR(acc, raw[u], t, xr, grid, tab);
-        acc_up = F::AccR(acc_up, raw_up[u], t, xr, grid, tab);
+        acc = F::AccR(acc, raw, t, xr, grid, tab);
+        acc_up = F::AccR(acc_up, raw_up, t, xr, grid, tab);
       } else {
-        acc = F::Acc(acc, raw[u], t, xb, grid, tab);
+        acc = F::Acc(acc, raw, t, xb, grid, tab);
         if constexpr (kTwo)
-          acc_up = F::Acc(acc_up, raw_up[u], t, xb, grid, tab);
+          acc_up = F::Acc(acc_up, raw_up, t, xb, grid, tab);
       }
     }
-  }
-  for (; blk < blocks_per_row; ++blk) {
-    const typename F::Raw raw =
-        F::Load(base + (uint64_t)blk * F::kBlockBytes, t);
-    typename F::Raw raw_up{};
-    if constexpr (kTwo)
-      raw_up = F::Load(base_up + (uint64_t)blk * F::kBlockBytes, t);
-    const float* xb = xt + blk * 256;
-    if constexpr (kTwo && F::kXReg) {
-      float xr[32];
 #pragma unroll
-      for (int i = 0; i < 32; i += 4) {
-        const float4 f = *reinterpret_cast<const float4*>(xb + i);
-        xr[i] = f.x;
-        xr[i + 1] = f.y;
-        xr[i + 2] = f.z;
-        xr[i + 3] = f.w;
-      }
-      acc = F::AccR(acc, raw, t, xr, grid, tab);
-      acc_up = F::AccR(acc_up, raw_up, t, xr, grid, tab);
-    } else {
-      acc = F::Acc(acc, raw, t, xb, grid, tab);
+    for (int offset = 4; offset > 0; offset >>= 1) {
+      acc += __shfl_xor(acc, offset, kWave);
       if constexpr (kTwo)
-        acc_up = F::Acc(acc_up, raw_up, t, xb, grid, tab);
+        acc_up += __shfl_xor(acc_up, offset, kWave);
     }
-  }
-#pragma unroll
-  for (int offset = 4; offset > 0; offset >>= 1) {
-    acc += __shfl_xor(acc, offset, kWave);
-    if constexpr (kTwo)
-      acc_up += __shfl_xor(acc_up, offset, kWave);
-  }
-  if (t != 0)
-    return;
-  if constexpr (kPair) {
-    y[row] = acc;
-    y[row + 4] = acc_up;
-  } else if constexpr (kSwiGLU) {
-    float g = acc;
-    float u = acc_up;
-    if (limit > 0.0f) {
-      u = fminf(fmaxf(u, -limit), limit);
-      g = fminf(g, limit);
+    if (t == 0) {
+      if constexpr (kPair) {
+        y[row] = acc;
+        y[row + 4] = acc_up;
+      } else if constexpr (kSwiGLU) {
+        float g = acc;
+        float u = acc_up;
+        if (limit > 0.0f) {
+          u = fminf(fmaxf(u, -limit), limit);
+          g = fminf(g, limit);
+        }
+        const float h = g / (1.0f + expf(-g)) * u;
+        y[row] = route_w ? route_w[blockIdx.y] * h : h;
+      } else {
+        y[row] = acc;
+      }
     }
-    const float h = g / (1.0f + expf(-g)) * u;
-    y[row] = route_w ? route_w[blockIdx.y] * h : h;
-  } else {
-    y[row] = acc;
   }
 }
 
@@ -1065,15 +1360,22 @@ __global__ void __launch_bounds__(kWave* kWaves) expert_group_lane_kernel(
     }
     return;
   }
+  __shared__ uint32_t x_off[kCols];
+  if (threadIdx.x < (uint32_t)kCols)
+    x_off[threadIdx.x] =
+        (uint32_t)(((int)threadIdx.x < cols ? g[2 + threadIdx.x] : 0) /
+                   slots_per_x) *
+        x_slot;
   if constexpr (F::kIq1Grid) {
-    for (uint32_t i = threadIdx.x; i < NGRID_IQ1S; i += blockDim.x)
-      grid[i] = iq1s_grid_gpu[i];
-    __syncthreads();
+    const auto* src = reinterpret_cast<const uint4*>(iq1s_grid_gpu);
+    auto* dst = reinterpret_cast<uint4*>(grid);
+    for (uint32_t i = threadIdx.x; i < NGRID_IQ1S / 4; i += blockDim.x)
+      dst[i] = src[i];
   }
   if constexpr (F::kIq2Words) {
     StageIq2<kType>(iq2_words, iq2_signs);
-    __syncthreads();
   }
+  __syncthreads();
   const Iq2Tab tab{iq2_words, iq2_signs};
   const int lane = threadIdx.x % kWave;
   const int wave = threadIdx.x / kWave;
@@ -1081,10 +1383,6 @@ __global__ void __launch_bounds__(kWave* kWaves) expert_group_lane_kernel(
   const uint32_t row = blockIdx.x * kRows + wave * 4 + lane / 8;
   if (row >= m)
     return;
-  uint32_t x_off[kCols];
-#pragma unroll
-  for (int c = 0; c < kCols; ++c)
-    x_off[c] = (uint32_t)((c < cols ? g[2 + c] : 0) / slots_per_x) * x_slot;
   const float* x_lane = x + 32 * t;
   const uint32_t blocks_per_row = k / 256;
   const uint64_t row_bytes = (uint64_t)row * blocks_per_row * F::kBlockBytes;
@@ -1231,24 +1529,27 @@ __global__ void __launch_bounds__(kWave* kWaves) expert_group_task_kernel(
     }
     return;
   }
+  __shared__ uint32_t x_off[kCols];
+  if (threadIdx.x < (uint32_t)kCols)
+    x_off[threadIdx.x] =
+        (uint32_t)(((int)threadIdx.x < cols ? g[2 + threadIdx.x] : 0) /
+                   slots_per_x) *
+        x_slot;
   if constexpr (F::kIq1Grid) {
-    for (uint32_t i = threadIdx.x; i < NGRID_IQ1S; i += blockDim.x)
-      smem.tab.grid[i] = iq1s_grid_gpu[i];
-    __syncthreads();
+    const auto* src = reinterpret_cast<const uint4*>(iq1s_grid_gpu);
+    auto* dst = reinterpret_cast<uint4*>(smem.tab.grid);
+    for (uint32_t i = threadIdx.x; i < NGRID_IQ1S / 4; i += blockDim.x)
+      dst[i] = src[i];
   }
   if constexpr (F::kIq2Words) {
     StageIq2<kType>(smem.tab.iq2_words, smem.tab.iq2_signs);
-    __syncthreads();
   }
+  __syncthreads();
   const Iq2Tab tab{smem.tab.iq2_words, smem.tab.iq2_signs};
   const int lane = threadIdx.x % kWave;
   const int t = __builtin_amdgcn_readfirstlane(threadIdx.x / kWave);
   const uint32_t row0 = blockIdx.x * kRows;
   const uint32_t row = min(row0 + lane, m - 1);
-  uint32_t x_off[kCols];
-#pragma unroll
-  for (int c = 0; c < kCols; ++c)
-    x_off[c] = (uint32_t)((c < cols ? g[2 + c] : 0) / slots_per_x) * x_slot;
   const float* x_task = x + 32 * t;
   const uint32_t blocks_per_row = k / 256;
   const uint64_t row_bytes = (uint64_t)row * blocks_per_row * F::kBlockBytes;
@@ -1296,7 +1597,7 @@ __global__ void __launch_bounds__(kWave* kWaves) expert_group_task_kernel(
   /* Done with the LDS codebook; reuse the shared buffer for xor-tree reduction
    * over the 8 task waves (partner offset 4, then 2, then 1). */
   __syncthreads();
-  for (int c0 = 0; c0 < kCols; c0 += kRedCols) {
+  for (int c0 = 0; c0 < cols; c0 += kRedCols) {
     constexpr int kChunk = kRedCols;
 #pragma unroll
     for (int offset = kWaves / 2; offset > 0; offset >>= 1) {
@@ -1490,7 +1791,7 @@ int dispatch_group(const void* w, const void* w_up, const void* const* w_table,
     return dispatch_group_widths<kType, U, true, UTask>(
         w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, plan,
         groups, cols, x, x_slot, slots_per_x, y, m, k, zero_dropped, min_cols);
-  return dispatch_group_widths<kType, UDown, false, UDown>(
+  return dispatch_group_widths<kType, UDown, false, UTask>(
       w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, plan, groups,
       cols, x, x_slot, slots_per_x, y, m, k, zero_dropped, min_cols);
 }
@@ -1504,20 +1805,25 @@ int launch(const void* w, const void* w_up, const void* const* w_table,
   if (kPair && (w_up || m % (8 * kWaves) != 0))
     return 1;
   constexpr uint32_t kRows = (kPair ? 8 : 4) * kWaves;
-  const dim3 blocks((m + kRows - 1) / kRows, slots);
   const auto* table = reinterpret_cast<const uint8_t* const*>(w_table);
   const auto* table_up = reinterpret_cast<const uint8_t* const*>(w_up_table);
-  if (w_up)
-    expert_gemv_kernel<kType, U, true, kTable><<<blocks, kWave * kWaves>>>(
-        static_cast<const uint8_t*>(w), static_cast<const uint8_t*>(w_up),
-        table, table_up, route_w, limit, x, y, m, k, ids, expert_bytes, x_slot,
-        slots_per_x, zero_dropped);
-  else
-    expert_gemv_kernel<kType, U, false, kTable, kPair>
+  if (w_up) {
+    constexpr int kTiles = (kType == 19 || kType == 16) ? 2 : 1;
+    const dim3 blocks((m + kRows * kTiles - 1) / (kRows * kTiles), slots);
+    expert_gemv_kernel<kType, U, true, kTable, false, kTiles>
+        <<<blocks, kWave * kWaves>>>(
+            static_cast<const uint8_t*>(w), static_cast<const uint8_t*>(w_up),
+            table, table_up, route_w, limit, x, y, m, k, ids, expert_bytes,
+            x_slot, slots_per_x, zero_dropped);
+  } else {
+    constexpr int kTiles = kPair ? 2 : 1;
+    const dim3 blocks((m + kRows * kTiles - 1) / (kRows * kTiles), slots);
+    expert_gemv_kernel<kType, U, false, kTable, kPair, kTiles>
         <<<blocks, kWave * kWaves>>>(static_cast<const uint8_t*>(w), nullptr,
                                      table, table_up, nullptr, 0.0f, x, y, m, k,
                                      ids, expert_bytes, x_slot, slots_per_x,
                                      zero_dropped);
+  }
   const hipError_t err = hipGetLastError();
   if (err == hipSuccess)
     return 0;
@@ -1600,6 +1906,14 @@ int dispatch(int type, const void* w, const void* w_up,
       return launch<18, 2>(w, w_up, w_table, w_up_table, route_w, limit,
                            expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
                            m, k, zero_dropped);
+    case 21:
+      return launch<21, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped);
+    case 39:
+      return launch<39, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped);
     default:
       return 1;
   }
@@ -1654,10 +1968,10 @@ extern "C" int ds41_v41_gemv_experts_grouped(
   if (!plan || slots == 0 || slots > DS41_V41_EXPERT_PLAN_SLOTS || cols == 0 ||
       cols > kPlanCols || slots_per_x == 0 || m == 0 || k % 256 != 0)
     return 1;
-  /* Wide (> 8 rows) fused gate+up runs task-major; peel single-slot experts
-   * onto the coalesced ungrouped kernel so only count >= 2 groups run
-   * task-major. Narrower widths (<= 8 rows) stay in a single launch. */
-  const bool peel_single = w_up != nullptr && cols > 8;
+  /* Wide (> 8 rows) runs peel single-slot experts onto the coalesced ungrouped
+   * kernel so only count >= 2 groups run grouped. Narrower widths (<= 8 rows)
+   * stay in a single launch. */
+  const bool peel_single = cols > 8;
   if (peel_single) {
     if (dispatch(type, w, w_up, w_table, w_up_table, route_w, limit,
                  expert_bytes, plan + 1 + slots * kPlanGroup, slots, x, x_slot,
@@ -1698,6 +2012,14 @@ extern "C" int ds41_v41_gemv_experts_grouped(
           slots, cols, x, x_slot, slots_per_x, y, m, k, zero_dropped, min_cols);
     case 18:
       return dispatch_group<18, 2>(
+          w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, plan,
+          slots, cols, x, x_slot, slots_per_x, y, m, k, zero_dropped, min_cols);
+    case 21:
+      return dispatch_group<21, 2>(
+          w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, plan,
+          slots, cols, x, x_slot, slots_per_x, y, m, k, zero_dropped, min_cols);
+    case 39:
+      return dispatch_group<39, 2>(
           w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, plan,
           slots, cols, x, x_slot, slots_per_x, y, m, k, zero_dropped, min_cols);
     default:

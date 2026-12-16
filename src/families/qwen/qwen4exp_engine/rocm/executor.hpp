@@ -277,6 +277,9 @@ private:
   /// once (the GEMM tier's arena must be grown before capture).
   std::unordered_map<std::uint64_t, hipGraphExec_t> graphs_;
   std::unordered_set<std::uint64_t> warmed_;
+  /// DeviceLoraPlan::SteeringGraphIdentity of the steered target graphs in
+  /// graphs_ (key bit 37): their kernel arguments bake its terms.
+  std::uint64_t steer_graph_identity_{0};
   /// The session's declared state (Executor::DeclareSessionState); the
   /// pointers above and the regions below point into it.
   std::unique_ptr<gufo::mem::SessionState> state_;
@@ -375,6 +378,7 @@ public:
     /// Per-layer stages (stages.hpp); null runs the GGUF defaults. Must
     /// outlive the executor.
     ext::qwen::qwen4exp::Stages* stages{nullptr};
+    std::uint32_t stage_hooks{ext::qwen::qwen4exp::kNoStageHooks};
     /// A DFlash2 drafter is attached (dflash2.hpp): speculative sessions
     /// verify its proposals, and every pass captures its target features
     /// (DflashFeatures) at these layers (Dflash2::TargetLayers; incoai's
@@ -856,9 +860,7 @@ public:
   /// the queued work, while the host waits for it and launches the next
   /// target pass. Nothing waits for these reads.
   void PrefetchStep() const;
-  /// Synchronize the executor stream (and, once TP lands, the peer reduce
-  /// status). Exact for this single-rank build.
-  [[nodiscard]] bool Drained(const char* what, std::string* error_msg) const;
+
 private:
   friend struct ExecutorTestAccess;  // capture failure injection in GPU tests
   friend class ext::qwen::qwen4exp::DefaultStages;
@@ -1201,6 +1203,17 @@ private:
   // Stages (stages.hpp). GGUF projections never reach them; tensors with a
   // format_state go through Linear / LinearGroup.
   ext::qwen::qwen4exp::Stages* stages_{nullptr};
+  /// Sums a split block's `rows` partial rows at `data` with the peer's;
+  /// nothing on one rank.
+  [[nodiscard]] bool AllReduce(float* data, std::uint32_t rows,
+                               std::string* error_msg) const;
+  /// hipStreamSynchronize, then the failure of any exchange it waited for.
+  [[nodiscard]] bool Drained(const char* what, std::string* error_msg) const;
+  /// Rank 0 alone adds a shared expert both ranks hold whole: the other
+  /// clears its output rows.
+  [[nodiscard]] bool ClearPeerSharedExpert(const DeviceLayer& l, float* out,
+                                           std::uint32_t rows,
+                                           std::string* error_msg) const;
   bool allow_decode_graphs_{true};
   bool allow_decode_overlap_{true};
   bool reduce_output_hook_{false};
@@ -1230,22 +1243,59 @@ private:
   /// scalar pass's MTP catch-up and draft passes inside a layer yield;
   /// LoraAt never applies it to the draft block (Layer::kMtp).
   mutable const hip::DeviceLoraPlan* pass_lora_{nullptr};
+  static hip::LowRankRegime LoraRegime(std::uint32_t rows);
+  static constexpr std::uint32_t kSharedLoraMask =
+      (1U << kLoraSharedGate) | (1U << kLoraSharedUp) | (1U << kLoraSharedDown);
+  static constexpr std::uint32_t kMoeLoraMask =
+      kSharedLoraMask | (1U << kLoraRoutedDown);
+  /// Sites covered by the current MoeFfn call through DefaultStages.
+  mutable std::uint32_t moe_lora_mask_{0};
+  /// Rows of the current MoeFfn call, which every covered update must span.
+  mutable std::uint32_t moe_lora_rows_{0};
   /// Adapted updates that read F16 projection rows (AddFp16), counted on
   /// the host so GPU tests can report the route; passes run one at a time.
   mutable std::uint32_t lora_half_adds_{0};
   /// Sets pass_lora_ for one target pass and restores the plan of a pass it
   /// runs inside (a decode in a layer hook).
+  /// With `fuse`, a plan with one steering term per site has its steering
+  /// fused into the combines (FusesSteering).
   struct PassLora {
-    PassLora(const Executor& executor, const hip::DeviceLoraPlan* plan)
-        : executor(executor), saved(executor.pass_lora_) {
+    PassLora(const Executor& executor, const hip::DeviceLoraPlan* plan,
+             bool fuse = false)
+        : executor(executor),
+          saved(executor.pass_lora_),
+          saved_fuse(executor.fuse_steer_),
+          saved_steer(executor.steer_) {
       executor.pass_lora_ = plan;
+      executor.fuse_steer_ = fuse && executor.FusesSteering(plan);
+      executor.steer_ = {};
     }
-    ~PassLora() { executor.pass_lora_ = saved; }
+    ~PassLora() {
+      executor.pass_lora_ = saved;
+      executor.fuse_steer_ = saved_fuse;
+      executor.steer_ = saved_steer;
+    }
     PassLora(const PassLora&) = delete;
     PassLora& operator=(const PassLora&) = delete;
     const Executor& executor;
     const hip::DeviceLoraPlan* saved;
+    bool saved_fuse;
+    hip::SteeringTerm saved_steer;
   };
+  /// Whether a pass under `plan` folds its steering into the combines that
+  /// read each write, so the deferred epilogues and fused combines stay on:
+  /// a steering plan with one term per site, on one device without an
+  /// output hook. Its LoRA updates, if any, keep their eager kernels, and a
+  /// LoRA term then leaves the steered route unchanged (a zero B is exact).
+  [[nodiscard]] bool FusesSteering(
+      const hip::DeviceLoraPlan* plan) const noexcept {
+    return plan != nullptr && plan->Steering() && plan->OneSteerPerSite() &&
+           !reduce_output_hook_ && model_->tp_world_size() == 1;
+  }
+  /// The pass fuses its plan's steering (FusesSteering); steer_ is then the
+  /// term of the write in s_.block_out the next combine reads.
+  mutable bool fuse_steer_{false};
+  mutable hip::SteeringTerm steer_{};
   /// The site of trunk layer `l`'s `slot` projection when the pass's plan
   /// updates it (never the draft block's).
   [[nodiscard]] std::optional<std::uint32_t> LoraAt(
@@ -1253,11 +1303,15 @@ private:
   /// Whether trunk outputs must be materialized in `out` before their
   /// combine: an output hook or a steering plan (no deferred epilogues).
   [[nodiscard]] bool KeepsOutputs() const noexcept {
-    return reduce_output_hook_ ||
-           (pass_lora_ != nullptr && pass_lora_->Steering());
+    // A split block's output is summed with the peer's before the next
+    // combine reads it, so it must be written out.
+    return reduce_output_hook_ || model_->tp_world_size() > 1 ||
+           (pass_lora_ != nullptr && pass_lora_->Steering() && !fuse_steer_);
   }
   /// Applies the pass plan's steering to trunk layer `l`'s F32 write `out`
-  /// ([rows][hidden]); a no-op for a stock pass and the draft block.
+  /// ([rows][hidden]); a no-op for a stock pass and the draft block. A
+  /// fused pass instead records the write's term in steer_ for the combine
+  /// that reads it.
   void SteerOutput(const DeviceLayer& l, float* out, std::uint32_t rows,
                    bool moe) const;
   bool HasMixerInputLora(const DeviceLayer& l) const noexcept;
@@ -1783,6 +1837,8 @@ private:
     /// block_out is the MoE epilogue's, still to be computed from its slot
     /// rows (see MoeEpilogueRows).
     bool moe{false};
+    /// The steering term of block_out's write (steer_).
+    hip::SteeringTerm steer{};
   };
   mutable PendingCombine pending_combine_;
   mutable std::vector<std::uint32_t> hook_layers_;

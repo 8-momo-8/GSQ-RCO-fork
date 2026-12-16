@@ -156,6 +156,12 @@ struct ScheduledRequest {
   // Set when the generated tokens end in a repeating cycle (see
   // PublishSelection); CompleteIfStopped finishes the request for it.
   bool repetition_stopped{false};
+  // Drift-loop suppression state (see RepeatedGenerationDrift): the
+  // test-window floor after the last suppression, and how many times
+  // drift suppression already fired for this request (a further
+  // formation after the strongest suppression stops the request).
+  std::size_t drift_segment_start{0};
+  std::size_t drift_fires{0};
   LogprobDecoder logprob_decoder;
 
   std::mutex output_mutex;

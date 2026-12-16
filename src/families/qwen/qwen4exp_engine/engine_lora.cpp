@@ -17,22 +17,26 @@
 namespace gufo::models::qwen4exp {
 
 bool Model::SupportsTextLora() const noexcept {
-  return builtin_traversal_ && !weights_->hadamard_folded &&
-         traits().TextLoraSites().Any();
+  return text_lora_traversal_ && !weights_->hadamard_folded &&
+         options_.tp_communicator == nullptr && traits().TextLoraSites().Any();
 }
 
 ext::TextLoraRegistration Model::RegisterLora(const std::string& path) {
+  // Both ranks would add the update to their partial sums.
+  if (options_.tp_communicator != nullptr)
+    throw std::invalid_argument(path + ": LoRA is not supported under TP=2");
   const std::string model(traits().display_name());
   const auto enabled = traits().TextLoraSites();
   if (!enabled.Any())
     throw std::invalid_argument(path + ": " + model +
                                 " does not support text LoRA");
-  // Custom stages and weight sources can replace the projections the
-  // updates attach to, or change their basis.
-  if (!builtin_traversal_)
+  if (!text_lora_traversal_)
     throw std::invalid_argument(
         path + ": " + model +
         " text LoRA requires the built-in GGUF weights and stages");
+  if (base_metadata_unreadable_)
+    throw std::invalid_argument(
+        path + ": cannot verify the base GGUF metadata for text LoRA");
   // Names and shapes cannot tell a rotated basis from the ordinary one.
   if (weights_->hadamard_folded)
     throw std::invalid_argument(path + ": Hadamard-folded " + model +
@@ -85,7 +89,7 @@ ext::TextLoraRegistration Model::RegisterLora(const std::string& path) {
     }
     if (enabled.shared_down)
       declare(rocm::Executor::kLoraSharedDown, layer.shexp_down);
-    if (enabled.routed_down)
+    if (enabled.routed_down && builtin_traversal_)
       declare(rocm::Executor::kLoraRoutedDown, layer.ffn_down_exps);
   }
   return hip::RegisterDeviceLora(*lora_model_, path, "qwen4exp", sites,
@@ -94,6 +98,10 @@ ext::TextLoraRegistration Model::RegisterLora(const std::string& path) {
 
 ext::TextLoraRegistration Model::RegisterSteering(const std::string& path,
                                                   ext::TextAdapterKind kind) {
+  // Both ranks would add the update to their partial sums.
+  if (options_.tp_communicator != nullptr)
+    throw std::invalid_argument(path +
+                                ": steering is not supported under TP=2");
   const std::string model(traits().display_name());
   // Custom stages can replace the writes steering edits; a Hadamard-folded
   // residual basis is rotated away from the file's directions.

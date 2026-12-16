@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "src/platform/ffi/cpp/rust_callback.hpp"
+#include "src/runtime/constraint/constraint_error.hpp"
 
 // The numeric work runs in the Rust crate in logit_sampler/ (see
 // include/gufo/logit_sampler.h); this file keeps the request state: history,
@@ -292,6 +293,8 @@ bool SamplerState::CanSelectArgmax(TokenId token,
                                    bool penalties_applied) const {
   if (const auto forced = ForcedToken())
     return !pending_sample_ && token == *forced;
+  if (Suppressed(token) || temperature_boost_ > 0)
+    return false;
   if (pending_sample_ || config_.temperature != 0.0F ||
       (!penalties_applied && config_.penalties_enabled()))
     return false;
@@ -463,6 +466,8 @@ bool SamplerState::NeedsConstraintMask() const {
 bool SamplerState::AllowsToken(TokenId token) const {
   if (const auto forced = ForcedToken())
     return token == *forced;
+  if (Suppressed(token))
+    return false;
   if (!config_.constraint)
     return true;
   if (constraint_mask_)
@@ -689,6 +694,8 @@ void SamplerState::ResetHistory(std::span<const TokenId> tokens) {
   pending_sample_.reset();
   StartReasoning();
   penalty_counts_.clear();
+  suppressed_.clear();
+  temperature_boost_ = 0;
   history_.assign(tokens.begin(), tokens.end());
   TrimHistory();
   RebuildPenaltyCounts();
@@ -846,7 +853,66 @@ void SamplerState::Accept(std::span<const TokenId> tokens) {
   RebuildPenaltyCounts();
 }
 
+void SamplerState::BoostTemperature(std::size_t draws) {
+  temperature_boost_ = std::max(temperature_boost_, draws);
+}
+
+void SamplerState::SuppressTokens(std::span<const TokenId> tokens,
+                                  std::size_t draws) {
+  if (draws == 0)
+    return;
+  for (const auto token : tokens) {
+    auto& remaining = suppressed_[token];
+    remaining = std::max(remaining, draws);
+  }
+}
+
+void SamplerState::AgeSuppressed() const {
+  for (auto it = suppressed_.begin(); it != suppressed_.end();) {
+    if (it->second <= 1)
+      it = suppressed_.erase(it);
+    else {
+      --it->second;
+      ++it;
+    }
+  }
+}
+
 SamplingDistribution SamplerState::Distribution(
+    std::span<const float> logits) const {
+  if (ForcedToken())
+    return DistributionUnmasked(logits);
+  bool suppressed_active = false;
+  for (const auto& [token, remaining] : suppressed_) {
+    if (remaining > 0) {
+      suppressed_active = true;
+      break;
+    }
+  }
+  const bool boosted = temperature_boost_ > 0 && !config_.constraint;
+  if (!suppressed_active && !boosted)
+    return DistributionUnmasked(logits);
+  std::vector<float> masked;
+  std::span<const float> rows = logits;
+  if (suppressed_active) {
+    masked.assign(logits.begin(), logits.end());
+    for (const auto& [token, remaining] : suppressed_) {
+      if (remaining > 0 && token < masked.size())
+        masked[token] = -std::numeric_limits<float>::infinity();
+    }
+    rows = masked;
+    AgeSuppressed();
+  }
+  if (boosted) {
+    --temperature_boost_;
+    auto boosted_config = config_;
+    boosted_config.temperature = 1.0F;
+    return DistributionWithPenalties(rows, boosted_config, penalty_counts_);
+  }
+  return DistributionUnmasked(rows);
+}
+
+SamplingDistribution SamplerState::DistributionUnmasked(
     std::span<const float> logits) const {
   if (const auto forced = ForcedToken()) {
     if (*forced >= logits.size())
@@ -1024,7 +1090,7 @@ TokenId SamplerState::Sample(std::span<const float> logits) {
     const auto token = *pending_sample_;
     if (config_.constraint &&
         !config_.constraint->Allowed(constraint_state_)->at(token))
-      throw std::runtime_error("pending sample violates JSON constraint");
+      throw ConstraintRuntimeError("pending sample violates JSON constraint");
     pending_sample_.reset();
     return token;
   }
@@ -1034,6 +1100,18 @@ TokenId SamplerState::Sample(std::span<const float> logits) {
                                     : distribution.Sample(&rng_state_);
   }
   if (config_.temperature == 0.0F) {
+    // Suppression/boost live in Distribution(); the greedy fast path must
+    // not bypass them (speculative verification draws through Sample).
+    if (temperature_boost_ > 0) {
+      const auto distribution = Distribution(logits);
+      return distribution.Sample(&rng_state_);
+    }
+    for (const auto& [token, remaining] : suppressed_) {
+      if (remaining > 0) {
+        const auto distribution = Distribution(logits);
+        return distribution.best_token();
+      }
+    }
     return SampleGreedy(logits);
   }
   // Distribution()'s linear case (the whole row, temperature and min-p

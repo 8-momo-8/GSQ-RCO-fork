@@ -286,6 +286,9 @@ struct FakeControl {
   bool restore_beside_decode{true};
   std::atomic<bool> yielding{false};
   std::vector<std::string> output_pieces;
+  // When set, decode returns these token ids in order instead of the
+  // frontier counter (repetition-drift tests).
+  std::vector<std::uint32_t> scripted_tokens;
   // Text the fake's pieces hold back (HeldText); "*" marks a selected token
   // not advanced yet.
   std::string held_text;
@@ -685,6 +688,16 @@ public:
     if (control_->eos_after && fake.decode_count >= *control_->eos_after &&
         fake.stop_at_eos())
       return {.stop = true};
+    if (!control_->scripted_tokens.empty()) {
+      const auto index = fake.decode_count;
+      if (index >= control_->scripted_tokens.size())
+        return {.stop = true};
+      const auto token =
+          static_cast<TextRunnerToken>(control_->scripted_tokens[index]);
+      return {.token = token,
+              .piece = std::to_string(token),
+              .logprobs = probabilities};
+    }
     if (!control_->output_pieces.empty()) {
       const auto index =
           static_cast<std::size_t>(*fake.frontier - fake.label * 100);
@@ -724,7 +737,13 @@ public:
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
     const auto started = std::chrono::steady_clock::now();
     auto& fake = RequireFakeState(state);
-    if (!fake.frontier.has_value() || token != *fake.frontier) {
+    const auto expected =
+        !control_->scripted_tokens.empty() &&
+                fake.decode_count < control_->scripted_tokens.size()
+            ? std::optional<TextRunnerToken>(static_cast<TextRunnerToken>(
+                  control_->scripted_tokens[fake.decode_count]))
+            : fake.frontier;
+    if (!expected.has_value() || token != *expected) {
       throw std::logic_error("scheduler fake frontier mismatch");
     }
     if (control_->yielding)
@@ -761,10 +780,16 @@ public:
     ++fake.position;
     fake.MapRows();
     ++fake.decode_count;
-    fake.frontier = fake.installed_delta
-                        ? fake.label * 100 + fake.AdapterDelta() +
-                              static_cast<TextRunnerToken>(fake.decode_count)
-                        : token + 1;
+    if (!control_->scripted_tokens.empty() &&
+        fake.decode_count < control_->scripted_tokens.size()) {
+      fake.frontier = static_cast<TextRunnerToken>(
+          control_->scripted_tokens[fake.decode_count]);
+    } else {
+      fake.frontier = fake.installed_delta
+                          ? fake.label * 100 + fake.AdapterDelta() +
+                                static_cast<TextRunnerToken>(fake.decode_count)
+                          : token + 1;
+    }
     Remember(fake);
     if (fake.label == 1)
       control_->first_request_advance_ns.fetch_add(
@@ -4460,6 +4485,68 @@ void TestStopPrefixFlushAndBatchIsolation() {
   }
 }
 
+// A content loop that re-emits a pattern with small variations never
+// matches the exact-cycle check, but its later 8-token shingles mostly
+// repeat earlier material: the drift check suppresses the loop's
+// continuation tokens so generation continues, and stops the request
+// only when the loop re-forms repeatedly. Varied generation is untouched.
+void TestRepeatedGenerationDrift() {
+  using Finish = gufo::server::TextGenerationBackend::FinishReason;
+  const auto submit = [](std::vector<std::uint32_t> scripted,
+                         std::size_t limit) {
+    auto control = std::make_shared<FakeControl>();
+    control->incremental_text_is_exact = true;
+    control->max_context = 1'000'000;
+    control->scripted_tokens = std::move(scripted);
+    auto scheduler = MakeScheduler(control, 1);
+    gufo::sampling::SamplingConfig config;
+    return scheduler
+        ->Submit({1}, limit, config, {}, true,
+                 TextGenerationScheduler::RequestMetadata{})
+        .Wait();
+  };
+  std::vector<std::uint32_t> drift;
+  for (std::uint32_t i = 0; i < 4096; ++i)
+    drift.push_back(1000 + i);
+  for (std::uint32_t rep = 0; rep < 120; ++rep)
+    for (std::uint32_t j = 0; j < 64; ++j)
+      drift.push_back(20000 + j + (j == rep % 64 ? 500000 : 0));
+  const auto drifted = submit(drift, drift.size());
+  // First formation stops it right away, well before the token limit.
+  Expect(drifted.finish_reason == Finish::kStopSequence &&
+             drifted.stop_sequence == "(repetition)",
+         "drifting repetition stops as repetition: " + drifted.stop_sequence);
+  Expect(drifted.tokens.size() > 4096 && drifted.tokens.size() < drift.size(),
+         "drift aborts early instead of running to the token limit");
+  // Long-period drift: a 600-token passage re-emitted with small
+  // variations. Its period exceeds both the exact check's range and any
+  // short novelty window; only the lagged baseline sees the repetition.
+  std::vector<std::uint32_t> long_drift;
+  for (std::uint32_t i = 0; i < 4096; ++i)
+    long_drift.push_back(5000 + i);
+  for (std::uint32_t rep = 0; rep < 20; ++rep)
+    for (std::uint32_t j = 0; j < 600; ++j)
+      long_drift.push_back(30000 + j + (j == (rep * 7) % 600 ? 900000 : 0));
+  const auto long_drifted = submit(long_drift, long_drift.size());
+  // First formation stops it right away (short scale catches the 600-token
+  // period since lag=256 < period).
+  Expect(
+      long_drifted.finish_reason == Finish::kStopSequence &&
+          long_drifted.stop_sequence == "(repetition)",
+      "long-period drift stops as repetition: " + long_drifted.stop_sequence);
+  Expect(long_drifted.tokens.size() > 4096 &&
+             long_drifted.tokens.size() < long_drift.size(),
+         "long-period drift aborts early instead of running to the limit");
+  std::vector<std::uint32_t> varied;
+  for (std::uint32_t i = 0; i < 10000; ++i)
+    varied.push_back(i);
+  const auto completed = submit(varied, varied.size());
+  Expect(completed.stop_sequence.empty() &&
+             completed.finish_reason != Finish::kStopSequence &&
+             completed.tokens.size() == varied.size(),
+         "varied generation is not aborted");
+}
+
 // Text a runner holds back until a later token shows what it is (Inkling's
 // call headers) ends the reply when generation stops first: on a stop token
 // or the token limit, counting a final token that was never advanced, and
@@ -6127,6 +6214,7 @@ int main() {
   TestStopSequenceChunkBoundaries();
   TestStopSequencesPreserveExecutedState();
   TestStopPrefixFlushAndBatchIsolation();
+  TestRepeatedGenerationDrift();
   TestCancellationWithBufferedStopPrefix();
   for (const bool speculative : {false, true}) {
     for (const bool preview : {false, true}) {

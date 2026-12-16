@@ -644,9 +644,16 @@ add_library(gufo_serving STATIC
   src/serving/text/speculative_settings.cpp)
 target_link_libraries(gufo_serving PUBLIC gufo_ext_runtime gufo_logging
   gufo_core gufo_cache gufo_sched gufo_mem)
-# Rank 1's store of rank 0's cache entries, mirrored over the bulk connection.
+# Rank 1's store of rank 0's cache entries, mirrored over the bulk connection,
+# and the executor that replays rank 0's model calls on rank 1's runner.
 if(NOT WIN32)
+  target_sources(gufo_serving PRIVATE src/serving/text/tp_executor.cpp
+    src/serving/text/tp_executor_worker.cpp
+    src/serving/text/tp_serve.cpp)
   target_link_libraries(gufo_serving PUBLIC gufo_tp_control gufo_tp_peer_store)
+  # `gufo serve llm --tp-world-size 2` (inference_backend.cpp,
+  # text_serve_launch.cpp).
+  target_compile_definitions(gufo_serving PUBLIC GUFO_HAS_TP2=1)
 endif()
 # The executable's own objects carried production NDEBUG, the test binaries that
 # re-compiled these sources forced assertions on. One library can only pick
@@ -1102,6 +1109,11 @@ endfunction()
   add_test(NAME strix_diagnose_json COMMAND gufo diagnose --json --section platform)
   set_tests_properties(strix_diagnose_json PROPERTIES LABELS "cpu")
 
+  # Passes with or without libibverbs: a missing library is a warning.
+  add_test(NAME strix_diagnose_rdma COMMAND gufo diagnose --json --section rdma)
+  set_tests_properties(strix_diagnose_rdma PROPERTIES LABELS "cpu"
+    PASS_REGULAR_EXPRESSION "\"name\": \"rdma\"")
+
   add_test(NAME strix_prompt_help COMMAND gufo prompt --help)
   set_tests_properties(strix_prompt_help PROPERTIES LABELS "cpu;server;cli")
 
@@ -1138,6 +1150,14 @@ endfunction()
   add_test(NAME tp_control_test COMMAND tp_control_test)
   set_tests_properties(tp_control_test PROPERTIES LABELS "cpu;tp2" TIMEOUT 30)
 
+  # `gufo serve llm --tp-*` usage errors, before anything pairs.
+  add_executable(tp_serve_options_test
+    tests/serving/text/tp_serve_options_test.cpp)
+  target_link_libraries(tp_serve_options_test PRIVATE gufo_serve_launch)
+  add_test(NAME tp_serve_options_test COMMAND tp_serve_options_test)
+  set_tests_properties(tp_serve_options_test PROPERTIES
+    LABELS "cpu;tp2;cli" TIMEOUT 30)
+
   # Two hosts, so never run by CTest: pairing, control latency and bulk
   # throughput of a TP=2 pair over TCP or RDMA.
   if (GUFO_BUILD_TOOLS)
@@ -1156,6 +1176,16 @@ endfunction()
   set_tests_properties(tp_instruction_latency_test PROPERTIES
     LABELS "cpu;tp2;performance" TIMEOUT 300)
 
+  add_executable(tp_executor_test tests/serving/text/tp_executor_test.cpp)
+  target_link_libraries(tp_executor_test PRIVATE gufo_cache_fake gufo_serving)
+  add_test(NAME tp_executor_test COMMAND tp_executor_test)
+  set_tests_properties(tp_executor_test PROPERTIES LABELS "cpu;tp2" TIMEOUT 60)
+  # The same cases with rank 1 reading its stored loads ahead (the default
+  # with a disk tier, which these toy runs do not configure).
+  add_test(NAME tp_executor_read_ahead_test
+    COMMAND tp_executor_test --load-read-ahead 8)
+  set_tests_properties(tp_executor_read_ahead_test PROPERTIES
+    LABELS "cpu;tp2" TIMEOUT 60)
   endif()
 
   add_executable(transcribe_cli_test
@@ -1412,6 +1442,19 @@ endfunction()
   add_test(NAME rerank_api_test COMMAND rerank_api_test)
   set_tests_properties(rerank_api_test PROPERTIES
     LABELS "cpu;server;http;api;correctness" TIMEOUT 30)
+
+  add_executable(audio_asr_result_test
+    tests/serving/api/audio_asr_result_test.cpp)
+  target_link_libraries(audio_asr_result_test PRIVATE gufo_http)
+  add_test(NAME audio_asr_result_test COMMAND audio_asr_result_test)
+  set_tests_properties(audio_asr_result_test PROPERTIES
+    LABELS "cpu;server;audio;asr" TIMEOUT 10)
+
+  add_executable(audio_buffer_test tests/serving/audio/audio_buffer_test.cpp)
+  target_link_libraries(audio_buffer_test PRIVATE gufo_http)
+  add_test(NAME audio_buffer_test COMMAND audio_buffer_test)
+  set_tests_properties(audio_buffer_test PROPERTIES
+    LABELS "cpu;server;audio;asr" TIMEOUT 15)
 
   # These HTTP/WebSocket suites drive raw POSIX sockets or fork() directly.
   if (NOT WIN32)
@@ -1964,6 +2007,14 @@ endfunction()
     LABELS "cpu;models;minimax-h3;safetensors;residency;failure-injection")
   endif()
 
+  if (TARGET gufo_yue2)
+  add_executable(yue2_cpu_test tests/models/yue2/cpu_test.cpp)
+  target_link_libraries(yue2_cpu_test PRIVATE gufo_yue2)
+  add_test(NAME yue2_cpu_test COMMAND yue2_cpu_test)
+  set_tests_properties(yue2_cpu_test PROPERTIES
+    LABELS "cpu;models;yue2;quality")
+  endif()
+
   if (TARGET gufo_qwen3_tts)
   add_executable(qwen3_tts_loader_test
     tests/models/qwen3_tts/loader_test.cpp)
@@ -1996,6 +2047,14 @@ endfunction()
   set_tests_properties(qwen3_tts_predictor_cpu_test PROPERTIES
     LABELS "cpu;models;qwen3-tts;npu"
     SKIP_RETURN_CODE 77)
+
+  add_executable(qwen3_tts_prefix_cache_test
+    tests/models/qwen3_tts/prefix_cache_test.cpp)
+  target_include_directories(qwen3_tts_prefix_cache_test PRIVATE
+    ${PROJECT_SOURCE_DIR})
+  add_test(NAME qwen3_tts_prefix_cache_test COMMAND qwen3_tts_prefix_cache_test)
+  set_tests_properties(qwen3_tts_prefix_cache_test PROPERTIES
+    LABELS "cpu;models;qwen3-tts")
 
   add_executable(qwen3_tts_audio_test
     tests/models/qwen3_tts/audio_test.cpp)
@@ -2165,6 +2224,60 @@ endfunction()
       LABELS "cpu;platform"
       ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_library_fixture>")
   endif()
+  add_executable(platform_rdma_test tests/platform/os/platform_rdma_test.cpp)
+  target_link_libraries(platform_rdma_test PRIVATE gufo_platform)
+  add_test(NAME platform_rdma_test COMMAND platform_rdma_test)
+  set_tests_properties(platform_rdma_test PROPERTIES LABELS "cpu;platform")
+  if(NOT WIN32)
+    # The leaf transcribes the libibverbs ABI; this compares it with
+    # rdma-core's header wherever the compiler finds one (the Nix test build
+    # and dev shell have it) and skips elsewhere. Found at every configure and
+    # passed as a definition, so a compiler cache keys on it: the header comes
+    # from the environment, which the cache does not see.
+    include(CheckIncludeFileCXX)
+    unset(GUFO_RDMA_VERBS_HEADER CACHE)
+    check_include_file_cxx(infiniband/verbs.h GUFO_RDMA_VERBS_HEADER)
+    add_executable(platform_rdma_abi_test
+      tests/platform/os/platform_rdma_abi_test.cpp)
+    target_compile_definitions(platform_rdma_abi_test PRIVATE
+      GUFO_RDMA_VERBS_HEADER=$<BOOL:${GUFO_RDMA_VERBS_HEADER}>)
+    add_test(NAME platform_rdma_abi_test COMMAND platform_rdma_abi_test)
+    set_tests_properties(platform_rdma_abi_test PROPERTIES
+      LABELS "cpu;platform" SKIP_RETURN_CODE 77)
+    # The leaf's event and completion bookkeeping against a fake
+    # libibverbs.so.1, current and pre-rdma-core-32, each in a directory only
+    # its test puts on LD_LIBRARY_PATH.
+    add_executable(platform_rdma_events_test
+      tests/platform/os/platform_rdma_events_test.cpp)
+    target_link_libraries(platform_rdma_events_test PRIVATE gufo_platform
+      ${CMAKE_DL_LIBS})
+    add_library(platform_rdma_fake_verbs_current SHARED
+      tests/platform/os/platform_rdma_fake_verbs.cpp)
+    add_library(platform_rdma_fake_verbs_old SHARED
+      tests/platform/os/platform_rdma_fake_verbs.cpp)
+    target_compile_definitions(platform_rdma_fake_verbs_old PRIVATE
+      GUFO_FAKE_VERBS_OLD)
+    foreach(variant current old)
+      target_include_directories(platform_rdma_fake_verbs_${variant}
+        PRIVATE ${PROJECT_SOURCE_DIR})
+      set_target_properties(platform_rdma_fake_verbs_${variant} PROPERTIES
+        OUTPUT_NAME ibverbs PREFIX lib SUFFIX .so.1
+        LIBRARY_OUTPUT_DIRECTORY
+          "${CMAKE_CURRENT_BINARY_DIR}/tests/platform/os/fake-verbs-${variant}")
+      add_dependencies(platform_rdma_events_test
+        platform_rdma_fake_verbs_${variant})
+    endforeach()
+    add_test(NAME platform_rdma_events_test
+      COMMAND platform_rdma_events_test current)
+    set_tests_properties(platform_rdma_events_test PROPERTIES
+      LABELS "cpu;platform" TIMEOUT 30 ENVIRONMENT
+      "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_rdma_fake_verbs_current>")
+    add_test(NAME platform_rdma_events_old_test
+      COMMAND platform_rdma_events_test old)
+    set_tests_properties(platform_rdma_events_old_test PROPERTIES
+      LABELS "cpu;platform" TIMEOUT 30 ENVIRONMENT
+      "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_rdma_fake_verbs_old>")
+  endif()
 
   add_library(npu_dispatch_fixture SHARED tests/platform/npu/npu_dispatch_fixture.cpp)
   set_target_properties(npu_dispatch_fixture PROPERTIES
@@ -2309,6 +2422,16 @@ endfunction()
     set_tests_properties(qwen3_tts_base_encoders_hip_test PROPERTIES
       LABELS "hip;gpu;rdna35;models;qwen3-tts;base;speech-encoder;speaker-encoder;quality;external-model;slow"
       SKIP_RETURN_CODE 77)
+    endif()
+
+    if (TARGET gufo_yue2_hip)
+    add_executable(yue2_hip_oracle_test tests/models/yue2/hip_oracle_test.cpp)
+    target_link_libraries(yue2_hip_oracle_test PRIVATE
+      gufo_yue2 gufo_yue2_hip hip::host)
+    add_test(NAME yue2_hip_oracle_test COMMAND yue2_hip_oracle_test)
+    set_tests_properties(yue2_hip_oracle_test PROPERTIES
+      LABELS "hip;gpu;gfx1151;models;yue2;quality;external-model;slow"
+      SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
     endif()
 
     if (TARGET gufo_minimax_h3_hip)

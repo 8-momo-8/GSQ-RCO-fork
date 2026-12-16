@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <gufo/ext/prompt_lookup.hpp>
 #include <gufo/ext/sampling.hpp>
@@ -62,6 +63,10 @@ namespace rocm {
 struct Qwen4expOps;
 }  // namespace rocm
 
+namespace distributed {
+class TpCommunicator;
+}  // namespace distributed
+
 struct ModelOptions {
   std::uint32_t max_context = 4096;
   /// Optional MTP draft sidecar (`mtp-...-shared-*.gguf`). Empty leaves
@@ -89,6 +94,10 @@ struct ModelOptions {
   /// The model's per-launch operator table (required; rocm/qwen4exp_ops.hpp
   /// in qwen4exp_kernels). Outlives the Model.
   const rocm::Qwen4expOps* ops = nullptr;
+  /// TP=2: this rank's connected communicator. Each rank then loads its share
+  /// of the split weights and every forward sums the split blocks with the
+  /// peer. Null runs the whole model on one host.
+  std::shared_ptr<distributed::TpCommunicator> tp_communicator;
 };
 
 class Session;
@@ -116,6 +125,11 @@ public:
   /// The model this engine runs (ModelOptions::traits).
   [[nodiscard]] const ModelTraits& traits() const noexcept {
     return *options_.traits;
+  }
+  /// The TP communicator (ModelOptions::tp_communicator); null on one host.
+  [[nodiscard]] const std::shared_ptr<distributed::TpCommunicator>&
+  TpCommunicator() const noexcept {
+    return options_.tp_communicator;
   }
 
   [[nodiscard]] std::unique_ptr<Session> CreateSession(
@@ -193,9 +207,8 @@ public:
     return *tokenizer_;
   }
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
-  /// Whether request adapters can target this model: its traits name
-  /// adapter sites (ModelTraits::TextLoraSites) and it runs the built-in
-  /// GGUF weights and stages.
+  /// Whether text LoRA can target this model. Custom stages or weight
+  /// sources require stages that opt in through kTextAdapters.
   [[nodiscard]] bool SupportsTextLora() const noexcept;
   /// Uploads a GGUF adapter declaring only the supported trunk sites.
   /// Throws std::invalid_argument for an unsupported model or adapter.
@@ -300,6 +313,8 @@ private:
   [[nodiscard]] bool InDraftSubset(std::int32_t token) const;
   /// Loaded without custom stages or a custom weight source.
   bool builtin_traversal_{false};
+  bool text_lora_traversal_{false};
+  bool base_metadata_unreadable_{false};
   /// Request adapter state (the extension's device LoRA runtime), held by
   /// pointer so this header needs no HIP declarations.
   std::unique_ptr<hip::DeviceLoraModel> lora_model_;
@@ -366,10 +381,20 @@ public:
                                 DecodeResult* result,
                                 std::string* error_msg = nullptr,
                                 bool stop_at_eos = true,
-                                std::uint32_t occupancy = 1);
+                                std::uint32_t occupancy = 1,
+                                std::optional<std::uint32_t> drafts = {});
+  /// The draft count DecodeStep would choose for these arguments, if it
+  /// drafts; a TP=2 peer runs the step with this count (DecodeStep's
+  /// `drafts`), so both ranks verify chains of the same width.
+  [[nodiscard]] std::optional<std::uint32_t> PlanDecode(
+      std::size_t max_tokens, const sampling::SamplerState& sampler,
+      std::uint32_t occupancy = 1) const;
   struct BatchOutcome {
     bool completed{false};
     std::string error{};
+    /// What the failure threw, when it threw: its type tells a constraint's
+    /// runtime failure, which a TP=2 peer meets too, from this rank's own.
+    std::exception_ptr exception{};
   };
   struct DecodeRequest {
     Session* session;
@@ -378,11 +403,24 @@ public:
     DecodeResult* result;
     bool stop_at_eos{true};
     BatchOutcome* outcome{nullptr};
+    /// The draft count to run (PlanDecode's, possibly a peer's) in place of
+    /// this session's own choice; a batch's shared plan overrides it.
+    std::optional<std::uint32_t> drafts{};
   };
   /// A false return may include completed peers. Inspect each outcome; only
   /// sessions whose persistent state was partly mutated become invalid.
   [[nodiscard]] static bool DecodeBatch(std::span<const DecodeRequest> requests,
                                         std::string* error_msg = nullptr);
+  /// DecodeBatch with a given batch plan (PlanBatch's, possibly a peer's) in
+  /// place of the timing-based one: none runs each request with its own
+  /// `drafts`.
+  [[nodiscard]] static bool DecodeBatchPlanned(
+      std::span<const DecodeRequest> requests,
+      std::optional<std::uint32_t> plan, std::string* error_msg = nullptr);
+  /// The draft count a batch of these requests would share, from measured
+  /// cycle timings; none when its members plan alone (sampled, no drafter).
+  [[nodiscard]] static std::optional<std::uint32_t> PlanBatch(
+      std::span<const DecodeRequest> requests);
   struct AdvanceRequest {
     Session* session;
     std::int32_t token;
@@ -511,9 +549,12 @@ private:
                                 std::string* error_msg,
                                 std::span<const std::uint8_t> propose = {});
   template<class Request>
-  static bool RunIsolatedBatch(std::span<const Request> requests,
-                               std::string* error_msg);
+  static bool RunIsolatedBatch(
+      std::span<const Request> requests, std::string* error_msg,
+      const std::optional<std::uint32_t>* plan = nullptr);
+  /// `plan`, when given, replaces the batch's timing-based plan.
   static bool DecodeBatchImpl(std::span<const DecodeRequest> requests,
+                              const std::optional<std::uint32_t>* plan,
                               std::string* error_msg);
   static bool EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
                                 std::string* error_msg);

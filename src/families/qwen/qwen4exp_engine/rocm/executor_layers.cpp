@@ -53,6 +53,10 @@ bool Executor::DenseNative(const DeviceTensor& w, const void* q8, float* out,
   }
   return true;
 }
+hip::LowRankRegime Executor::LoraRegime(std::uint32_t rows) {
+  return MatrixRows(rows) ? hip::LowRankRegime::Matrix
+                          : hip::LowRankRegime::SmallRows;
+}
 
 bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
                      std::string* error_msg) const {
@@ -694,7 +698,7 @@ bool Executor::FusedDownInput(const DeviceLayer& l) const {
   return moe_down_q8_state_ != nullptr && g.format_state == nullptr &&
          u.format_state == nullptr && d.format_state == nullptr &&
          g.type == u.type && g.rows == u.rows && g.cols == u.cols &&
-         g.experts == u.experts && g.rows == c.expert_ff && g.rows % 512 == 0 &&
+         g.experts == u.experts && g.rows <= c.expert_ff && g.rows % 512 == 0 &&
          g.rows <= kMoeDownQ8Rows && c.num_experts_used > 1 &&
          c.num_experts_used <= 32 && d.cols == g.rows &&
          (g.type == GgmlType::kQ4_K || g.type == GgmlType::kQ5_K ||
@@ -723,6 +727,8 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        const float* inject_w, const DeviceMixer* next) const {
   const Config& c = config();
   inject_fused_ = nullptr;
+  // The term of the write this combine reads (a fused steering pass).
+  const hip::SteeringTerm steer = std::exchange(steer_, {});
   const bool moe_vec = std::exchange(moe_vec_pending_, false);
   const bool fuse_next =
       next != nullptr && gamma != nullptr && FusedMixer(*next, n_tokens);
@@ -757,7 +763,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
             gamma, s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
             c.rms_eps, stream_, deferred ? s_.block_out : nullptr,
             deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w, res16,
-            res16_live_)) {
+            res16_live_, steer)) {
       inject_fused_ = fused_w;
       if (res16 != nullptr)
         res16_live_ = true;
@@ -792,7 +798,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
         res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn_half,
         s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count, c.rms_eps, stream_,
         defer_now ? s_.hc_defer_w : nullptr, s_.inject,
-        defer_now ? fused_inject : nullptr, read16 ? s_.res16 : nullptr);
+        defer_now ? fused_inject : nullptr, read16 ? s_.res16 : nullptr, steer);
     if (res_deferred_)
       inject_fused_ = fused_inject;
     return;
@@ -802,19 +808,19 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   if (fuse_next) {
     pending_combine_ = {next,      res,           gamma, s_.block_out,
                         s_.inject, inject_parts_, s_.xn, s_.xn_q8_1,
-                        n_tokens,  moe_vec};
+                        n_tokens,  moe_vec,       steer};
     xn_q8_ready_ = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
     return;
   }
   if (!MatrixRows(n_tokens) && UnpaddedQ8(c.HcDim()) &&
       HcCombineQ8_1(res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn,
                     s_.xn_q8_1, n_tokens, c.hidden_size, c.hc_count, c.rms_eps,
-                    stream_)) {
+                    stream_, steer)) {
     xn_q8_ready_ = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
     return;
   }
   HcCombine(res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn, n_tokens,
-            c.hidden_size, c.hc_count, c.rms_eps, stream_);
+            c.hidden_size, c.hc_count, c.rms_eps, stream_, false, steer);
 }
 
 bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
@@ -869,6 +875,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                                         : WeightBytes(*mix_next_)) /
             16 * 16;
       }
+      mix.steer = p.steer;
       if (p.moe) {
         mix.moe_out = s_.down_e;
         mix.moe_weights = s_.weights;
@@ -883,25 +890,30 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       const bool vec_rows = n_tokens <= kVecBatch;
       if (!vec_rows)
         mix.mixed_q8 = nullptr;
-      if (!options_.ops->hc_mix_q8_fused(hc_fused_state_, mix, n_tokens,
-                                         stream_)) {
+      if (options_.ops->hc_mix_q8_fused(hc_fused_state_, mix, n_tokens,
+                                        stream_)) {
+        inject_fused_ = nullptr;
+        q8t_src_ = nullptr;
+        half_src_ = nullptr;
+        if (vec_rows)
+          mixed_q8_ready_ = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
+        inject_parts_ = fused_inject ? HcInjectParts(c.hidden_size) : 1;
+        return inject == nullptr || m.inject.empty() || fused_inject ||
+               Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
+      }
+      // An ops override may decline a steered mix (Qwen4expOps): the combine
+      // and the mixer then run unfused below, as they would without it.
+      if (p.steer.v == nullptr) {
         AssignError(error_msg, "fused HC mixer failed");
         return false;
       }
-      inject_fused_ = nullptr;
-      q8t_src_ = nullptr;
-      half_src_ = nullptr;
-      if (vec_rows)
-        mixed_q8_ready_ = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
-      inject_parts_ = fused_inject ? HcInjectParts(c.hidden_size) : 1;
-      return inject == nullptr || m.inject.empty() || fused_inject ||
-             Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
     }
     // Another mixer follows after all: run the combine Combine left.
     if (p.moe)
       PendingMoeEpilogue(p.n);
     HcCombineQ8_1(p.res, p.block_out, p.inject, p.inject_parts, p.gamma, p.xn,
-                  p.xn_q8, p.n, c.hidden_size, c.hc_count, c.rms_eps, stream_);
+                  p.xn_q8, p.n, c.hidden_size, c.hc_count, c.rms_eps, stream_,
+                  p.steer);
   }
   // Without `normed` this mixer's grouped norm of res is computed here (F32);
   // otherwise the previous combine produced it, as F16 plus tiled Q8 on the
@@ -1322,6 +1334,8 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   if (!stages_->LinearAttention(StageCtx(&l, n_tokens, error_msg), args, x,
                                 out))
     return false;
+  if (project_output && l.mixer_split && !AllReduce(out, n_tokens, error_msg))
+    return false;
   if (project_output)
     SteerOutput(l, out, n_tokens, false);
   if (reduce_output_hook_ && project_output && &l != &model_->mtp()) {
@@ -1670,8 +1684,12 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
   // The existing F32 scratch has room for these slightly padded F16 rows.
-  const std::uint32_t half_stride =
-      half_output && !lora && n_tokens >= 1024 ? l.ssm_out.cols + 32 : 0;
+  // Only the shapes the padded GEMM takes (DenseF16PaddedStride): a TP=2
+  // rank's half-width projection keeps contiguous rows.
+  const auto half_stride =
+      half_output && !lora ? static_cast<std::uint32_t>(DenseF16PaddedStride(
+                                 n_tokens, l.ssm_out.rows, l.ssm_out.cols))
+                           : 0U;
   // A decode batch's output projection reads the epilogue's Q8_1 rows.
   const std::uint32_t value_dim = heads.SsmValueDim();
   const bool out_q8_1 = project_output && !tiled && !MatrixRows(n_tokens) &&
@@ -1761,6 +1779,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                                                 project_output,
                                                 checkpoints};
   if (!stages_->Attention(StageCtx(&l, n_tokens, error_msg), args, x, out))
+    return false;
+  if (project_output && l.mixer_split && !AllReduce(out, n_tokens, error_msg))
     return false;
   // The output projection read the gated context rows.
   if (const auto site =
@@ -1950,6 +1970,7 @@ bool Executor::DefaultAttention(
                                                    {ToTensor(l.attn_v), s_.v}};
     if (!StageGroup(jobs, {x, n_tokens, 1, nullptr}, n_tokens, error_msg))
       return false;
+    AddMixerInputs(l, x, n_tokens, LoraRegime(n_tokens));
     UnpackQGate(s_.qg, 2 * heads.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
                 nullptr, n_tokens, heads.attn, heads.attn_dim, 0, stream_);
   } else {
@@ -2410,9 +2431,30 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       const Executor* executor;
       ~JoinGuard() { (void)executor->JoinSide(nullptr); }
     } join_guard{this};
+    moe_lora_mask_ = 0;
+    moe_lora_rows_ = n_tokens;
     if (!stages_->MoeFfn(StageCtx(&l, n_tokens, error_msg), routing, x, out))
       return false;
   }
+  if (pass_lora_ && moe_lora_mask_ != kMoeLoraMask) {
+    for (const auto& [slot, name] :
+         {std::pair{kLoraSharedGate, "ffn_gate_shexp"},
+          std::pair{kLoraSharedUp, "ffn_up_shexp"},
+          std::pair{kLoraSharedDown, "ffn_down_shexp"},
+          std::pair{kLoraRoutedDown, "ffn_down_exps"}}) {
+      if (!(moe_lora_mask_ & (1U << slot)) && LoraAt(l, slot)) {
+        AssignError(error_msg,
+                    std::string("MoeFfn skipped text LoRA for ") + name);
+        return false;
+      }
+    }
+  }
+  // Every trunk layer's experts are split; the draft block is whole.
+  if (model_->tp_world_size() > 1 && &l != &model_->mtp() &&
+      !AllReduce(
+          last_only ? out + std::size_t{n_tokens - 1} * c.hidden_size : out,
+          last_only ? 1 : n_tokens, error_msg))
+    return false;
   SteerOutput(l, out, n_tokens, true);
   if (reduce_output_hook_ && &l != &model_->mtp()) {
     return stages_->ReduceOutput(StageCtx(&l, n_tokens, error_msg), out,
@@ -2486,14 +2528,48 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
                           LoraRegime(n_tokens), stream_);
       ++lora_half_adds_;
     }
-    return true;
+    return ClearPeerSharedExpert(l, s_.shexp_out, n_tokens, error_msg);
   }
   if (!Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens, error_msg))
     return false;
   if (lora)
     pass_lora_->Add(*lora, s_.shexp_up, s_.shexp_out, n_tokens,
                     LoraRegime(n_tokens), stream_);
+  return ClearPeerSharedExpert(l, s_.shexp_out, n_tokens, error_msg);
+}
+
+bool Executor::AllReduce(float* data, std::uint32_t rows,
+                         std::string* error_msg) const {
+  if (model_->tp_world_size() == 1 || rows == 0)
+    return true;
+  const std::size_t bytes =
+      std::size_t{rows} * config().hidden_size * sizeof(float);
+  if (!options_.all_reduce(data, bytes, stream_, error_msg)) {
+    if (error_msg != nullptr && error_msg->empty())
+      *error_msg = "TP all-reduce failed";
+    return false;
+  }
   return true;
+}
+
+bool Executor::Drained(const char* what, std::string* error_msg) const {
+  return Check(hipStreamSynchronize(stream_), what, error_msg) &&
+         (!options_.reduce_status || options_.reduce_status(error_msg));
+}
+
+bool Executor::ClearPeerSharedExpert(const DeviceLayer& l, float* out,
+                                     std::uint32_t rows,
+                                     std::string* error_msg) const {
+  // Rank 1 still runs the whole shared expert: its projections refresh the
+  // activation staging the next projections reuse, which must stay in step
+  // with rank 0's.
+  if (model_->tp_rank() == 0 || l.shexp_split || &l == &model_->mtp())
+    return true;
+  return Check(
+      hipMemsetAsync(out, 0,
+                     std::size_t{rows} * config().hidden_size * sizeof(float),
+                     stream_),
+      "peer shared expert clear", error_msg);
 }
 
 bool Executor::DefaultMoeFfn(const DeviceLayer& l,
@@ -2688,10 +2764,6 @@ void Executor::PrefetchStep() const {
   PrefetchRangesKernelLaunch(ranges, kStepPrefetchBlocks, step_stream_);
 }
 
-bool Executor::Drained(const char* what, std::string* error_msg) const {
-  return Check(hipStreamSynchronize(stream_), what, error_msg);
-}
-
 void Executor::JoinPrefetch() const {
   if (!prefetch_pending_)
     return;
@@ -2754,8 +2826,8 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
          (down == GgmlType::kQ5_1 || down == GgmlType::kQ5_K ||
           down == GgmlType::kQ6_K || down == GgmlType::kQ8_0 ||
           RoutedIqType(down) || f16) &&
-         c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0 &&
-         (down != GgmlType::kQ6_K || c.expert_ff % 256 == 0);
+         c.hidden_size % 256 == 0 && l.ffn_gate_exps.rows % 64 == 0 &&
+         (down != GgmlType::kQ6_K || l.ffn_gate_exps.rows % 256 == 0);
 }
 
 bool Executor::MoeExpertsHalf(const DeviceLayer& l, const float* x, float* out,
@@ -2855,6 +2927,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     (void)hipStreamSynchronize(stream_);
     moe_mark = std::chrono::steady_clock::now();
   }
+  // This rank's share of each expert under TP=2; the draft block's whole.
+  const std::uint32_t expert_ff = l.ffn_gate_exps.rows;
   if (!RouteHints(n_tokens, error_msg)) {
     const auto index = LayerHandle(l).index();
     if (error_msg)
@@ -2919,17 +2993,17 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                                  gate_type, x_half, s_.routed_tiles,
                                  routed_wide_tiles_, s_.routed_bounds,
                                  s_.rows_token, s_.rows_slot, up_half,
-                                 c.expert_ff, c.hidden_size, stream_)
+                                 expert_ff, c.hidden_size, stream_)
             : (RoutedF16Gemm(l.ffn_gate_exps.data, gate_type, x_half,
                              s_.routed_tiles, routed_n_tiles_,
                              routed_tile_rows_, s_.routed_bounds, s_.rows_token,
                              s_.rows_slot, nullptr, s_.gate_e, nullptr,
-                             c.expert_ff, c.hidden_size, stream_) &&
+                             expert_ff, c.hidden_size, stream_) &&
                RoutedF16Gemm(l.ffn_up_exps.data, gate_type, x_half,
                              s_.routed_tiles, routed_n_tiles_,
                              routed_tile_rows_, s_.routed_bounds, s_.rows_token,
                              s_.rows_slot, s_.gate_e, nullptr, up_half,
-                             c.expert_ff, c.hidden_size, stream_));
+                             expert_ff, c.hidden_size, stream_));
     if (!gated_ok) {
       AssignError(error_msg, "routed F16 gate/up GEMM failed");
       return false;
@@ -2956,7 +3030,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                               routed_iq_n_tiles_, s_.routed_bounds,
                               s_.rows_slot,
                               reinterpret_cast<__half*>(s_.down_e),
-                              c.hidden_size, c.expert_ff, stream_)
+                              c.hidden_size, expert_ff, stream_)
             : RoutedF16Gemm(l.ffn_down_exps.data, down_type, up_half,
                             q6k_down ? s_.routed_tiles + routed_n_tiles_
                                      : s_.routed_tiles,
@@ -2967,7 +3041,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                             s_.routed_bounds, s_.rows_slot, s_.rows_slot,
                             nullptr, nullptr,
                             reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
-                            c.expert_ff, stream_);
+                            expert_ff, stream_);
     if (!down_ok) {
       AssignError(error_msg, "routed F16 down GEMM failed");
       return false;
@@ -3093,7 +3167,7 @@ bool Executor::CopyTrunkHidden(const Session& session, std::span<float> hidden,
                               hidden.size_bytes(), hipMemcpyDeviceToHost,
                               stream_),
                "trunk hidden download", error_msg) &&
-         Check(hipStreamSynchronize(stream_), "trunk hidden", error_msg);
+         Drained("trunk hidden", error_msg);
 }
 
 bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,

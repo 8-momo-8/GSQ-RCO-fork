@@ -127,6 +127,82 @@ void TestReasoningLoopGuardForcesTheEnd() {
          "guard refires identically after restore (seeded replay)");
 }
 
+void TestTokenSuppression() {
+  SamplingConfig config;
+  SamplerState sampler(config);
+  const auto logits = Logits(1);
+  const std::vector<TokenId> winner{1};
+  Expect(sampler.Distribution(logits).best_token() == 1,
+         "greedy distribution picks the winner");
+  sampler.SuppressTokens(winner, 2);
+  Expect(!sampler.CanSelectArgmax(1) && sampler.CanSelectArgmax(2),
+         "a suppressed argmax defers to host sampling");
+  Expect(sampler.Distribution(logits).best_token() != 1,
+         "first suppressed draw skips the winner");
+  Expect(sampler.Distribution(logits).best_token() != 1,
+         "second suppressed draw skips the winner");
+  Expect(sampler.Distribution(logits).best_token() == 1,
+         "suppression expires after its draws");
+  sampler.SuppressTokens(winner, 1);
+  const auto saved = sampler.SaveDrawState();
+  Expect(sampler.Distribution(logits).best_token() != 1,
+         "suppressed after saving the draw state");
+  sampler.RestoreDrawState(saved);
+  Expect(sampler.Distribution(logits).best_token() != 1,
+         "restored draw state re-suppresses");
+  Expect(sampler.Distribution(logits).best_token() == 1,
+         "restored suppression still expires");
+  sampler.SuppressTokens(winner, 4);
+  sampler.ResetHistory({});
+  Expect(sampler.Distribution(logits).best_token() == 1,
+         "reset clears suppression");
+}
+
+void TestTemperatureBoost() {
+  SamplingConfig config;
+  SamplerState sampler(config);
+  const auto logits = Logits(1);
+  Expect(sampler.CanSelectArgmax(1) &&
+             sampler.Distribution(logits).entries().size() == 1,
+         "greedy argmax path is undisturbed without a boost");
+  sampler.BoostTemperature(2);
+  Expect(!sampler.CanSelectArgmax(1),
+         "a boosted argmax defers to host sampling");
+  Expect(sampler.Distribution(logits).entries().size() > 1,
+         "boosted draws spread probability");
+  (void)sampler.Distribution(logits);
+  Expect(sampler.CanSelectArgmax(1) &&
+             sampler.Distribution(logits).best_token() == 1,
+         "boost expires after its draws");
+  sampler.BoostTemperature(4);
+  sampler.ResetHistory({});
+  Expect(sampler.CanSelectArgmax(1), "reset clears the boost");
+}
+
+void TestSuppressionAppliesToSample() {
+  SamplingConfig config;
+  SamplerState sampler(config);
+  const auto logits = Logits(1);
+  Expect(sampler.Sample(logits) == 1, "greedy sample picks the winner");
+  const std::vector<TokenId> winner{1};
+  sampler.SuppressTokens(winner, 2);
+  Expect(sampler.Sample(logits) != 1 && sampler.Sample(logits) != 1,
+         "suppressed samples skip the winner");
+  Expect(sampler.Sample(logits) == 1,
+         "suppression expires for samples too");
+  std::vector<float> flat(8, 2.0F);
+  flat[0] = 3.0F;
+  flat[1] = 2.9F;
+  flat[2] = 2.8F;
+  sampler.BoostTemperature(32);
+  const TokenId first = sampler.Sample(flat);
+  bool varied = false;
+  for (int i = 0; i < 31; ++i)
+    varied = sampler.Sample(flat) != first || varied;
+  Expect(varied, "boosted samples vary");
+  Expect(sampler.Sample(flat) == 0, "boost expiry restores greedy samples");
+}
+
 void TestReasoningBudgetWaitsForOpener() {
   auto budget = std::make_shared<ReasoningBudget>(*Budget(2));
   budget->opener = 9;
@@ -950,6 +1026,9 @@ int main() {
   TestRawLogprobs();
   TestReasoningBudgetForcesTheEnd();
   TestReasoningLoopGuardForcesTheEnd();
+  TestTokenSuppression();
+  TestTemperatureBoost();
+  TestSuppressionAppliesToSample();
   TestReasoningBudgetWaitsForOpener();
   TestEarlyEndAndNoBudget();
   TestReasoningBudgetMatchesLlamaCpp();

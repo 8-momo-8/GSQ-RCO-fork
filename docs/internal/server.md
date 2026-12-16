@@ -315,6 +315,9 @@ at startup, after loading its model but before committing its RAM budget, with
 an ownership error naming the directory. The lock does not wait: a restarted
 server fails if its predecessor is still draining disk writes when the new one
 finishes loading its model.
+`--cache-disk-max-age` retires checkpoints not stored or restored within the
+limit, at startup and while idle; see the
+[cache reference](cache.md#component-cache-budgets).
 Do not share a directory with another model server; the component cache removes
 their checkpoint and temporary files too, including writes in progress.
 The server ignores `--cache-disk-staging-bytes` and logs
@@ -653,14 +656,70 @@ Qwen3-ASR serving uses its own model process:
 `max_tokens`, and `stream`. The native route is deterministic (`temperature=0`)
 and supports `json`, `text`, and `verbose_json`. `stream=true` with JSON emits
 OpenAI transcript delta/done events. Long uploads are split within model
-capacity; `max_tokens` applies per chunk. Timestamp (`timestamp_granularities[]`)
-and logprobs (`include[]`) requests are rejected; unknown fields are ignored.
+capacity; `max_tokens` applies per chunk. A request without `max_tokens`
+(OpenAI clients omit it) gets the provider's `DefaultNewTokens()`, 256 by
+default, as do realtime transcription turns; `max_tokens` is bounded by the provider's `MaximumNewTokens()`, 512 by
+default. A provider whose default is zero or above its maximum fails to load.
+Timestamp
+(`timestamp_granularities[]`) and logprobs (`include[]`) requests are rejected;
+unknown fields are ignored.
 Serve decodes the `file` (WAV, FLAC, MP3, Ogg Vorbis or Opus, WebM Vorbis or
-Opus, M4A/MP4 AAC, ALAC or Opus, raw AAC; up to 8 channels, 192 kHz and 30 minutes) and passes every provider
-16 kHz mono PCM, so extensions take the same formats as Qwen3-ASR. A `file`
+Opus, M4A/MP4 AAC, ALAC or Opus, raw AAC; up to 8 channels, 192 kHz and the
+provider's `MaximumAudioSeconds()`, 30 minutes by default) and passes every provider
+mono audio at its `InputSampleRate()`, so extensions take the same formats as
+Qwen3-ASR. The upload is resampled once, straight from its own rate. At the
+default 16 kHz the provider gets `pcm16k`. At any other rate, from 8 to 192 kHz,
+it gets a mono float32 WAV in `wav`. A 48 kHz upload sent to a 24 kHz provider
+thus keeps its 8–12 kHz band, which a 16 kHz step would remove. A `file`
 that cannot be decoded returns 400 `invalid_audio_input` before the provider
 runs; a provider that rejects its audio does too (an `invalid_audio_input`
 error event when streaming). Other failures return 500 `transcription_failed`.
+A longer `MaximumAudioSeconds()` doesn't raise the request body limit or the
+CLI's 256 MiB file limit.
+
+The default request body limit, 8 MiB, holds about 4 minutes of 16 kHz mono
+PCM16 WAV; a larger upload gets 413 `payload_too_large` before it is decoded.
+An hour of that WAV is about 115 MB and an hour of 128 kbit/s MP3 about 58 MB,
+so raise the limit with `--max-request-bytes` to serve long recordings, here to
+256 MiB:
+
+```sh
+./result/bin/gufo serve asr --model <model-dir> --max-request-bytes 268435456
+```
+
+`verbose_json`, the streamed `transcript.text.done` event and
+`gufo transcribe --format json` (schema `gufo.transcription.v1`, whatever the
+provider) carry the provider's typed result:
+
+- `segments` and `words`: start and end seconds from the beginning of the
+  input, the text (`text` for a segment, `word` for a word) and an optional
+  anonymous `speaker`. Overlapping speakers stay separate rows. Each segment
+  also has an integer `id`, its position in `segments`, as in OpenAI's
+  `verbose_json`.
+  `segment_timestamp_source` and `word_timestamp_source` name the origin of
+  the times: `native`, `forced_alignment` or `chunk_bounds`. A provider
+  without timing returns `segments: []` and no `words`.
+- `incomplete`, `alignment_status`, `unaligned_words` and
+  `timestamp_failure_reason` when decoding or alignment did not finish.
+- `inference_provenance`: the provider's evidence of the backend and device
+  that ran the audio encoder and the text decoder, whether that execution was
+  verified, and whether it could have fallen back to the CPU. A selected
+  backend alone is not evidence.
+- `generated_tokens` when the provider reports an exact count without token
+  IDs, and `raw_model_text`, the provider's non-empty
+  `TranscriptionResult::decoded`, only when the provider opts in with
+  `report_raw_model_text`. Qwen3-ASR doesn't: its decoder output holds an
+  internal language prefix.
+
+The host never invents times or speakers. It clamps a bound at most 1 s
+outside the audio to its start or end, which absorbs frame and chunk rounding.
+Any other non-finite, negative, reversed or out-of-range bound, an empty
+speaker or a missing timestamp source keeps the transcript but drops every
+time: `segments` is empty, `words` is absent, `incomplete` is `true` and
+`timestamp_failure_reason` names the first rejected row. When streaming, an
+error event replaces `transcript.text.done` if the final text revises a
+streamed prefix. Deltas stay provisional until the done event. The
+`X-Gufo-ASR-Backend` header, buffered or streamed, and the CLI's `backend` come from the provider's `BackendName()`, `native-hip` by default.
 
 `GET /v1/realtime?intent=transcription` upgrades to OpenAI's manual-commit
 transcription WebSocket interface. [ASR streaming examples](../models/qwen3-asr.md#streaming-a-file)
@@ -673,7 +732,9 @@ no per-server streaming flag or extra model is required.
 Models with live transcription stream text deltas while audio is still being
 appended, when the session has no prompt and no language or English; the
 stream receives that language (`LiveTranscriptionOptions`). Other sessions
-transcribe each buffer after its commit. Also, `turn_detection: {"type": "server_vad"}` lets the server find
+transcribe each buffer after its commit. Committed 24 kHz buffers, here and
+in a conversation's input transcription, reach the provider at its
+`InputSampleRate()` as uploads do; live streams get the 24 kHz audio. Also, `turn_detection: {"type": "server_vad"}` lets the server find
 turns (`input_audio_buffer.speech_started`/`speech_stopped`, then the
 commit). Without `intent`, models that hear and speak hold an OpenAI Realtime
 conversation on the same path: audio and text input, streamed text and 24 kHz
@@ -1522,6 +1583,95 @@ inference and metrics.
 
 `gufo eval` sends `OPENAI_API_KEY` as a bearer credential to remote
 endpoints that require one; the Gufo server itself ignores credentials.
+
+## TP=2 across two hosts
+
+`gufo serve llm` can split Qwen3.8-Flash-Next across two hosts: each host
+holds half of every split weight block, and the two ranks sum their partial
+results over an RDMA link after each mixer and MoE block. **Rank 0** serves
+HTTP and runs the scheduler and the cache; **rank 1** serves nothing, runs
+each model call rank 0 makes on its own half, and keeps its half of rank 0's
+checkpoints. Other models refuse `--tp-world-size 2` at load.
+
+```sh
+(umask 077; head -c 32 /dev/urandom > tp.token)
+# Copy the same file to the other host, private there too:
+#   install -m 600 tp.token /etc/gufo/tp.token
+# Host 1 (rank 0):
+gufo serve llm --model flash-next-q4 --speculative mtp --mtp-model "$MTP" \
+  --tp-world-size 2 --tp-rank 0 --tp-bind 192.0.2.1:29600 \
+  --tp-token-file tp.token --tp-rdma-device rdma0
+# Host 2 (rank 1), with the same model, context, sessions and cache options:
+gufo serve llm --model flash-next-q4 --speculative mtp --mtp-model "$MTP" \
+  --tp-world-size 2 --tp-rank 1 --tp-peer 192.0.2.1:29600 \
+  --tp-token-file tp.token --tp-rdma-device rdma0
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--tp-world-size 2`, `--tp-rank 0\|1` | This host's place in the pair. |
+| `--tp-bind ADDR:PORT` (rank 0), `--tp-peer HOST:PORT` (rank 1) | Rank 0 accepts rank 1 on PORT (control), PORT+1 (cache notices) and PORT+2 (the RDMA communicator's setup); its `--port` may be none of these on the same address. |
+| `--tp-token-file PATH` | The pair's shared secret, 32 to 4096 random bytes, in a file the serving user owns with mode 0600 or 0400 (a rank refuses another user's file or one with any group or other bit, so a mounted secret needs that owner and mode). Every connection proves it and tags its frames with keys derived from it; frames are not encrypted. |
+| `--tp-transport tcp\|rdma` | How the control and cache connections carry frames after pairing (default `tcp`). |
+| `--tp-rdma-device NAME`, `--tp-rdma-port N`, `--tp-gid-index N` | The RDMA device of the tensor exchanges (required), its port and GID; `gufo diagnose --section rdma` lists them. |
+
+The ranks pair before either loads, then compare in a handshake after loading:
+context length, prefill chunk, MTP, draft length, sessions, vision, YaRN, the
+disk tier's capacity, and a digest of the model files each loaded (weights,
+MTP or draft model, and `--mmproj`). Give both the same options and files; a
+rank that differs refuses the pair. The first TP start hashes the model and
+MTP files whole for that digest; later starts reuse it while the files keep
+their size and timestamps. Rank 0 waits up to 12 minutes for rank 1 to pair;
+then each rank waits up to 60 minutes for the other's load, the hashing of a
+first start included, so a load over that fails the pair. A peer that dies
+while loading is reported within the link's keepalive. Rank 1 sizes its checkpoint store from the backing rank 0's cache
+committed, and refuses to start when it cannot hold that much. Its disk tier
+holds rank 1's half of what rank 0's retains, so both need `--cache-disk` with
+the same `--cache-disk-bytes`, or neither.
+
+A peer that exits or loses the link fails rank 0's open requests, and rank 0
+then exits with status 1. A model call that fails for another reason than the
+request's own constraint (a device or memory error, a lost exchange) breaks
+the pair at once too, since the other rank's half can no longer match it; so
+does such a failure of one member of a batched call. A constraint that cannot
+go on (a structured-output grammar limit, no valid token, a refused token)
+fails only its request on both ranks, when rank 1 holds the same constraint:
+rank 0 sends its source, and a source rank 1 cannot rebuild breaks the pair. A
+constraint without a source (one an extension built) runs one token at a time
+and is applied on rank 0 alone. Run both under a supervisor that restarts
+them; a restarted rank pairs again.
+
+Either rank exits at once on SIGINT or SIGTERM while it pairs or loads. Rank 0
+sends no goodbye when its HTTP server fails to start or throws, or a signal
+arrives between its load and serving, so rank 1 then exits with status 1. Once
+serving, on SIGINT or SIGTERM rank 0 shuts down as a single host does,
+releases its model and cache (which finishes the cache's disk writes), sends
+rank 1 its last cache notices and then tells rank 1 it stopped; rank 1 losing
+the link during that shutdown does not change rank 0's exit status. Rank 1
+exits with status 0 after rank 0's goodbye or its own SIGINT or SIGTERM, and
+with status 1 when the pair breaks. When it stops once serving, it drops its
+queued spill writes (copies already on disk stay) and, for up to 10 minutes,
+reads rank 0's last cache notices after a goodbye and finishes the disk writes
+rank 0's disk entries need, logging `tp_peer_store_flushing` progress, and
+closes its store. A graceful stop can thus take up to 10 minutes on rank 0
+(its cache's disk writes) and then up to 10 more on rank 1: give both
+supervisors stop timeouts that long (systemd `TimeoutStopSec`, `docker stop
+-t`), or a restart restores less; another signal during the flush abandons it
+at once, and rank 1 then exits with status 1 even after a goodbye. Since rank
+1 exits with status 0 after a graceful rank 0 stop, supervise the ranks
+together: restart rank 1 whenever rank 0 restarts, or run it with
+`Restart=always`. A restarted rank 1 with a disk tier waits up to 11 minutes
+for the previous one to release the store's directory before it pairs and
+loads its model.
+
+TP=2 refuses LoRA adapters before the ranks pair. The cache does not rewrite a
+replayed answer to the tokens a live frontier sampled for the same text, since
+rank 1 already has the request's prompt as rank 0 submitted it: a client that
+replays answers with a different tokenization reuses less of them than on one
+host.
+
+> **Warning:** the token authenticates the pair, but rank 0's bind address
+> receives model inputs in the clear. Bind it to a link the two hosts own.
 
 ## Lifecycle and limits
 

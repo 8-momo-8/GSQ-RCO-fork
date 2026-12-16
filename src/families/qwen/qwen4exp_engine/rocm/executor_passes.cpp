@@ -337,18 +337,34 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       sparse && complete > session.blocks_ ? complete - session.blocks_ : 0;
   // Decode-sized batches replay as graphs; a pooling backlog (the first
   // batch past the budget) needs the wider eager grid. A target under a
-  // request adapter plan runs eagerly.
+  // request adapter plan runs eagerly, unless the plan only steers and its
+  // terms fold into the combines (FusesSteering): those graphs carry key
+  // bit 37 and bake the plan's terms.
   const hip::DeviceLoraPlan* const plan = session.lora_.get();
+  const bool fused_steer = FusesSteering(plan) && plan->SteeringOnly();
   const std::uint32_t graph_pool_grid = n / std::max(c.compress_ratio, 1u) + 1;
-  const bool graph = plan == nullptr && !prefill_phase && n <= kVecBatch &&
-                     pool_grid <= graph_pool_grid &&
+  const bool graph = (plan == nullptr || fused_steer) && !prefill_phase &&
+                     n <= kVecBatch && pool_grid <= graph_pool_grid &&
                      session.position_ >= session.VisionLayout().PrefixLength();
   const std::uint64_t key = static_cast<std::uint64_t>(n) |
                             (static_cast<std::uint64_t>(n_logits) << 16) |
                             (static_cast<std::uint64_t>(speculative) << 32) |
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34) |
-                            (std::uint64_t{chain} << 36);
+                            (std::uint64_t{chain} << 36) |
+                            (std::uint64_t{fused_steer} << 37);
+  if (fused_steer &&
+      session.steer_graph_identity_ != plan->SteeringGraphIdentity()) {
+    for (auto it = session.graphs_.begin(); it != session.graphs_.end();) {
+      if ((it->first & (std::uint64_t{1} << 37)) != 0) {
+        (void)hipGraphExecDestroy(it->second);
+        it = session.graphs_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    session.steer_graph_identity_ = plan->SteeringGraphIdentity();
+  }
   // PLE first consumes the disk rows at its injection layer. Queue the
   // preceding layers before waiting, including on captured graph replay.
   // Both pieces use the same stream and arithmetic as the unsplit graph.
@@ -356,7 +372,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       graph && c.ple_layer > 0 ? static_cast<std::uint32_t>(c.ple_layer) : 0;
   // The trunk layers apply the plan's updates. LoraAt skips the draft block
   // (Layer::kMtp), so MTP's catch-up at the end of this pass takes none.
-  const PassLora pass_lora{*this, plan};
+  const PassLora pass_lora{*this, plan, true};
   // Two-bank prefill: split the chunk into token banks and advance them
   // layer by layer so each bank's whole NPU projection overlaps the other
   // bank's GPU layer (see ForwardPair). Eligibility and bank B's buffers were
@@ -394,7 +410,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       if (plan != nullptr)
         submission.emplace(*plan, stream_);
       step_prefetch_ = graph && decode_prefetch_ && !speculative && n == 1;
-      if (!Run(session, key, graph, body, error_msg, true, plan == nullptr)) {
+      if (!Run(session, key, graph, body, error_msg, true,
+               plan == nullptr || fused_steer)) {
         return false;
       }
     }
@@ -1657,20 +1674,24 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                  il + 1 == c.num_layers && n > needed
                              ? (n - needed) / 128 * 128
                              : 0U;
+    // Each row window's FFN combine reads the mixer write: give every one
+    // the write's steering term.
+    const hip::SteeringTerm mixer_steer = steer_;
     const auto finish = [&](std::uint32_t rows) {
       begin_stage();
+      steer_ = mixer_steer;
       defer_residual_ =
           stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
       // The wide FFN reads the mix only through its F16 rows (router, routed
       // experts) and the shared expert's tiled Q8 rows, or its F16 rows
       // too when its projections are BF16 ones uploaded as F16 (Q8_K_XL):
-      // then the mixer writes F16 rows alone. Shared gate and up updates
-      // read the F32 rows.
+      // then the mixer writes F16 rows alone. Custom MoeFfn stages and
+      // shared gate and up updates can read the F32 rows directly.
       const bool shexp_half =
           l.shexp_gate.f16_projection && l.shexp_up.f16_projection &&
           l.shexp_down.f16_projection && DenseF16Route(l.shexp_gate, rows) &&
           DenseF16Route(l.shexp_up, rows) && DenseF16Route(l.shexp_down, rows);
-      const bool no_f32 = prefill_phase && defer_residual_ &&
+      const bool no_f32 = default_stages_ && prefill_phase && defer_residual_ &&
                           rows <= options_.max_batch &&
                           l.router.type == GgmlType::kF16 &&
                           ((l.shexp_gate.type == GgmlType::kQ8_0 &&
@@ -2908,8 +2929,7 @@ bool Executor::ReadVerificationRows(std::uint32_t row, std::span<float> logits,
                               logits.size_bytes(), hipMemcpyDeviceToHost,
                               stream_),
                "constrained verification row download", error_msg) &&
-         Check(hipStreamSynchronize(stream_), "constrained verification",
-               error_msg);
+         Drained("constrained verification", error_msg);
 }
 
 bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
@@ -2997,8 +3017,7 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                      predictions.size_bytes(), hipMemcpyDeviceToHost, stream_),
       "greedy MTP predictions download", error_msg);
   // Drain even after a failed download before releasing the upload source.
-  const bool completed = Check(hipStreamSynchronize(stream_),
-                               "greedy MTP verification", error_msg);
+  const bool completed = Drained("greedy MTP verification", error_msg);
   return copied && completed;
 }
 
@@ -3137,8 +3156,7 @@ bool Executor::SampledMtpCandidates(
                      count * sizeof(sampling::LogitCandidate),
                      hipMemcpyDeviceToHost, stream_),
       "compact verification candidates", error_msg);
-  const bool completed =
-      Check(hipStreamSynchronize(stream_), "compact verification", error_msg);
+  const bool completed = Drained("compact verification", error_msg);
   if (!copied || !completed)
     return false;
   for (std::size_t row = 0; row < rows; ++row)

@@ -2100,8 +2100,8 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
       : type == WeightType::kQ5_K ? RoutedPairF16Kernel<WeightType::kQ5_K>
       : type == WeightType::kQ8_0 ? RoutedPairQ8F16Kernel<kQ8PairRows / 64>
                                   : type == WeightType::kF16
-                                      ? RoutedPairNativeF16Kernel
-                                  : nullptr;
+                                        ? RoutedPairNativeF16Kernel
+                                        : nullptr;
   if (kernel == nullptr)
     return false;
   hipLaunchKernelGGL(kernel, grid, dim3(kThreads), 0, stream, gate, up, x,

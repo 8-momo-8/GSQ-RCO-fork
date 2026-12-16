@@ -494,6 +494,13 @@ struct TextGenerationScheduler::Impl {
         scheduler_policy.stall_timeout.count() < 0) {
       throw std::invalid_argument("invalid text scheduler limits");
     }
+    {
+      const auto close = runner_pool->runner().ReasoningDelimiters().close;
+      if (!close.empty()) {
+        for (const auto token : runner_pool->runner().Tokenize(close))
+          reasoning_close_tokens_.push_back(static_cast<std::uint32_t>(token));
+      }
+    }
     const auto capabilities = runner_pool->runner().Descriptor().capabilities;
     incremental_prefill_supported = capabilities.incremental_prefill;
     // Leaving the final selected token unexecuted saves a decode step only
@@ -1800,6 +1807,149 @@ struct TextGenerationScheduler::Impl {
     return false;
   }
 
+  // Drift-loop detection on the generated segment: a loop that re-emits a
+  // passage with small variations (changed names or numbers) matches
+  // neither the exact cycle above (its period can exceed 128 tokens and
+  // its copies differ) nor a short-window novelty check (the repeat can
+  // sit thousands of tokens back). Two scales watch for it: at least 85%
+  // of a recent test window's 8-token shingles already occurred at least
+  // the scale's lag earlier in the segment. The baseline runs from after
+  // the last reasoning-close token; the test window must lie after the
+  // last suppression, so a re-formed loop is caught against the original
+  // loop material within one short segment. While a reasoning budget is
+  // active and no close has appeared the generation may still be
+  // reasoning, so the sampler's budget forcing keeps its chance to end
+  // the think and rescue the answer.
+  //
+  // A formation does not stop the request at first: the tokens that would
+  // continue the matched shingles are suppressed in the sampler for the
+  // next 1,024 draws and sampling is boosted to temperature 1 for 2,048
+  // draws, so generation continues past the loop in the same answer. A
+  // second formation suppresses more strongly (the test window's own
+  // vocabulary joins the ban) and boosts to temperature 1 for 4,096 draws.
+  // A third formation stops the request through the caller setting
+  // repetition_stopped, and generation is also stopped outright once
+  // 8,192 further tokens pass without finishing, so suppression can never
+  // postpone the end indefinitely. The exact-cycle check above still stops
+  // exact repeats on any token, suppression or not.
+  // Drift-loop detection on the generated segment: a loop that re-emits a
+  // passage with small variations (changed names or numbers) matches
+  // neither the exact cycle above (its period can exceed 128 tokens and
+  // its copies differ) nor a short-window novelty check (the repeat can
+  // sit thousands of tokens back). Two scales watch for it: at least 85%
+  // of a recent test window's 8-token shingles already occurred at least
+  // the scale's lag earlier in the segment. The baseline runs from after
+  // the last reasoning-close token. On first detection generation is
+  // aborted immediately — no token suppression, no temperature change —
+  // so legitimate complex thinking is never disrupted.
+  bool RepeatedGenerationDrift(
+      const std::shared_ptr<ScheduledRequest>& request) {
+    constexpr std::size_t kShingle = 8;
+    constexpr std::size_t kCheckEvery = 64;
+    constexpr double kMinRepeatFraction = 0.85;
+    struct Scale {
+      std::size_t test_tokens;
+      std::size_t lag_tokens;
+      std::size_t max_baseline;
+      std::size_t min_segment;
+    };
+    constexpr Scale kScales[] = {
+        // Short-period loops: detectable just past one repeat period.
+        {.test_tokens = 256,
+         .lag_tokens = 256,
+         .max_baseline = 4096,
+         .min_segment = 1024},
+        // Long-period loops (a re-emitted passage thousands of tokens
+        // long): the baseline reaches far back, the test window is wide.
+        {.test_tokens = 512,
+         .lag_tokens = 1024,
+         .max_baseline = 16384,
+         .min_segment = 2048},
+    };
+    const auto& tokens = request->result.tokens;
+    const std::size_t n = tokens.size();
+    if (n < kScales[0].min_segment || n % kCheckEvery != 0)
+      return false;
+    // The baseline runs from the segment origin (after the last
+    // reasoning close); the test window must lie after the segment
+    // origin so a re-formed loop is caught against the original loop
+    // material within one short segment.
+    std::size_t origin = 0;
+    if (!reasoning_close_tokens_.empty()) {
+      bool closed = false;
+      const std::size_t scan_from =
+          n - std::min<std::size_t>(n, 16384 + 1024 + 512);
+      for (std::size_t i = n; i-- > scan_from;) {
+        const auto token = static_cast<std::uint32_t>(tokens[i]);
+        for (const auto close : reasoning_close_tokens_) {
+          if (token == close) {
+            origin = i + 1;
+            closed = true;
+            break;
+          }
+        }
+        if (closed)
+          break;
+      }
+      // No close token in reach: with a reasoning budget the sampler is
+      // still in (or may yet enter) reasoning, and its forcing owns the
+      // rescue; without one the segment runs from the last restart.
+      if (!closed && request->drift_segment_start == 0 &&
+          request->sampling.reasoning_budget)
+        return false;
+      if (!closed)
+        origin = request->drift_segment_start;
+    }
+    const std::size_t test_floor =
+        std::max(origin, request->drift_segment_start);
+    if (n - test_floor < kScales[0].min_segment)
+      return false;
+    const auto shingle = [](const auto& span_tokens, std::size_t at) {
+      std::uint64_t hash = 1469598103934665603ULL;
+      for (std::size_t i = 0; i < kShingle; ++i) {
+        hash ^= static_cast<std::uint64_t>(
+                    static_cast<std::uint32_t>(span_tokens[at + i])) +
+                0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+      }
+      return hash;
+    };
+    for (const auto scale : kScales) {
+      if (n - test_floor < scale.min_segment ||
+          n - test_floor < scale.lag_tokens + scale.test_tokens)
+        continue;
+      const std::size_t test_begin = n - scale.test_tokens;
+      const std::size_t baseline_end =
+          test_begin - (scale.lag_tokens - scale.test_tokens);
+      const std::size_t baseline_begin = std::max(
+          origin, baseline_end - std::min(baseline_end, scale.max_baseline));
+      if (baseline_end <= baseline_begin)
+        continue;
+      std::unordered_map<std::uint64_t, sampling::TokenId> continuation;
+      continuation.reserve(baseline_end - baseline_begin);
+      for (std::size_t at = baseline_begin; at + kShingle <= baseline_end;
+           ++at) {
+        const auto hash = shingle(tokens, at);
+        if (at + kShingle < n && !continuation.contains(hash))
+          continuation.emplace(
+              hash, static_cast<sampling::TokenId>(tokens[at + kShingle]));
+      }
+      std::size_t tested = 0;
+      std::size_t repeated = 0;
+      for (std::size_t at = test_begin; at + kShingle <= n; ++at) {
+        ++tested;
+        const auto found = continuation.find(shingle(tokens, at));
+        if (found != continuation.end())
+          ++repeated;
+      }
+      if (tested == 0 ||
+          static_cast<double>(repeated) / static_cast<double>(tested) <
+              kMinRepeatFraction)
+        continue;
+      return true;
+    }
+    return false;
+  }
+
   [[nodiscard]] bool PublishSelection(
       const std::shared_ptr<ScheduledRequest>& request,
       const TextDecodeSelection& selection) {
@@ -1831,7 +1981,8 @@ struct TextGenerationScheduler::Impl {
     request->generated_output_bytes += selection.piece.size();
     const auto* logprobs = RetainLogprobs(request, selection.logprobs);
     request->result.tokens.push_back(selection.token);
-    if (!request->repetition_stopped && RepeatedGenerationCycle(request)) {
+    if (!request->repetition_stopped && (RepeatedGenerationCycle(request) ||
+                                         RepeatedGenerationDrift(request))) {
       request->repetition_stopped = true;
       request->result.stop_sequence = "(repetition)";
     }
@@ -2811,6 +2962,10 @@ struct TextGenerationScheduler::Impl {
   }
 
   std::shared_ptr<TextRunnerPool> runner_pool;
+  // Token ids of the runner's reasoning-close markup, for the drift check
+  // in RepeatedGenerationDrift; empty when the runner has no reasoning
+  // delimiters (every generated token is content).
+  std::vector<std::uint32_t> reasoning_close_tokens_;
   // Only runnable rows affect decode grouping. Captures and paused rows
   // rejoin when their executor can take another turn.
   std::size_t active_lora_residents{};

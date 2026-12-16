@@ -94,20 +94,23 @@ constexpr std::string_view kPrefillPolicy = "decoder-swa-replay-140-per-pass";
 std::vector<std::uint8_t> CompatibilityIdentity(
     std::string_view artifact_fingerprint, std::string_view support_fingerprint,
     std::uint32_t max_context, std::uint32_t max_draft_tokens,
-    std::string_view prefill_policy) {
+    std::string_view prefill_policy, TemplateRelease release) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "DeepSeek disk cache requires an artifact fingerprint");
   }
+  // Tokenizer v2 reads <｜System｜> as control token 128799. A v1 checkpoint
+  // holds its five text pieces, and restoring a v1 frontier would keep them in
+  // a continued conversation.
   std::ostringstream identity;
   identity << "schema=gufo-text-continuation-v2\n"
            << "model_kind=deepseek41\n"
            << "artifact_id=" << ext::kGgufIdentityScheme << ':'
            << artifact_fingerprint << '\n'
-           << "tokenizer=joyai-byte-bpe-v1\n"
-           << "chat_template=" << ChatTemplateId() << '\n'
-           << "chat_template_reference_sha256=" << EncoderReferenceSha256()
-           << '\n'
+           << "tokenizer=joyai-byte-bpe-v2\n"
+           << "chat_template=" << ChatTemplateId(release) << '\n'
+           << "chat_template_reference_sha256="
+           << EncoderReferenceSha256(release) << '\n'
            << "state_abi=" << kStateAbi << '\n'
            << "payload_layout=ds41-rocm-v1-window128-decoder\n"
            << "numerics=ds41-decoder-v1\n"
@@ -157,15 +160,15 @@ public:
     const std::lock_guard lock(mutex_);
     auto* store = model_->ExpertStore();
     const std::uint64_t bytes = session.WideScratchBytes();
-    if (owner_ || refused_ == &session || !store || !bytes)
+    if (owner_ || refused_ == &session || !bytes)
       return;
     const auto start = std::chrono::steady_clock::now();
     const std::uint64_t need =
-        bytes + store->FloorBytes() + kWidePrefillMarginBytes;
+        bytes + (store ? store->FloorBytes() : 0) + kWidePrefillMarginBytes;
     const std::uint64_t available = ext::HostAvailableBytes();
     const std::uint64_t released =
-        available < need ? store->Release(need - available) : 0;
-    const bool held = available < need;
+        store && available < need ? store->Release(need - available) : 0;
+    const bool held = store && available < need;
     const auto mapping = std::chrono::steady_clock::now();
     const std::uint64_t after = ext::HostAvailableBytes();
     const bool mapped = after >= need && session.MapWideScratch();
@@ -363,7 +366,8 @@ public:
                      std::string artifact_fingerprint,
                      std::string support_fingerprint,
                      std::shared_ptr<vision::Encoder> vision,
-                     std::size_t ram_share_bytes, std::size_t sessions)
+                     std::size_t ram_share_bytes, std::size_t sessions,
+                     TemplateRelease release)
       : model_(std::move(model)),
         wide_(std::make_shared<WidePrefill>(model_)),
         vision_(std::move(vision)),
@@ -371,7 +375,8 @@ public:
         use_dspark_(use_dspark),
         max_draft_tokens_(std::max(max_draft_tokens, 1u)),
         ram_share_bytes_(ram_share_bytes),
-        sessions_(sessions) {
+        sessions_(sessions),
+        release_(release) {
     const auto policy = kPrefillPolicy;
     if (!artifact_fingerprint.empty()) {
       if (use_dspark_ && !IsSha256Hex(support_fingerprint)) {
@@ -381,7 +386,7 @@ public:
       component_identity_ = CompatibilityIdentity(
           artifact_fingerprint,
           use_dspark_ ? support_fingerprint : std::string{}, max_context_,
-          max_draft_tokens_, policy);
+          max_draft_tokens_, policy, release_);
     } else {
       component_identity_ = ProcessIdentity(
           model_.get(), max_context_, use_dspark_, max_draft_tokens_, policy);
@@ -1006,8 +1011,8 @@ private:
     return "user";
   }
 
-  [[nodiscard]] static DeepSeekChatInput ConvertChat(
-      const ChatRequest& request) {
+  [[nodiscard]] DeepSeekChatInput ConvertChat(
+      const ChatRequest& request) const {
     std::vector<ChatMessage> messages;
     messages.reserve(request.messages.size());
     for (const auto& message : request.messages) {
@@ -1058,6 +1063,7 @@ private:
       }
     }
     auto options = ResolveDeepSeekChatOptions(request.reasoning);
+    options.release = release_;
     options.tools_present =
         !request.tools.empty() &&
         request.tool_choice != ChatRequest::ToolChoice::kNone;
@@ -1134,6 +1140,7 @@ private:
   std::uint32_t max_draft_tokens_;
   std::size_t ram_share_bytes_;
   std::size_t sessions_;
+  TemplateRelease release_;
   cache::Identity component_identity_;
 };
 
@@ -1223,7 +1230,9 @@ std::shared_ptr<ext::TextModelRunner> CreateDeepSeekTextRunner(
   }
   std::string load_error;
   std::string template_warning;
-  if (!ValidateGgufTemplate(*reader, &load_error, &template_warning)) {
+  TemplateRelease release = TemplateRelease::k1017;
+  if (!ValidateGgufTemplate(*reader, &load_error, &template_warning,
+                            &release)) {
     set_error("Unsupported DeepSeek V4.1 chat template: " + load_error);
     return nullptr;
   }
@@ -1309,7 +1318,7 @@ std::shared_ptr<ext::TextModelRunner> CreateDeepSeekTextRunner(
         std::move(model), max_context, use_dspark,
         options.speculative.max_draft_tokens, std::move(model_fingerprint),
         std::move(support_fingerprint), std::move(vision), ram_share,
-        options.session_count);
+        options.session_count, release);
   } catch (const std::exception& e) {
     set_error(std::string("DeepSeek V4.1 load failed: ") + e.what());
     return nullptr;
