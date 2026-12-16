@@ -1811,10 +1811,10 @@ struct TextGenerationScheduler::Impl {
   // re-emit a passage with small variations (changed names/numbers), which
   // exact-cycle detection misses when period/copies differ. Three scales
   // compare a recent test window's 8-token shingles against a baseline lag
-  // earlier in the segment (after reasoning close). On confirmed repeat the
-  // request is aborted early (no suppression/temperature perturbation) to
-  // avoid false positives and speed loss. Budgeted reasoning is protected
-  // until clearly past the budget.
+  // earlier in the segment (after reasoning close). On first confirmed
+  // repeat a light nudge suppresses a small tail briefly so generation can
+  // continue; a second formation aborts cleanly. Budgeted reasoning is
+  // protected until clearly past the budget.
   bool RepeatedGenerationDrift(
       const std::shared_ptr<ScheduledRequest>& request) {
     constexpr std::size_t kShingle = 8;
@@ -1832,7 +1832,7 @@ struct TextGenerationScheduler::Impl {
          .lag_tokens = 64,
          .max_baseline = 2048,
          .min_segment = 128,
-         .min_repeat_fraction = 0.92},
+         .min_repeat_fraction = 0.96},
         // Short-period loops: detectable just past one repeat period.
         {.test_tokens = 256,
          .lag_tokens = 256,
@@ -1969,8 +1969,23 @@ struct TextGenerationScheduler::Impl {
     request->result.tokens.push_back(selection.token);
     if (!request->repetition_stopped && (RepeatedGenerationCycle(request) ||
                                          RepeatedGenerationDrift(request))) {
-      request->repetition_stopped = true;
-      request->result.stop_sequence = "(repetition)";
+      request->drift_fires += 1;
+      request->drift_segment_start = request->result.tokens.size();
+      // First hit: light nudge (suppress a small recent tail briefly) so
+      // generation can continue. Second hit: abort cleanly.
+      if (request->drift_fires < 2) {
+        const auto& toks = request->result.tokens;
+        const std::size_t n = toks.size();
+        const std::size_t from = n > 16 ? n - 16 : 0;
+        std::vector<sampling::TokenId> ban;
+        ban.reserve(n - from);
+        for (std::size_t i = from; i < n; ++i)
+          ban.push_back(static_cast<sampling::TokenId>(toks[i]));
+        request->runner_request.SuppressNextTokens(ban, 64);
+      } else {
+        request->repetition_stopped = true;
+        request->result.stop_sequence = "(repetition)";
+      }
     }
     if (incremental_text_is_exact) {
       auto& ends = request->result.piece_ends;
