@@ -326,6 +326,7 @@ struct Format<21> {
   static constexpr bool kShareActivations = true;
   struct Tables {
     uint2 grid[512];
+    uint2 signs[256];  // bit j of the sign byte -> bit 7 of byte j
   };
   static __device__ void fill(Tables& t, int tid) {
     for (int i = tid; i < 512; i += 256) {
@@ -335,6 +336,14 @@ struct Format<21> {
                              pack_half2(static_cast<float>((g >> 16) & 0xffu),
                                         static_cast<float>(g >> 24)));
     }
+    const uint32_t sg = static_cast<uint32_t>(tid);
+    uint32_t w0 = 0, w1 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      w0 |= ((sg >> j) & 1u) << (8 * j + 7);
+      w1 |= ((sg >> (4 + j)) & 1u) << (8 * j + 7);
+    }
+    t.signs[tid] = make_uint2(w0, w1);
   }
   struct Sub {
     uint32_t q[2], aux, signs;
@@ -366,14 +375,8 @@ struct Format<21> {
         (((s.aux >> b1) & 1u) << 8);
     const uint2 g0 = t.grid[i0], g1 = t.grid[i1];
     const uint32_t sg = (s.signs >> (8 * l)) & 0xffu;
-    uint32_t w0 = 0, w1 = 0;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      w0 |= ((sg >> j) & 1u) << (8 * j + 7);
-      w1 |= ((sg >> (4 + j)) & 1u) << (8 * j + 7);
-    }
-    Format<16>::apply(make_uint4(g0.x, g0.y, g1.x, g1.y),
-                      make_uint2(w0, w1), s.scale, out);
+    Format<16>::apply(make_uint4(g0.x, g0.y, g1.x, g1.y), t.signs[sg],
+                      s.scale, out);
   }
 };
 
@@ -486,9 +489,13 @@ __global__ __launch_bounds__(256) void routed_iq_f16_kernel(
     }
     if constexpr (!F::kAligned) {
 #pragma unroll
-      for (int p = 0; p < 2; ++p)
-        blk[p] = realign(
-            blk[p], (reinterpret_cast<uintptr_t>(wp[p]) + sb * F::kBytes) & 3);
+      for (int p = 0; p < 2; ++p) {
+        const uint32_t shift =
+            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(wp[p]) +
+                                  sb * F::kBytes) & 3u;
+        if (shift != 0)
+          blk[p] = realign(blk[p], shift);
+      }
     }
 #pragma unroll
     for (int stage = 0; stage < kStages; ++stage) {

@@ -223,8 +223,10 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // the banks' own reads, and its hash history is not the banks' history.
   // Lazy NPU open on the first qualifying prefill chunk: opening the
   // device at load depresses later GPU decode clocks in-process.
-  if (mode == ForwardMode::kPrefill && !speculative && n >= 4096)
-    (void)model_->EnsureNpuStaged();
+  if (mode == ForwardMode::kPrefill && !speculative && n >= 4096 &&
+      model_->EnsureNpuStaged()) {
+    (void)EnsureNpuBuffers();
+  }
   bool paired = false;
   if (mode == ForwardMode::kPrefill && !speculative) {
     std::string pair_error;

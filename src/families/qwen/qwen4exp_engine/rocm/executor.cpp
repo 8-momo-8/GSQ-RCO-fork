@@ -936,47 +936,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
 #ifdef GUFO_NPU
-  // NPU operand buffers for the shared-expert prefill offload (single bank:
-  // per group one A, one A_lo and 12 C buffers). Ported from gufo-npu-ref.
-  if (NpuGemm* npu = model.npu(); npu != nullptr) {
-    std::string npu_error;
-    // At least two groups: whole-projection offload splits prompts of
-    // 2048+ tokens into two chunks so the NPU and GPU overlap (a single
-    // group on the NPU alone measured slower than the HIP projection).
-    const std::uint32_t groups =
-        std::clamp<std::uint32_t>(e->options_.max_batch / npu->tokens(), 2, 4);
-    bool ok = true;
-    for (std::uint32_t g = 0; g < groups && ok; ++g) {
-      const int a = npu->NewBuffer(npu->ABytes(), &npu_error);
-      const int a_lo = npu->NewBuffer(npu->ABytes(), &npu_error);
-      ok = a >= 0 && a_lo >= 0;
-      std::vector<int> cs;
-      for (std::uint32_t i = 0; i < 12 && ok; ++i) {
-        const int id = npu->NewBuffer(npu->CBytes(), &npu_error);
-        ok = id >= 0;
-        cs.push_back(id);
-      }
-      std::vector<int> cs_lo;
-      for (std::uint32_t i = 0; i < 12 && ok; ++i) {
-        const int id = npu->NewBuffer(npu->CBytes(), &npu_error);
-        ok = id >= 0;
-        cs_lo.push_back(id);
-      }
-      if (!ok) {
-        e->npu_a_.clear();
-        e->npu_a_lo_.clear();
-        e->npu_c_.clear();
-        e->npu_c_lo_.clear();
-        std::fprintf(stderr, "NPU buffers unavailable: %s\n",
-                     npu_error.c_str());
-        break;
-      }
-      e->npu_a_.push_back(a);
-      e->npu_a_lo_.push_back(a_lo);
-      e->npu_c_.insert(e->npu_c_.end(), cs.begin(), cs.end());
-      e->npu_c_lo_.insert(e->npu_c_lo_.end(), cs_lo.begin(), cs_lo.end());
-    }
-  }
+  (void)e->EnsureNpuBuffers();
 #endif
   if (model.has_mtp() || e->dflash2()) {
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
@@ -1429,6 +1389,59 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
   // either choice changes only speed.
   decode_overlap_ = best[1] < best[0];
   return true;
+}
+
+bool Executor::EnsureNpuBuffers() const {
+#ifdef GUFO_NPU
+  if (npu_buffers_allocated_) {
+    return !npu_a_.empty();
+  }
+  NpuGemm* npu = model_->npu();
+  if (npu == nullptr || !npu->Healthy() || npu->tokens() == 0) {
+    return false;
+  }
+  npu_buffers_allocated_ = true;
+  std::string npu_error;
+  // Per group one A (hi), one A_lo (residual) and 12 C buffers (hi) plus
+  // 12 C buffers (lo). At least two groups: whole-projection offload splits
+  // prompts of 4096+ tokens so the NPU and GPU overlap.
+  const std::uint32_t groups =
+      std::clamp<std::uint32_t>(options_.max_batch / npu->tokens(), 2, 4);
+  bool ok = true;
+  for (std::uint32_t g = 0; g < groups && ok; ++g) {
+    const int a = npu->NewBuffer(npu->ABytes(), &npu_error);
+    const int a_lo = npu->NewBuffer(npu->ABytes(), &npu_error);
+    ok = a >= 0 && a_lo >= 0;
+    std::vector<int> cs;
+    for (std::uint32_t i = 0; i < 12 && ok; ++i) {
+      const int id = npu->NewBuffer(npu->CBytes(), &npu_error);
+      ok = id >= 0;
+      cs.push_back(id);
+    }
+    std::vector<int> cs_lo;
+    for (std::uint32_t i = 0; i < 12 && ok; ++i) {
+      const int id = npu->NewBuffer(npu->CBytes(), &npu_error);
+      ok = id >= 0;
+      cs_lo.push_back(id);
+    }
+    if (!ok) {
+      npu_a_.clear();
+      npu_a_lo_.clear();
+      npu_c_.clear();
+      npu_c_lo_.clear();
+      std::fprintf(stderr, "NPU buffers unavailable: %s\n",
+                   npu_error.c_str());
+      break;
+    }
+    npu_a_.push_back(a);
+    npu_a_lo_.push_back(a_lo);
+    npu_c_.insert(npu_c_.end(), cs.begin(), cs.end());
+    npu_c_lo_.insert(npu_c_lo_.end(), cs_lo.begin(), cs_lo.end());
+  }
+  return ok && !npu_a_.empty();
+#else
+  return false;
+#endif
 }
 
 std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,

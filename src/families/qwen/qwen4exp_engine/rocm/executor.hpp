@@ -1165,6 +1165,9 @@ private:
                       std::uint32_t n_logits, std::uint32_t* nA,
                       std::uint32_t* nB) const;
   bool EnsureBankBScratch(std::string* error_msg) const;
+  /// Allocates the single-bank NPU operand buffers once the NPU object
+  /// exists (EnsureNpuStaged opens it lazily during the first large prefill).
+  bool EnsureNpuBuffers() const;
   bool ForwardPair(Session& session, std::span<const std::int32_t> tokens,
                    std::uint32_t n_logits, float* logits,
                    std::span<PrefillCheckpoint* const> checkpoints,
@@ -1772,12 +1775,15 @@ private:
   mutable bool proj_convolved_{false};
   /// NPU GEMM operand buffers (single-bank v1): per group one A (hi), one
   /// A_lo (residual) and kNpuSlicesMax C buffers. Empty when the NPU is off.
-  std::vector<int> npu_a_;
-  std::vector<int> npu_a_lo_;
-  std::vector<int> npu_c_;
+  /// Allocated lazily after the NPU is opened (it is opened on the first
+  /// >=4096-token prefill chunk, not at executor creation).
+  mutable std::vector<int> npu_a_;
+  mutable std::vector<int> npu_a_lo_;
+  mutable std::vector<int> npu_c_;
   /// Second C set for hi+lo residual activation encoding (two-bank
   /// prefetch; see ForwardPair). Empty when unused.
-  std::vector<int> npu_c_lo_;
+  mutable std::vector<int> npu_c_lo_;
+  mutable bool npu_buffers_allocated_{false};
   /// Two-bank prefill (GUFO_TWO_BANK): bank B's scratch set (row buffers
   /// carved at max_batch/2 rows over bank A's shared buffers), its pinned
   /// control/token staging, and its private NPU operand buffers. Allocated

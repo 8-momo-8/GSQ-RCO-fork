@@ -531,6 +531,82 @@ struct Uploader {
     return d;
   }
 
+  /// Stacks single-expert Q4_K or IQ4_XS parts into one wide Q8_0 copy for
+  /// the F16 / W8A8 routes and one native copy for the narrow-batch GEMVs.
+  /// The wide route then takes the stacked ssm_in convolution and mixer
+  /// paths; decode still reads the 4.5-bit native rows.
+  DeviceTensor StackDenseNative(std::initializer_list<const TensorRef*> parts) {
+    DeviceTensor d;
+    if (!ok || parts.size() == 0) {
+      return d;
+    }
+    const TensorRef& first = **parts.begin();
+    const core::GgmlType type = first.type;
+    if (type != core::GgmlType::kQ4_K && type != core::GgmlType::kIQ4_XS) {
+      return d;
+    }
+    std::size_t rows = 0;
+    for (const TensorRef* t : parts) {
+      if (t->empty() || RejectFormat(*t) || t->type != type ||
+          t->experts != 1 || t->cols != first.cols || t->cols % 32 != 0) {
+        Fail("dense native stack needs same-type Q4_K/IQ4_XS parts");
+        return d;
+      }
+      rows += t->rows;
+    }
+    const std::size_t cols = first.cols;
+    const std::size_t q8_row = (cols / 32) * 34;
+    const std::size_t q8_size = rows * q8_row;
+    const std::size_t native_row = first.RowBytes();
+    const std::size_t native_size = rows * native_row;
+    void* wide_ptr = nullptr;
+    void* native_ptr = nullptr;
+    if (Allocate(&wide_ptr, q8_size + kTailMargin) != hipSuccess ||
+        Allocate(&native_ptr, native_size + kTailMargin) != hipSuccess) {
+      FailAllocation(first.name, q8_size + native_size);
+      return d;
+    }
+    if (Measuring()) {
+      return d;
+    }
+    allocations.push_back(wide_ptr);
+    allocations.push_back(native_ptr);
+    bytes += q8_size + kTailMargin + native_size + kTailMargin;
+    std::size_t off_q8 = 0;
+    std::size_t off_native = 0;
+    for (const TensorRef* t : parts) {
+      const std::size_t part_rows = t->rows;
+      const std::size_t part_native = part_rows * native_row;
+      if (!Source(*t, part_native,
+                  static_cast<std::uint8_t*>(native_ptr) + off_native)) {
+        return d;
+      }
+      const std::size_t part_q8 = part_rows * q8_row;
+      std::vector<std::uint8_t> host(part_q8);
+      EncodeRowsAsQ8(*t, host.data());
+      ReleaseTensorPages(*t);
+      if (hipMemcpy(static_cast<std::uint8_t*>(wide_ptr) + off_q8, host.data(),
+                    part_q8, hipMemcpyHostToDevice) != hipSuccess) {
+        Fail("upload failed for " + std::string(t->name));
+        return d;
+      }
+      off_native += part_native;
+      off_q8 += part_q8;
+    }
+    (void)hipMemsetAsync(static_cast<std::uint8_t*>(wide_ptr) + q8_size, 0,
+                         kTailMargin, nullptr);
+    (void)hipMemsetAsync(static_cast<std::uint8_t*>(native_ptr) + native_size,
+                         0, kTailMargin, nullptr);
+    d.data = wide_ptr;
+    d.type = core::GgmlType::kQ8_0;
+    d.cols = static_cast<std::uint32_t>(cols);
+    d.rows = static_cast<std::uint32_t>(rows);
+    d.native = native_ptr;
+    d.native_type = type;
+    max_q8_cols = std::max<std::size_t>(max_q8_cols, cols);
+    return d;
+  }
+
   /// BF16 projections (UD-Q8_K_XL's attention, SSM and shared-expert
   /// weights) stacked by rows and narrowed to F16 on the host, so the
   /// dense F16 WMMA routes read them as they read decoded Q8_0 codes. A BF16
@@ -1455,6 +1531,12 @@ struct Uploader {
       SplitAttention(l, d);
     } else if (l.linear && stackable({&l.ssm_qkv, &l.ssm_gate})) {
       d.ssm_in = Stack({&l.ssm_qkv, &l.ssm_gate});
+    } else if (l.linear &&
+               (l.ssm_qkv.type == core::GgmlType::kQ4_K ||
+                l.ssm_qkv.type == core::GgmlType::kIQ4_XS) &&
+               l.ssm_qkv.type == l.ssm_gate.type && l.ssm_qkv.experts == 1 &&
+               l.ssm_gate.experts == 1) {
+      d.ssm_in = StackDenseNative({&l.ssm_qkv, &l.ssm_gate});
     } else if (l.linear && Halvable({&l.ssm_qkv, &l.ssm_gate})) {
       d.ssm_in = HalfProjection({&l.ssm_qkv, &l.ssm_gate});
     } else {

@@ -572,27 +572,71 @@ inline bool PlanNpuWhole(const DeviceModel& model, const NpuGemm& npu,
                          std::uint32_t n, std::size_t buffers,
                          NpuWholePlan* plan) {
   *plan = {};
-  if (n < 4096 || npu.tokens() == 0)
+  const std::uint32_t max_rows = npu.tokens();
+  // IQ-expert (GSQ-RCO) builds keep 4096..8191-token prompts on the exact
+  // GPU path: whole-projection block-float rounding can flip near-tie
+  // greedies there (measured code_4k) while the prefill gain is small.
+  // Two-bank already carries the >=8192 range.
+  const std::uint32_t min_rows = model.HasIqExperts() ? 8192u : 4096u;
+  if (n < min_rows || max_rows == 0 || buffers < 2)
     return false;
-  std::uint32_t chunks = (n + npu.tokens() - 1) / npu.tokens();
+  // At least two chunks (GPU even, NPU odd) and at most one chunk per
+  // buffer; the largest chunk fits one NPU program.
+  std::uint32_t chunks = (n + max_rows - 1) / max_rows;
   if (chunks < 2)
     chunks = 2;
   if (chunks > buffers || chunks > plan->offset.size())
     return false;
-  const std::uint32_t chunk = (n / chunks / 512) * 512;
-  if (chunk == 0 || chunk > npu.tokens())
+  const std::uint32_t odd_count = chunks / 2;
+  const std::uint32_t even_count = chunks - odd_count;
+  // Odd (NPU) chunks are whole 512-row program shapes; the even (GPU)
+  // chunks absorb any remainder and also take arbitrary lengths.
+  std::uint64_t total_npu =
+      (static_cast<std::uint64_t>(n) * odd_count / chunks) / 512 * 512;
+  const std::uint64_t max_npu =
+      static_cast<std::uint64_t>(odd_count) * max_rows;
+  total_npu = std::min(total_npu, max_npu);
+  if (total_npu < static_cast<std::uint64_t>(odd_count) * 1024)
+    total_npu = static_cast<std::uint64_t>(odd_count) * 1024;
+  if (total_npu > max_npu)
+    total_npu = max_npu;
+  // Even chunks must cover what the NPU chunks leave (each at most max_rows).
+  while (total_npu + 512 <= max_npu &&
+         n - total_npu >
+             static_cast<std::uint64_t>(even_count) * max_rows)
+    total_npu += 512;
+  if (total_npu > n ||
+      n - total_npu < static_cast<std::uint64_t>(even_count) ||
+      n - total_npu >
+          static_cast<std::uint64_t>(even_count) * max_rows) {
     return false;
+  }
+  const std::uint32_t odd_units = static_cast<std::uint32_t>(total_npu / 512);
+  const std::uint32_t odd_base = odd_units / odd_count;
+  const std::uint32_t odd_rem = odd_units % odd_count;
+  const std::uint32_t even_rem = static_cast<std::uint32_t>(n - total_npu);
+  const std::uint32_t even_base = even_rem / even_count;
+  const std::uint32_t even_extra = even_rem % even_count;
   std::uint32_t offset = 0;
+  std::uint32_t oi = 0, ei = 0;
   for (std::uint32_t g = 0; g < chunks; ++g) {
-    const std::uint32_t rows = std::min(chunk, n - offset);
-    if (rows == 0 || rows > npu.tokens())
+    const bool npu_chunk = (g & 1u) != 0;
+    std::uint32_t rows;
+    if (npu_chunk) {
+      rows = (odd_base + (oi < odd_rem ? 1u : 0u)) * 512;
+      ++oi;
+    } else {
+      rows = even_base + (ei < even_extra ? 1u : 0u);
+      ++ei;
+    }
+    if (rows == 0 || rows > max_rows || rows > n - offset)
       return false;
     plan->offset[g] = offset;
     plan->rows[g] = rows;
-    if ((g & 1u) != 0) {
+    if (npu_chunk) {
       std::uint32_t run = 0;
       const int program = model.NpuProgramFor(rows, &run);
-      if (program < 0 || run == 0)
+      if (program < 0 || run == 0 || run > max_rows)
         return false;
       plan->run[g] = run;
       plan->program[g] = program;
@@ -601,8 +645,6 @@ inline bool PlanNpuWhole(const DeviceModel& model, const NpuGemm& npu,
     }
     offset += rows;
     plan->end = offset;
-    if ((g & 1u) != 0)
-      plan->end = plan->offset[g] + plan->run[g];
     ++plan->chunks;
   }
   return plan->chunks >= 2 && offset == n;
