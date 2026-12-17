@@ -6,8 +6,8 @@ Downstream fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) optimized f
 
 - **Recommended model:** [Qwen4-35B-A3B-Plato-v5-Heretic-Uncensored-GGUF](https://huggingface.co/smoothovalrock/Qwen4-35B-A3B-Plato-v5-Heretic-Uncensored-GGUF) — **UD-Q4_K_M** (both shards) + `mmproj-BF16.gguf`
 - **Alternate model:** [Chameleon GSQ](https://huggingface.co/8-momo-8/chameleon)
-- **Engine branch:** `gsq-rco-iq3` (tag `v0.42.0-gsq-rco.6`; engine commit `b45be14d`)
-- **Latest results:** [release update below](#latest-release-update-v0420-gsq-rco6-2026-12-17) · [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md)
+- **Engine branch:** `gsq-rco-iq3` (tag `v0.42.0-gsq-rco.7`; engine commit `b45be14d`)
+- **Latest results:** [release update below](#latest-release-update-v0420-gsq-rco7-2026-12-17) · [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md)
 
 ### Build from source
 
@@ -61,9 +61,9 @@ Download the two Plato-v5-Heretic UD-Q4_K_M shards and `mmproj-BF16.gguf` from t
 - **Compiler:** system GCC 16.2.1 (host) + clang 23.1.5 (HIP) for this build; ROCm AMD clang 24.0.0 also installed
 - **Gufo:** RelWithDebInfo, `gfx1151` + NPU on (`build/npu-port`), commit `b45be14d`, Extension API 0.3.106
 
-## Latest release update (v0.42.0-gsq-rco.6, 2026-12-17)
+## Latest release update (v0.42.0-gsq-rco.7, 2026-12-17)
 
-Engine code at `b45be14d`. Recommended model: **Plato-v5-Heretic UD-Q4_K_M** with the DFlash2 `dymoo-attn-Q4_K_M` drafter. Measurements below use temp 0 on Strix Halo; NPU runs set `GUFO_NPU_DIR`.
+Engine code unchanged from `.6` (`b45be14d`). Documentation release adding NPU-build decode measurements and updated README release notes. Recommended model: **Plato-v5-Heretic UD-Q4_K_M** with the DFlash2 `dymoo-attn-Q4_K_M` drafter. Measurements below use temp 0 on Strix Halo; NPU runs set `GUFO_NPU_DIR`.
 
 ### Performance
 
@@ -201,11 +201,11 @@ make -C build/npu-port gufo -j16
 
 ## Release
 
-Branch `gsq-rco-iq3`, latest tag `v0.42.0-gsq-rco.6` (engine code `b45be14d`).
+Branch `gsq-rco-iq3`, latest tag `v0.42.0-gsq-rco.7` (engine code `b45be14d`).
 
-Since `.5` this release adds streamed NPU attention and GDN Z outputs, native IQ4_XS prefill, default two-bank prefill for UD builds, RoPE rounding consistency, batch-invariant Q4_K split MoE accumulation, and bit-identical operator tests for the new streams. It recommends Plato-v5-Heretic UD-Q4_K_M and reaches 4,040 tok/s prefill (Plato) / 4,131 tok/s (Swift) and 208.6–220.5 tok/s at 32K depth on Plato. Earlier `.1`–`.5` tags retained their previous documentation and engine changes.
+Since `.5` the engine adds streamed NPU attention and GDN Z outputs, native IQ4_XS prefill, default two-bank prefill for UD builds, RoPE rounding consistency, batch-invariant Q4_K split MoE accumulation, and bit-identical operator tests for the new streams. It recommends Plato-v5-Heretic UD-Q4_K_M and reaches 4,040 tok/s prefill (Plato) / 4,131 tok/s (Swift) and 208.6–220.5 tok/s at 32K depth on Plato. Earlier `.1`–`.5` tags retained their previous documentation and engine changes.
 
 ```sh
 git push origin gsq-rco-iq3
-git tag v0.42.0-gsq-rco.6 && git push origin v0.42.0-gsq-rco.6
+git tag v0.42.0-gsq-rco.7 && git push origin v0.42.0-gsq-rco.7
 ```
