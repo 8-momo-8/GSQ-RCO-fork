@@ -6,8 +6,8 @@ Downstream fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) optimized f
 
 - **Recommended model:** [Qwen4-35B-A3B-Plato-v5-Heretic-Uncensored-GGUF](https://huggingface.co/smoothovalrock/Qwen4-35B-A3B-Plato-v5-Heretic-Uncensored-GGUF) — **UD-Q4_K_M** (both shards) + `mmproj-BF16.gguf`
 - **Alternate model:** [Chameleon GSQ](https://huggingface.co/8-momo-8/chameleon)
-- **Engine branch:** `gsq-rco-iq3` (tag `v0.42.0-gsq-rco.7`; engine commit `b45be14d`)
-- **Latest results:** [release update below](#latest-release-update-v0420-gsq-rco7-2026-12-17) · [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md)
+- **Engine branch:** `gsq-rco-iq3` (tag `v0.42.0-gsq-rco.8`; engine commit `b45be14d`)
+- **Latest results:** [release update below](#latest-release-update-v0420-gsq-rco8-2026-12-17) · [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md)
 
 ### Build from source
 
@@ -61,20 +61,32 @@ Download the two Plato-v5-Heretic UD-Q4_K_M shards and `mmproj-BF16.gguf` from t
 - **Compiler:** system GCC 16.2.1 (host) + clang 23.1.5 (HIP) for this build; ROCm AMD clang 24.0.0 also installed
 - **Gufo:** RelWithDebInfo, `gfx1151` + NPU on (`build/npu-port`), commit `b45be14d`, Extension API 0.3.106
 
-## Latest release update (v0.42.0-gsq-rco.7, 2026-12-17)
+## Latest release update (v0.42.0-gsq-rco.8, 2026-12-17)
 
-Engine code unchanged from `.6` (`b45be14d`). Documentation release adding NPU-build decode measurements and updated README release notes. Recommended model: **Plato-v5-Heretic UD-Q4_K_M** with the DFlash2 `dymoo-attn-Q4_K_M` drafter. Measurements below use temp 0 on Strix Halo; NPU runs set `GUFO_NPU_DIR`.
+Engine code unchanged from `.6` (`b45be14d`). Documentation release filling all previously missing pp8192 default NPU two-bank, GPU-only, DFlash2 @32K and corpus measurements. Recommended model: **Plato-v5-Heretic UD-Q4_K_M** with the DFlash2 `dymoo-attn-Q4_K_M` drafter. Measurements below use temp 0 on Strix Halo; NPU runs set `GUFO_NPU_DIR`.
 
-### Performance
+### Performance (pp8192, temp 0)
 
-| Measurement | Prefill | Decode |
+| Model / config | Speculation | Prefill | Decode |
+|---|---|---:|---:|
+| Plato UD-Q4_K_M, default NPU two-bank | AR | **4,042 ± 2 t/s** | **60.9 ± 0.3 t/s** |
+| Plato UD-Q4_K_M, default NPU two-bank | MTP | **3,848 ± 13 t/s** | **99.4 ± 0.2 t/s** |
+| Plato UD-Q4_K_M, default NPU two-bank | DFlash2 `dymoo_q4` | **4,019 ± 8 t/s** | **91.5 ± 0.2 t/s** (62.6% acc) |
+| Swift UD-Q4_K_XL, default NPU two-bank | AR | **4,125 ± 5 t/s** | **62.5 ± 0.1 t/s** |
+| Swift UD-Q4_K_XL, default NPU two-bank | MTP | **3,933 ± 7 t/s** | **100.1 ± 0.4 t/s** |
+| Swift UD-Q4_K_XL, default NPU two-bank | DFlash2 `dymoo_q4` | **4,109 ± 4 t/s** | **112.0 ± 0.2 t/s** (68.4% acc) |
+| Plato UD-Q4_K_M, GPU-only | AR | 3,746 ± 1 t/s | 60.7 ± 0.3 t/s |
+| Plato UD-Q4_K_M, GPU-only | MTP | 3,583 ± 8 t/s | 99.5 ± 0.8 t/s |
+| Plato UD-Q4_K_M, GPU-only | DFlash2 `dymoo_q4` | 3,744 ± 2 t/s | 90.9 ± 0.5 t/s (62.6% acc) |
+
+Earlier single-run pp8192 headline values (Plato 4,040 ± 7, Swift 4,131 ± 6, GPU-only 3,779 ± 3) match these AR measurements within run/thermal noise.
+
+| Additional measurement | Prefill | Decode |
 |---|---:|---:|
-| Plato UD-Q4_K_M pp8192, default NPU two-bank | **4,040 ± 7 t/s** | — |
-| Swift UD-Q4_K_XL pp8192, default NPU two-bank | **4,131 ± 6 t/s** | — |
-| Plato UD-Q4_K_M pp8192, GPU-only | 3,779 ± 3 t/s | — |
-| Plato DFlash2 @32K depth (`dymoo_q4`) | — | **208.6–220.5 t/s** |
-| Plato DFlash2 11-prompt corpus mean (`dymoo_q4`) | — | **134.4 t/s** (61.5% acceptance) |
-| Plato single-stream AR | — | ~60 t/s |
+| Plato DFlash2 @32K depth (`dymoo_q4`, `-p 2048 -n 256 -d 32768`) | **3,274–3,277 t/s** | **208.6–220.5 t/s** |
+| Swift DFlash2 @32K depth (`dymoo_q4`, `-p 2048 -n 256 -d 32768`) | **3,341 t/s** | **166.1 t/s** |
+| Plato DFlash2 11-prompt corpus mean (`dymoo_q4`, HTTP short prompts) | 406.6 t/s (TTFT-based, includes request overhead) | **134.4 t/s** (61.5% acceptance; median 101.2 t/s) |
+| Plato single-stream AR (pp8192) | **4,042 ± 2 t/s** | **60.9 ± 0.3 t/s** |
 
 - **qwen4exp:** stream staged NPU attention Q/gate/K/V rows directly into `PrepareAttentionStreams` and GDN Z rows directly into `GdnPrefillKernel`, avoiding the F32 decode/re-read round trip. Both paths are bit-identical to the decoded path.
 - **qwen4exp:** add native IQ4_XS routed-expert prefill (`Format<23>` F16 WMMA) for Plato UD-Q4_K_M layers 0–7.
@@ -90,7 +102,7 @@ Engine code unchanged from `.6` (`b45be14d`). Documentation release adding NPU-b
 | AR pp2048 / tg128 | 3,612 / **60.1 t/s** | 3,673 / **62.5 t/s** |
 | MTP pp2048 / tg128 | 3,481 / **99.4 t/s** | 3,513 / **99.9 t/s** |
 | DFlash2 `dymoo_q4` pp2048 / tg128 | 3,584 / **91.2 t/s** (62.6% acc) | 3,651 / **112.3 t/s** (68.4% acc) |
-| DFlash2 @32K depth, `-p 2048 -n 256` | — / **208.6–220.5 t/s** | — / **166.1 t/s** |
+| DFlash2 @32K depth, `-p 2048 -n 256 -d 32768` | **3,274–3,277** / **208.6–220.5 t/s** | **3,341** / **166.1 t/s** |
 
 - Decode is always executed by the GPU kernels; the NPU serves prefill projections only. Offloading decode to XDNA was tested and rejected: its ~63 GB/s streaming path caps AR decode at roughly 20–40 t/s versus ~60 t/s on the GPU.
 - Two-bank prefill uses the NPU's block-float activations; validation at 8192 tokens against sequential GPU gave rank 1, rmse 0.278 (Plato) / 0.246 (Swift), with matching greedy hashes on tested prompts. Use `GUFO_TWO_BANK=0` for strict GPU-path parity.
@@ -201,11 +213,11 @@ make -C build/npu-port gufo -j16
 
 ## Release
 
-Branch `gsq-rco-iq3`, latest tag `v0.42.0-gsq-rco.7` (engine code `b45be14d`).
+Branch `gsq-rco-iq3`, latest tag `v0.42.0-gsq-rco.8` (engine code `b45be14d`).
 
-Since `.5` the engine adds streamed NPU attention and GDN Z outputs, native IQ4_XS prefill, default two-bank prefill for UD builds, RoPE rounding consistency, batch-invariant Q4_K split MoE accumulation, and bit-identical operator tests for the new streams. It recommends Plato-v5-Heretic UD-Q4_K_M and reaches 4,040 tok/s prefill (Plato) / 4,131 tok/s (Swift) and 208.6–220.5 tok/s at 32K depth on Plato. Earlier `.1`–`.5` tags retained their previous documentation and engine changes.
+Since `.5` the engine adds streamed NPU attention and GDN Z outputs, native IQ4_XS prefill, default two-bank prefill for UD builds, RoPE rounding consistency, batch-invariant Q4_K split MoE accumulation, and bit-identical operator tests for the new streams. It recommends Plato-v5-Heretic UD-Q4_K_M and reaches 4,042 tok/s prefill / 60.9 tok/s AR decode, 3,848/99.4 MTP, 4,019/91.5 DFlash2 at pp8192, and 208.6–220.5 tok/s at 32K depth on Plato. Earlier `.1`–`.7` tags retained their previous documentation and engine changes.
 
 ```sh
 git push origin gsq-rco-iq3
-git tag v0.42.0-gsq-rco.7 && git push origin v0.42.0-gsq-rco.7
+git tag v0.42.0-gsq-rco.8 && git push origin v0.42.0-gsq-rco.8
 ```
