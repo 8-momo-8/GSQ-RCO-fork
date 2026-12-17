@@ -1297,6 +1297,8 @@ struct Q5MoeFragment {
   half2 dm;
   int bq8_offset;
 
+  Q5MoeFragment() = default;
+
   __device__ __forceinline__ Q5MoeFragment(const void* weights, int block,
                                            int iqs) {
     const auto* w = static_cast<const block_q5_K*>(weights) + block;
@@ -1348,11 +1350,9 @@ struct Q5MoeFragment {
     return __builtin_fmaf(-dmf.y, sumf_m, __builtin_fmaf(dmf.x, sumf_d, sum));
   }
 
-  // vec_dot_q5_K_q8_1 from the decoded fragment, for kernels that add it
-  // with `sum += Dot(...)` as they add vec_dot_q5_K_q8_1.
-  __device__ __forceinline__ float Dot(const block_q8_1* x, int iqs) const {
-    int u[2 * QR5_K];
-    float d8[QR5_K];
+  __device__ __forceinline__ void LoadX(const block_q8_1* x, int iqs,
+                                        int u[2 * QR5_K],
+                                        float d8[QR5_K]) const {
 #pragma unroll
     for (int i = 0; i < QR5_K; ++i) {
       const block_q8_1* bq8i = x + bq8_offset + i;
@@ -1361,15 +1361,31 @@ struct Q5MoeFragment {
       u[2 * i + 0] = q8[0];
       u[2 * i + 1] = q8[4];
     }
+  }
+
+  __device__ __forceinline__ float DotLoaded(const int u[2 * QR5_K],
+                                             const float d8[QR5_K]) const {
     const auto* sc = reinterpret_cast<const uint8_t*>(aux);
     return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, sc + 2, dm, d8);
   }
+
+  // vec_dot_q5_K_q8_1 from the decoded fragment, for kernels that add it
+  // with `sum += Dot(...)` as they add vec_dot_q5_K_q8_1.
+  __device__ __forceinline__ float Dot(const block_q8_1* x, int iqs) const {
+    int u[2 * QR5_K];
+    float d8[QR5_K];
+    LoadX(x, iqs, u, d8);
+    return DotLoaded(u, d8);
+  }
+
 };
 
 struct Q4MoeFragment {
   int v[2];
   uint16_t aux[2];
   half2 dm;
+
+  Q4MoeFragment() = default;
 
   __device__ __forceinline__ Q4MoeFragment(const void* weights, int block,
                                           int iqs) {
@@ -1396,12 +1412,17 @@ struct Q4MoeFragment {
     }
   }
 
+  __device__ __forceinline__ float DotLoaded(const int u[4],
+                                             const float d8[2]) const {
+    const auto* sc = reinterpret_cast<const uint8_t*>(aux);
+    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, sc + 2, dm, d8);
+  }
+
   __device__ __forceinline__ float Dot(const block_q8_1* x, int iqs) const {
     int u[4];
     float d8[2];
     Load(x, iqs, u, d8);
-    const auto* sc = reinterpret_cast<const uint8_t*>(aux);
-    return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, sc + 2, dm, d8);
+    return DotLoaded(u, d8);
   }
 
   // sum + Dot(x, iqs) as fast-math contracts `sum += Dot` in the routed
@@ -1409,11 +1430,8 @@ struct Q4MoeFragment {
   // because the contraction otherwise depends on the surrounding code (the
   // one-row dense kernel formed the difference first), so every batch width
   // rounds a row alike.
-  __device__ __forceinline__ float Accumulate(float sum, const block_q8_1* x,
-                                              int iqs) const {
-    int u[4];
-    float d8[2];
-    Load(x, iqs, u, d8);
+  __device__ __forceinline__ float AccumulateLoaded(float sum, const int u[4],
+                                                     const float d8[2]) const {
     const auto* sc = reinterpret_cast<const uint8_t*>(aux);
     float sumf_d = 0.0f;
     float sumf_m = 0.0f;
@@ -1430,5 +1448,13 @@ struct Q4MoeFragment {
     }
     const float2 dmf = __half22float2(dm);
     return __builtin_fmaf(-dmf.y, sumf_m, __builtin_fmaf(dmf.x, sumf_d, sum));
+  }
+
+  __device__ __forceinline__ float Accumulate(float sum, const block_q8_1* x,
+                                              int iqs) const {
+    int u[4];
+    float d8[2];
+    Load(x, iqs, u, d8);
+    return AccumulateLoaded(sum, u, d8);
   }
 };

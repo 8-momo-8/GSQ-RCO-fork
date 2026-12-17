@@ -79,17 +79,17 @@ constexpr qwen4exp::MtpCostTable kMtpCosts{
 // sampled (5 seeds).
 constexpr double kFromFlashNext = 17.52 / 31.6;
 constexpr qwen4exp::Dflash2PolicyTable kDflash2Policy{
-    .one = {0.0, 17.52, 20.46, 23.37, 26.10, 28.74, 31.19, 34.11, 37.99},
+    .one = {0.0, 15.90, 17.65, 20.10, 21.54, 23.96, 25.41, 27.50, 29.40},
     .base = {0.0, 31.6 * kFromFlashNext, 46.8 * kFromFlashNext,
              53.4 * kFromFlashNext, 65.0 * kFromFlashNext,
              76.7 * kFromFlashNext, 85.6 * kFromFlashNext,
              94.5 * kFromFlashNext, 95.5 * kFromFlashNext},
     .slope = {4.8 * kFromFlashNext, 4.5 * kFromFlashNext,
               4.15 * kFromFlashNext},
-    .draft = 1.80,
+    .draft = 1.53,
     .draft_per_session = 0.49,
-    .greedy_prior = {0.05, 0.08, 0.08, 0.21, 0.26, 0.35, 0.46, 0.55, 0.66, 0.80,
-                     0.84, 0.92, 0.97, 0.994},
+    .greedy_prior = {0.05, 0.14, 0.22, 0.25, 0.41, 0.46, 0.47, 0.70, 0.86, 0.94,
+                     0.95, 0.96, 0.995, 0.994},
     .sampled_prior = {0.20, 0.20, 0.20, 0.30, 0.33, 0.41, 0.46, 0.50, 0.61,
                       0.72, 0.81, 0.81, 0.86, 0.91},
     .long_run_rate = true,

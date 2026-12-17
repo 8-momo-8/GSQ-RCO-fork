@@ -112,6 +112,93 @@ __launch_bounds__(32 * token_waves, 1) static __global__
   }
 }
 
+// Several adjacent weight rows per wave for 2..8 inputs: each row's dot is
+// mul_mat_vec_q8's (same lane mapping, Q8BlockDot chain and scatter
+// reduction), but the token activations are loaded once for all rows of the
+// group instead of once per row. At verify widths the dense projections are
+// activation-load bound; sharing the int8 inputs cuts that traffic by
+// `rows_per_warp` without changing any row's bits.
+template<int rows_per_warp, int ncols_dst, bool has_gate>
+__launch_bounds__(64, 1) static __global__
+    void mul_mat_vec_q8_rows(const void* __restrict__ weights,
+                             const void* __restrict__ gate,
+                             const block_q8_1* __restrict__ input,
+                             float* __restrict__ output,
+                             const uint32_t ncols_x, const uint32_t nrows_x,
+                             const uint32_t stride_col_y) {
+  constexpr int qi = QI8_0;
+  constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  const int wave = threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  const int row0 = (blockIdx.x * 2 + wave) * rows_per_warp;
+  const int blocks_per_row = ncols_x / QK8_0;
+  const int kqs = vdr * (lane % (qi / vdr));
+  const auto* wrow = static_cast<const block_q8_0*>(weights);
+  const auto* grow = static_cast<const block_q8_0*>(gate);
+  int rows[rows_per_warp];
+#pragma unroll
+  for (int r = 0; r < rows_per_warp; ++r)
+    rows[r] = min(row0 + r, static_cast<int>(nrows_x) - 1);
+  float sum[rows_per_warp][ncols_dst] = {};
+  float gate_sum[rows_per_warp][ncols_dst] = {};
+  for (int kbx = lane / (qi / vdr); kbx < blocks_per_row;
+       kbx += blocks_per_iter) {
+    int v[rows_per_warp][vdr];
+    ggml_half d0[rows_per_warp];
+    int gv[has_gate ? rows_per_warp : 1][vdr];
+    ggml_half gd0[has_gate ? rows_per_warp : 1];
+#pragma unroll
+    for (int r = 0; r < rows_per_warp; ++r) {
+      const block_q8_0* w = wrow + rows[r] * blocks_per_row + kbx;
+#pragma unroll
+      for (int i = 0; i < vdr; ++i)
+        v[r][i] = get_int_b2(w->qs, kqs + i);
+      d0[r] = w->d;
+      if constexpr (has_gate) {
+        const block_q8_0* g = grow + rows[r] * blocks_per_row + kbx;
+#pragma unroll
+        for (int i = 0; i < vdr; ++i)
+          gv[r][i] = get_int_b2(g->qs, kqs + i);
+        gd0[r] = g->d;
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+      const block_q8_1* y = input + j * stride_col_y + kbx;
+      int u[vdr];
+      half d1 = __low2half(y->ds);
+#pragma unroll
+      for (int i = 0; i < vdr; ++i)
+        u[i] = get_int_b4(y->qs, kqs + i);
+#pragma unroll
+      for (int r = 0; r < rows_per_warp; ++r) {
+        sum[r][j] = Q8BlockDot(sum[r][j], v[r], u, d0[r], d1);
+        if constexpr (has_gate)
+          gate_sum[r][j] =
+              Q8BlockDot(gate_sum[r][j], gv[r], u, gd0[r], d1);
+      }
+    }
+  }
+  constexpr int shift = 5 - ScatterLevels(ncols_dst);
+#pragma unroll
+  for (int r = 0; r < rows_per_warp; ++r) {
+    const int row = row0 + r;
+    if (row >= static_cast<int>(nrows_x))
+      break;
+    float value = scatter_reduce_sum(sum[r], lane);
+    float gate_value = 0.0f;
+    if constexpr (has_gate)
+      gate_value = scatter_reduce_sum(gate_sum[r], lane);
+    const int token = lane >> shift;
+    if ((lane & ((1 << shift) - 1)) == 0 && token < ncols_dst) {
+      if constexpr (has_gate)
+        value *= ggml_hip_op_silu_single(gate_value);
+      output[token * nrows_x + row] = value;
+    }
+  }
+}
+
 // mul_mat_vec_q8 for one input (the draft block's 4-row HC inject at K 10240,
 // and decode rows): a wave is a row's whole latency chain, so each lane
 // loads `steps` of its blocks before the first product. The lane's
@@ -173,7 +260,7 @@ __launch_bounds__(32, 1) static __global__
 // d0 * dot once, as d0 * float(dot) does, without the conversion. Two plain
 // tiles keep the conversion: their multiplies already pair (VOPD).
 template<int token_tiles, bool ragged, bool grouped = false,
-         bool packed = false>
+         bool packed = false, int max_tokens = 16>
 __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
     const block_q8_0* __restrict__ weights,
     const block_q8_1* __restrict__ input, float* __restrict__ output,
@@ -184,7 +271,7 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
   }
   using Int4 = __attribute__((ext_vector_type(4))) int;
   using Int8 = __attribute__((ext_vector_type(8))) int;
-  __shared__ float partial[16 * 16 * 32];
+  __shared__ float partial[max_tokens * 16 * 32];
   const int wave = threadIdx.x / 32;
   const int lane = threadIdx.x % 32;
   const int sub = lane % 16;
@@ -277,8 +364,9 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
         for (int i = 0; i < 8; ++i) {
           const int out = sub * 16 + 2 * i + half;
           const int swizzle = (out ^ (out >> 4)) & 31;
-          partial[out * 32 + ((wave * 4 + part) ^ swizzle)] =
-              acc[tile][part][i];
+          if (!ragged || out < tokens * 16)
+            partial[out * 32 + ((wave * 4 + part) ^ swizzle)] =
+                acc[tile][part][i];
         }
       }
     } else {
@@ -288,28 +376,31 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
         for (int i = 0; i < 8; ++i) {
           const int out = sub % 8 * 16 + 2 * i + half;
           const int swizzle = (out ^ (out >> 4)) & 31;
-          partial[out * 32 + ((wave * 4 + 2 * pair + odd) ^ swizzle)] =
-              acc_packed[pair][i];
+          if (!ragged || out < tokens * 16)
+            partial[out * 32 + ((wave * 4 + 2 * pair + odd) ^ swizzle)] =
+                acc_packed[pair][i];
         }
       }
     }
     __syncthreads();
     const int out = threadIdx.x;
-    const int swizzle = (out ^ (out >> 4)) & 31;
-    float sums[32];
+    if (!ragged || out < tokens * 16) {
+      const int swizzle = (out ^ (out >> 4)) & 31;
+      float sums[32];
 #pragma unroll
-    for (int i = 0; i < 32; ++i)
-      sums[i] = partial[out * 32 + (i ^ swizzle)];
+      for (int i = 0; i < 32; ++i)
+        sums[i] = partial[out * 32 + (i ^ swizzle)];
 #pragma unroll
-    for (int delta = 16; delta; delta /= 2) {
+      for (int delta = 16; delta; delta /= 2) {
 #pragma unroll
-      for (int i = 0; i < delta; ++i)
-        sums[i] = __fadd_rn(sums[i], sums[i + delta]);
+        for (int i = 0; i < delta; ++i)
+          sums[i] = __fadd_rn(sums[i], sums[i + delta]);
+      }
+      const int row = first_row + out % 16;
+      const int token = tile * 16 + out / 16;
+      if (row < rows && ((!ragged && !packed) || token < tokens))
+        output[token * rows + row] = sums[0];
     }
-    const int row = first_row + out % 16;
-    const int token = tile * 16 + out / 16;
-    if (row < rows && ((!ragged && !packed) || token < tokens))
-      output[token * rows + row] = sums[0];
     __syncthreads();
   }
 }
@@ -1134,6 +1225,317 @@ __launch_bounds__(64) static __global__
   }
 }
 
+// IQ3 weight fragments for routed kernels that reuse one expert across the
+// token rows of a verify batch. Each fragment holds the per-lane grid words
+// and scales vec_dot_iq3_* decodes; Dot uses the same integer chain and float
+// multiply so a row's logit does not depend on the batch width.
+template<ggml_type type> struct Iq3MoeFragment;
+
+template<> struct Iq3MoeFragment<GGML_TYPE_IQ3_S> {
+  int grid_lo[4], grid_hi[4];
+  int scale;
+  ggml_half d;
+  Iq3MoeFragment() = default;
+
+  __device__ __forceinline__ Iq3MoeFragment(const void* weights, int block,
+                                            int iqs) {
+    const auto* bq3 = static_cast<const block_iq3_s*>(weights) + block;
+    const int2 qs_packed =
+        make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
+    const uint8_t* qs = reinterpret_cast<const uint8_t*>(&qs_packed);
+    const int qh = bq3->qh[iqs / 2];
+    const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
+    const uint8_t* signs_packed_8 =
+        reinterpret_cast<const uint8_t*>(&signs_packed_32);
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+      const int2 grid_pos = make_int2(
+          iq3s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+          iq3s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+      const int signs0 = __vcmpne4(
+          ((signs_packed_8[l0 / 2] & 0x03) << 7) |
+              ((signs_packed_8[l0 / 2] & 0x0C) << 21),
+          0x00000000);
+      const int signs1 = __vcmpne4(
+          ((signs_packed_8[l0 / 2] & 0x30) << 3) |
+              ((signs_packed_8[l0 / 2] & 0xC0) << 17),
+          0x00000000);
+      grid_lo[l0 / 2] = __vsub4(grid_pos.x ^ signs0, signs0);
+      grid_hi[l0 / 2] = __vsub4(grid_pos.y ^ signs1, signs1);
+    }
+    scale = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
+    d = bq3->d;
+  }
+
+  __device__ __forceinline__ float Dot(const int u[8], float d8) const {
+    int sumi = 0;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      sumi = ggml_hip_dp4a(grid_lo[p], u[2 * p], sumi);
+      sumi = ggml_hip_dp4a(grid_hi[p], u[2 * p + 1], sumi);
+    }
+    sumi *= scale;
+    const float dd = __half2float(d) * d8;
+    return dd * sumi;
+  }
+};
+
+template<> struct Iq3MoeFragment<GGML_TYPE_IQ3_XXS> {
+  int grid_lo[4], grid_hi[4];
+  int halves;
+  ggml_half d;
+  Iq3MoeFragment() = default;
+
+  __device__ __forceinline__ Iq3MoeFragment(const void* weights, int block,
+                                            int iqs) {
+    const auto* bq3 = static_cast<const block_iq3_xxs*>(weights) + block;
+    const int2 q3_packed =
+        make_int2(get_int_b2(bq3->qs, iqs), get_int_b2(bq3->qs, iqs + 1));
+    const uint8_t* q3 = reinterpret_cast<const uint8_t*>(&q3_packed);
+    const uint32_t aux32 = get_int_b2(bq3->qs, QK_K / 16 + iqs / 2);
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+      const int2 grid_pos = make_int2(iq3xxs_grid[q3[l0 + 0]],
+                                      iq3xxs_grid[q3[l0 + 1]]);
+      const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
+      const int signs0 = __vcmpne4(signs & 0x08040201, 0);
+      const int signs1 = __vcmpne4(signs & 0x80402010, 0);
+      grid_lo[l0 / 2] = __vsub4(grid_pos.x ^ signs0, signs0);
+      grid_hi[l0 / 2] = __vsub4(grid_pos.y ^ signs1, signs1);
+    }
+    halves = static_cast<int>(aux32 >> 28);
+    d = bq3->d;
+  }
+
+  __device__ __forceinline__ float Dot(const int u[8], float d8) const {
+    int sumi = 0;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      sumi = ggml_hip_dp4a(grid_lo[p], u[2 * p], sumi);
+      sumi = ggml_hip_dp4a(grid_hi[p], u[2 * p + 1], sumi);
+    }
+    sumi = (halves * sumi + sumi / 2) / 2;
+    const float dd = __half2float(d) * d8;
+    return dd * sumi;
+  }
+};
+
+// Grouped gate/up kernel with a wider output-row tile: each wave holds the
+// fragments of `row_tile` rows and loads each token's int8 input once for the
+// whole tile. The arithmetic per (token, row) is the old two-row kernel's;
+// only the shared input loads and weight decodes are amortized.
+template<ggml_type type, int tokens, int row_tile, bool single_request = false>
+__launch_bounds__(64) static __global__
+    void mul_mat_vec_moe_grouped_rows(const void* __restrict__ gate,
+                                      const void* __restrict__ up,
+                                      const block_q8_1* __restrict__ input,
+                                      const int32_t* __restrict__ groups,
+                                      const int32_t* __restrict__ list,
+                                      float* __restrict__ output, int k,
+                                      int rows, int experts_used,
+                                      int input_stride) {
+  constexpr int qk = ggml_hip_type_traits<type>::qk;
+  constexpr int qi = ggml_hip_type_traits<type>::qi;
+  constexpr int vdr = get_vdr_mmvq(type);
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  constexpr auto dot = get_vec_dot_q_hip(type);
+  const int tid = threadIdx.x;
+  const int lane = tid % 32;
+  const bool is_up = tid >= 32;
+  const int row0 = blockIdx.x * row_tile;
+  const int listed = list != nullptr ? list[0] : static_cast<int>(gridDim.y);
+  for (int entry = blockIdx.y; entry < listed; entry += gridDim.y) {
+    const int anchor = list != nullptr ? list[1 + entry] : entry;
+    const int32_t* group = groups + anchor * (tokens + 1);
+    const int expert = group[0];
+    if (expert < 0) {
+      if (!single_request && expert == -2 && tid < row_tile &&
+          row0 + tid < rows)
+        output[anchor * rows + row0 + tid] = 0.0f;
+      continue;
+    }
+    constexpr bool split = type == GGML_TYPE_Q4_K && tokens >= 3;
+    constexpr int columns = single_request ? 1 : tokens;
+    int token = 0;
+    if constexpr (split) {
+      int active = 0;
+#pragma unroll
+      for (int t = 0; t < tokens; ++t) {
+        if (group[t + 1] != 0) {
+          ++active;
+          token = t;
+        }
+      }
+      if (single_request ? active != 1 : active <= 1)
+        continue;
+    }
+    const void* weights = is_up ? up : gate;
+    const int blocks_per_row = k / qk;
+    uint32_t slots[columns];
+#pragma unroll
+    for (int t = 0; t < columns; ++t)
+      slots[t] = static_cast<uint32_t>(group[(single_request ? token : t) + 1]);
+    float sum[columns][row_tile] = {};
+    for (int kb = lane / (qi / vdr); kb < blocks_per_row;
+         kb += blocks_per_iter) {
+      const int kqs = vdr * (lane % (qi / vdr));
+      const int kby = kb * (qk / QK8_1);
+      if constexpr (type == GGML_TYPE_Q4_K) {
+        Q4MoeFragment w[row_tile];
+#pragma unroll
+        for (int r = 0; r < row_tile; ++r)
+          w[r] = Q4MoeFragment(
+              weights,
+              (expert * rows + min(row0 + r, rows - 1)) * blocks_per_row + kb,
+              kqs);
+#pragma unroll
+        for (int t = 0; t < columns; ++t) {
+          if (slots[t] == 0)
+            continue;
+          const auto* x = input + (single_request ? token : t) * input_stride +
+                          kby;
+          int u[4];
+          float d8[2];
+          w[0].Load(x, kqs, u, d8);
+#pragma unroll
+          for (int r = 0; r < row_tile; ++r)
+            sum[t][r] += w[r].DotLoaded(u, d8);
+        }
+      } else if constexpr (type == GGML_TYPE_Q5_K && !single_request) {
+        Q5MoeFragment w[row_tile];
+#pragma unroll
+        for (int r = 0; r < row_tile; ++r)
+          w[r] = Q5MoeFragment(
+              weights,
+              (expert * rows + min(row0 + r, rows - 1)) * blocks_per_row + kb,
+              kqs);
+#pragma unroll
+        for (int t = 0; t < columns; ++t) {
+          if (slots[t] == 0)
+            continue;
+          const auto* x = input + t * input_stride + kby;
+          int u[2 * QR5_K];
+          float d8[QR5_K];
+          w[0].LoadX(x, kqs, u, d8);
+#pragma unroll
+          for (int r = 0; r < row_tile; ++r)
+            sum[t][r] += w[r].DotLoaded(u, d8);
+        }
+      } else if constexpr (type == GGML_TYPE_Q8_0 && !single_request) {
+        int v[row_tile][vdr];
+        float d0[row_tile];
+#pragma unroll
+        for (int r = 0; r < row_tile; ++r) {
+          const block_q8_0* b =
+              static_cast<const block_q8_0*>(weights) +
+              (expert * rows + min(row0 + r, rows - 1)) * blocks_per_row + kb;
+#pragma unroll
+          for (int i = 0; i < vdr; ++i)
+            v[r][i] = get_int_b2(b->qs, kqs + i);
+          d0[r] = b->d;
+        }
+#pragma unroll
+        for (int t = 0; t < columns; ++t) {
+          if (slots[t] == 0)
+            continue;
+          const block_q8_1* x = input + t * input_stride + kby;
+          int u[vdr];
+#pragma unroll
+          for (int i = 0; i < vdr; ++i)
+            u[i] = get_int_b4(x->qs, kqs + i);
+          const float d1 = __low2half(x->ds);
+#pragma unroll
+          for (int r = 0; r < row_tile; ++r) {
+            int sumi = 0;
+#pragma unroll
+            for (int i = 0; i < vdr; ++i)
+              sumi = ggml_hip_dp4a(v[r][i], u[i], sumi);
+            sum[t][r] += (d0[r] * d1) * static_cast<float>(sumi);
+          }
+        }
+      } else if constexpr (type == GGML_TYPE_IQ3_S && !single_request) {
+        Iq3MoeFragment<type> w[row_tile];
+#pragma unroll
+        for (int r = 0; r < row_tile; ++r)
+          w[r] = Iq3MoeFragment<type>(
+              weights,
+              (expert * rows + min(row0 + r, rows - 1)) * blocks_per_row + kb,
+              kqs);
+#pragma unroll
+        for (int t = 0; t < columns; ++t) {
+          if (slots[t] == 0)
+            continue;
+          const block_q8_1* q =
+              input + t * input_stride + kby + kqs / 2;
+          int u[8];
+#pragma unroll
+          for (int i = 0; i < 8; ++i)
+            u[i] = get_int_b4(q->qs, i);
+          const float d8 = __low2float(q->ds);
+#pragma unroll
+          for (int r = 0; r < row_tile; ++r)
+            sum[t][r] += w[r].Dot(u, d8);
+        }
+      } else {
+#pragma unroll
+        for (int t = 0; t < columns; ++t) {
+          if (slots[t] == 0)
+            continue;
+#pragma unroll
+          for (int r = 0; r < row_tile; ++r)
+            sum[t][r] += dot(
+                weights,
+                input + (single_request ? token : t) * input_stride + kby,
+                (expert * rows + min(row0 + r, rows - 1)) * blocks_per_row + kb,
+                kqs);
+        }
+      }
+    }
+    __shared__ float values[columns][2][row_tile];
+#pragma unroll
+    for (int t = 0; t < columns; ++t) {
+      if (slots[t] == 0)
+        continue;
+#pragma unroll
+      for (int r = 0; r < row_tile; ++r)
+        sum[t][r] = warp_reduce_sum<32>(sum[t][r]);
+      if (lane < row_tile)
+        values[t][is_up][lane] =
+            isfinite(sum[t][lane]) ? sum[t][lane] : 0.0f;
+    }
+    __syncthreads();
+    if (!is_up && lane < row_tile && row0 + lane < rows) {
+#pragma unroll
+      for (int t = 0; t < columns; ++t) {
+        if (slots[t] == 0)
+          continue;
+        const float g = values[t][0][lane];
+        const float u = values[t][1][lane];
+        uint32_t bits = slots[t];
+        while (bits) {
+          const int slot = __ffs(static_cast<int>(bits)) - 1;
+          output[((single_request ? token : t) * experts_used + slot) * rows +
+                 row0 + lane] =
+              (g * (1.0f / (1.0f + __expf(-g)))) * u;
+          bits &= bits - 1;
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// Output-row tile of the grouped MoE kernel; GUFO_MOE_ROWS overrides for
+// diagnostics (0 keeps the two-row kernel, 2 or 4 selects the shared-input
+// tile).
+static int MoeGroupRows() {
+  static const int value = [] {
+    const char* env = std::getenv("GUFO_MOE_ROWS");
+    return env != nullptr ? std::atoi(env) : 2;
+  }();
+  return value;
+}
+
 // Group equal experts across the complete request batch. Each distinct token
 // appears once; its mask retains duplicate output slots. Experts shared by
 // 2..8 tokens append a multi-token group, experts one token uses append a
@@ -1168,6 +1570,28 @@ static void launch_moe_grouped(const void* gate, const void* up,
     constexpr int kListRows = 40;
     const int anchors = tokens * experts_used;
     const int32_t* lists = listed ? groups + anchors * (tokens + 1) : nullptr;
+    const int moe_rows = MoeGroupRows();
+    if ((moe_rows == 2 || moe_rows == 4) && tokens > 1) {
+      const auto launch = [&](auto tile) {
+        constexpr int kTile = decltype(tile)::value;
+        const dim3 grid((rows + kTile - 1) / kTile,
+                        listed ? std::min(kListRows, anchors) : anchors);
+        mul_mat_vec_moe_grouped_rows<type, tokens, kTile>
+            <<<grid, 64, 0, stream>>>(gate, up, input, groups, lists, output, k,
+                                      rows, experts_used, input_stride);
+        if constexpr (split) {
+          mul_mat_vec_moe_grouped_rows<type, tokens, kTile, true>
+              <<<grid, 64, 0, stream>>>(gate, up, input, groups,
+                                        lists + anchors + 1, output, k, rows,
+                                        experts_used, input_stride);
+        }
+      };
+      if (moe_rows == 2)
+        launch(std::integral_constant<int, 2>{});
+      else
+        launch(std::integral_constant<int, 4>{});
+      return;
+    }
     const dim3 grid((rows + 1) / 2,
                     listed ? std::min(kListRows, anchors) : anchors);
     mul_mat_vec_moe_grouped<type, tokens><<<grid, 64, 0, stream>>>(
@@ -1189,12 +1613,41 @@ static void launch_moe_grouped(const void* gate, const void* up,
   }
 }
 
+// Rows per wave of the grouped Q8 dense kernels; GUFO_Q8_ROWS overrides
+// for diagnostics (2 or 4; other values keep the one-row-per-wave kernel).
+static int Q8DenseRows() {
+  static const int value = [] {
+    const char* env = std::getenv("GUFO_Q8_ROWS");
+    return env != nullptr ? std::atoi(env) : 4;
+  }();
+  return value;
+}
+
+template <int tokens, int rows_per_warp, bool has_gate>
+static void launch_q8_rows(const void* weights, const void* gate,
+                           const block_q8_1* input, float* output, int k,
+                           int rows, int input_stride, hipStream_t stream) {
+  const int groups = (rows + 2 * rows_per_warp - 1) / (2 * rows_per_warp);
+  mul_mat_vec_q8_rows<rows_per_warp, tokens, has_gate>
+      <<<groups, 64, 0, stream>>>(weights, gate, input, output, k, rows,
+                                   input_stride);
+}
+
 template <int tokens>
 static void launch_q8(const void* weights, const void* gate, const block_q8_1* input,
                       float* output, int k, int rows, int input_stride, hipStream_t stream) {
     if (gate && tokens > 1) {
-        mul_mat_vec_q8<tokens, true, 1, false, true><<<rows, 32, 0, stream>>>(
-            weights, gate, input, output, k, rows, input_stride);
+        const int group = Q8DenseRows();
+        if (group == 2) {
+            launch_q8_rows<tokens, 2, true>(weights, gate, input, output, k,
+                                            rows, input_stride, stream);
+        } else if (group == 4) {
+            launch_q8_rows<tokens, 4, true>(weights, gate, input, output, k,
+                                            rows, input_stride, stream);
+        } else {
+            mul_mat_vec_q8<tokens, true, 1, false, true><<<rows, 32, 0, stream>>>(
+                weights, gate, input, output, k, rows, input_stride);
+        }
     } else if (gate) {
         mul_mat_vec_q8<tokens, true><<<rows, 32, 0, stream>>>(
             weights, gate, input, output, k, rows, input_stride);
@@ -1212,8 +1665,17 @@ static void launch_q8(const void* weights, const void* gate, const block_q8_1* i
         mul_mat_vec_q8_ahead<4><<<rows, 32, 0, stream>>>(weights, input,
                                                          output, k);
     } else if (tokens > 1) {
-        mul_mat_vec_q8<tokens, false, 1, false, true><<<rows, 32, 0, stream>>>(
-            weights, nullptr, input, output, k, rows, input_stride);
+        const int group = Q8DenseRows();
+        if (group == 2) {
+            launch_q8_rows<tokens, 2, false>(weights, nullptr, input, output, k,
+                                             rows, input_stride, stream);
+        } else if (group == 4) {
+            launch_q8_rows<tokens, 4, false>(weights, nullptr, input, output, k,
+                                             rows, input_stride, stream);
+        } else {
+            mul_mat_vec_q8<tokens, false, 1, false, true><<<rows, 32, 0, stream>>>(
+                weights, nullptr, input, output, k, rows, input_stride);
+        }
     } else {
         mul_mat_vec_q8<tokens, false><<<rows, 32, 0, stream>>>(
             weights, nullptr, input, output, k, rows, input_stride);
@@ -1235,7 +1697,7 @@ static void launch_q8_batch(const void* weights, const void* gate,
   }
 }
 
-template<int token_tiles>
+template<int token_tiles, int max_tokens = 16>
 static void launch_q8_matrix(const void* weights, const block_q8_1* input,
                              float* output, int k, int rows, int tokens,
                              int input_stride, hipStream_t stream) {
@@ -1250,7 +1712,7 @@ static void launch_q8_matrix(const void* weights, const block_q8_1* input,
             static_cast<const block_q8_0*>(weights), input, output, k, rows,
             input_stride, tokens);
   else
-    mul_mat_q8_decode_batch<token_tiles, true>
+    mul_mat_q8_decode_batch<token_tiles, true, false, false, max_tokens>
         <<<(rows + 15) / 16, 256, 0, stream>>>(
             static_cast<const block_q8_0*>(weights), input, output, k, rows,
             input_stride, tokens);
@@ -1270,6 +1732,65 @@ int prepare_q8_decode() {
 // weight row once and keeps the routed-expert Q4MoeFragment dot, its
 // accumulation (Accumulate) and the 32-lane reduction per input, so a row's
 // logits do not depend on the batch width.
+template<int rows_per_warp, int ncols_dst>
+__launch_bounds__(64, 1) static __global__
+    void mul_mat_vec_q4k_dense_rows(const void* __restrict__ weights,
+                                    const block_q8_1* __restrict__ input,
+                                    float* __restrict__ output,
+                                    const uint32_t ncols_x,
+                                    const uint32_t nrows_x,
+                                    const uint32_t stride_col_y) {
+  constexpr int qi = QI4_K;
+  constexpr int vdr = VDR_Q4_K_Q8_1_MMVQ;
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  const int wave = threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  const int row0 = (blockIdx.x * 2 + wave) * rows_per_warp;
+  const int blocks_per_row = ncols_x / QK_K;
+  const int kqs = vdr * (lane % (qi / vdr));
+  float sum[rows_per_warp][ncols_dst] = {};
+  for (int kbx = lane / (qi / vdr); kbx < blocks_per_row;
+       kbx += blocks_per_iter) {
+    const int kby = kbx * (QK_K / QK8_1);
+    Q4MoeFragment w[rows_per_warp] = {};
+#pragma unroll
+    for (int r = 0; r < rows_per_warp; ++r) {
+      const int row = min(row0 + r, static_cast<int>(nrows_x) - 1);
+      w[r] = Q4MoeFragment(weights, row * blocks_per_row + kbx, kqs);
+    }
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+      int u[4];
+      float d8[2];
+      w[0].Load(input + j * stride_col_y + kby, kqs, u, d8);
+#pragma unroll
+      for (int r = 0; r < rows_per_warp; ++r)
+        sum[r][j] = w[r].AccumulateLoaded(sum[r][j], u, d8);
+    }
+  }
+  constexpr int shift = 5 - ScatterLevels(ncols_dst);
+#pragma unroll
+  for (int r = 0; r < rows_per_warp; ++r) {
+    const int row = row0 + r;
+    if (row >= static_cast<int>(nrows_x))
+      break;
+    const float value = scatter_reduce_sum(sum[r], lane);
+    const int token = lane >> shift;
+    if ((lane & ((1 << shift) - 1)) == 0 && token < ncols_dst)
+      output[token * nrows_x + row] = value;
+  }
+}
+
+// Rows per wave of the grouped Q4_K dense projection; GUFO_Q4_ROWS overrides
+// for diagnostics (2 or 4).
+static int Q4DenseRows() {
+  static const int value = [] {
+    const char* env = std::getenv("GUFO_Q4_ROWS");
+    return env != nullptr ? std::atoi(env) : 4;
+  }();
+  return value;
+}
+
 template<int ncols_dst>
 __launch_bounds__(32, 1) static __global__
     void mul_mat_vec_q4k_dense(const void* __restrict__ weights,
@@ -1302,10 +1823,33 @@ __launch_bounds__(32, 1) static __global__
   }
 }
 
+template<int tokens, int rows_per_warp>
+static void launch_q4k_rows(const void* weights, const block_q8_1* input,
+                            float* output, int k, int rows,
+                            int input_stride, hipStream_t stream) {
+  const int groups = (rows + 2 * rows_per_warp - 1) / (2 * rows_per_warp);
+  mul_mat_vec_q4k_dense_rows<rows_per_warp, tokens>
+      <<<groups, 64, 0, stream>>>(weights, input, output, k, rows,
+                                  input_stride);
+}
+
 template<int tokens>
 static void launch_q4k(const void* weights, const block_q8_1* input,
                        float* output, int k, int rows, int input_stride,
                        hipStream_t stream) {
+  if constexpr (tokens > 1) {
+    const int group = Q4DenseRows();
+    if (group == 2) {
+      launch_q4k_rows<tokens, 2>(weights, input, output, k, rows, input_stride,
+                                 stream);
+      return;
+    }
+    if (group == 4) {
+      launch_q4k_rows<tokens, 4>(weights, input, output, k, rows, input_stride,
+                                 stream);
+      return;
+    }
+  }
   mul_mat_vec_q4k_dense<tokens><<<rows, 32, 0, stream>>>(
       weights, input, output, k, rows, input_stride);
 }
@@ -2090,6 +2634,14 @@ void mul_mat_vec_q4k_sketch_dispatch(const void* codes, const void* scales,
       weights, input, output, counters, counters + 1, k, rows, margin);
 }
 
+static int Q8MatrixMinTokens() {
+  static const int value = [] {
+    const char* env = std::getenv("GUFO_Q8_MATRIX_MIN");
+    return env != nullptr ? std::atoi(env) : 6;
+  }();
+  return value;
+}
+
 void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
                              const block_q8_1* input, float* output, int k,
                              int rows, int tokens, int input_stride,
@@ -2097,6 +2649,19 @@ void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
   // Every ungated projection of at least 256 rows (k is a multiple of QK8_0)
   // keeps the eight-row vector arithmetic in the integer matrix tiles.
   const bool matrix_shape = rows >= 256 && k % QK8_0 == 0;
+  const int matrix_min = Q8MatrixMinTokens();
+  if (!gate && matrix_shape && tokens >= matrix_min && tokens <= 16) {
+    if (tokens <= 4)
+      launch_q8_matrix<1, 4>(weights, input, output, k, rows, tokens,
+                             input_stride, stream);
+    else if (tokens <= 8)
+      launch_q8_matrix<1, 8>(weights, input, output, k, rows, tokens,
+                             input_stride, stream);
+    else
+      launch_q8_matrix<1, 16>(weights, input, output, k, rows, tokens,
+                              input_stride, stream);
+    return;
+  }
   if (!gate && matrix_shape && tokens > 48 && tokens % 32 == 0) {
     // Independent 32-row tiles retain the cache-invariant arithmetic.
     // Put the tile loop in the grid instead of launching once per tile.
@@ -2177,6 +2742,88 @@ void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
     default:
       GGML_ABORT("invalid vector batch width");
   }
+}
+
+// IQ3_S down projections (K = 512, two weight blocks per row): the generic
+// wave kernel leaves half of its 32 lanes idle because one weight block takes
+// 8 lanes and a row has only two blocks. Pair two output rows on the same
+// wave instead: lanes 0..15 compute row0, lanes 16..31 row1. Each half keeps
+// the original lane mapping, vec_dot arithmetic and reduction order (with the
+// other half zero in the warp tree, offsets 16 then 8..1 are identical to the
+// half-warp offsets 8..1).
+template<ggml_type type, int tokens_per_block>
+__launch_bounds__(tokens_per_block * 32, 1) static __global__
+    void mul_mat_vec_iq3s_down_pairs(const void* __restrict__ weights,
+                                     const block_q8_1* __restrict__ input,
+                                     const int32_t* __restrict__ ids,
+                                     float* __restrict__ dst,
+                                     const uint32_t stride_col_y,
+                                     const uint32_t stride_col_dst,
+                                     const uint32_t stride_row_x,
+                                     const uint32_t stride_channel_x,
+                                     const uint32_t stride_channel_dst,
+                                     const uint32_t nrows_x,
+                                     const uint32_t ncols_dst,
+                                     const uint32_t ids_stride) {
+  constexpr int qk = QK_K;
+  constexpr int qi = ggml_hip_type_traits<type>::qi;
+  constexpr int vdr = get_vdr_mmvq(type);
+  static_assert(qi / vdr == 8, "one 256-value block per 8 lanes");
+  constexpr vec_dot_q_hip_t dot = get_vec_dot_q_hip(type);
+  const int lane = threadIdx.x;
+  const int half = lane >> 4;
+  const int lane16 = lane & 15;
+  const uint32_t token_idx = blockIdx.z * tokens_per_block + threadIdx.y;
+  if (token_idx >= ncols_dst)
+    return;
+  const uint32_t channel_dst = blockIdx.y;
+  const int32_t id_raw = ids[channel_dst + token_idx * ids_stride];
+  const bool invalid_id = id_raw < 0;
+  const uint32_t expert = invalid_id ? 0u : static_cast<uint32_t>(id_raw);
+  const uint32_t row0 = blockIdx.x * 2;
+  const uint32_t row = row0 + half;
+  const uint32_t row_clamped = min(row, nrows_x - 1);
+  const uint32_t block_idx =
+      expert * stride_channel_x + row_clamped * stride_row_x;
+  const int kbx = lane16 / (qi / vdr);  // 0 or 1
+  const int kby = kbx * (qk / QK8_1);
+  const int kqs = vdr * (lane16 % (qi / vdr));
+  float tmp = 0.0f;
+  if (!invalid_id) {
+    const block_q8_1* y = input + token_idx * stride_col_y;
+    tmp = dot(weights, &y[kby], static_cast<int>(block_idx + kbx), kqs);
+  }
+#pragma unroll
+  for (int offset = 8; offset > 0; offset >>= 1)
+    tmp += __shfl_xor(tmp, offset);
+  if (lane16 == 0 && row < nrows_x) {
+    dst[channel_dst * stride_channel_dst +
+        token_idx * stride_col_dst + row] = isfinite(tmp) ? tmp : 0.0f;
+  }
+}
+
+static bool IqDownPairsEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("GUFO_IQ_DOWN_PAIRS");
+    return v == nullptr || std::atoi(v) != 0;
+  }();
+  return on;
+}
+
+template<ggml_type type>
+static void launch_moe_iq_down_pairs(const void* weights,
+                                     const block_q8_1* input,
+                                     const int32_t* ids, float* output,
+                                     int rows, int tokens, int experts_used,
+                                     int input_stride, hipStream_t stream) {
+  constexpr int kBlockTokens = 8;
+  const uint32_t row_stride = 2;   // 512 / QK_K
+  const dim3 grid((rows + 1) / 2, experts_used,
+                  (tokens + kBlockTokens - 1) / kBlockTokens);
+  mul_mat_vec_iq3s_down_pairs<type, kBlockTokens>
+      <<<grid, dim3(32, kBlockTokens), 0, stream>>>(
+          weights, input, ids, output, input_stride, rows * experts_used,
+          row_stride, rows * row_stride, rows, rows, tokens, experts_used);
 }
 
 template<ggml_type type, int rows_per_wave = 2>
@@ -2275,32 +2922,162 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
                                      tokens, experts_used, input_stride, stream);
           break;
         case GGML_TYPE_IQ2_XXS:
+          if (k == 512 && dst_slots == nullptr && IqDownPairsEnabled()) {
+            launch_moe_iq_down_pairs<GGML_TYPE_IQ2_XXS>(weights, input, ids, output,
+                                                    rows, tokens, experts_used,
+                                                    input_stride, stream);
+            break;
+          }
           launch_moe<GGML_TYPE_IQ2_XXS>(weights, input, ids, output, k, rows,
-                                        tokens, experts_used, input_stride,
-                                        stream);
+                                      tokens, experts_used, input_stride,
+                                      stream);
           break;
         case GGML_TYPE_IQ2_XS:
+          if (k == 512 && dst_slots == nullptr && IqDownPairsEnabled()) {
+            launch_moe_iq_down_pairs<GGML_TYPE_IQ2_XS>(weights, input, ids, output,
+                                                    rows, tokens, experts_used,
+                                                    input_stride, stream);
+            break;
+          }
           launch_moe<GGML_TYPE_IQ2_XS>(weights, input, ids, output, k, rows,
-                                       tokens, experts_used, input_stride,
-                                       stream);
+                                      tokens, experts_used, input_stride,
+                                      stream);
           break;
         case GGML_TYPE_IQ2_S:
+          if (k == 512 && dst_slots == nullptr && IqDownPairsEnabled()) {
+            launch_moe_iq_down_pairs<GGML_TYPE_IQ2_S>(weights, input, ids, output,
+                                                    rows, tokens, experts_used,
+                                                    input_stride, stream);
+            break;
+          }
           launch_moe<GGML_TYPE_IQ2_S>(weights, input, ids, output, k, rows,
                                       tokens, experts_used, input_stride,
                                       stream);
           break;
         case GGML_TYPE_IQ3_XXS:
+          if (k == 512 && dst_slots == nullptr && IqDownPairsEnabled()) {
+            launch_moe_iq_down_pairs<GGML_TYPE_IQ3_XXS>(weights, input, ids, output,
+                                                    rows, tokens, experts_used,
+                                                    input_stride, stream);
+            break;
+          }
           launch_moe<GGML_TYPE_IQ3_XXS>(weights, input, ids, output, k, rows,
-                                        tokens, experts_used, input_stride,
-                                        stream);
+                                      tokens, experts_used, input_stride,
+                                      stream);
           break;
         case GGML_TYPE_IQ3_S:
+          if (k == 512 && dst_slots == nullptr && IqDownPairsEnabled()) {
+            launch_moe_iq_down_pairs<GGML_TYPE_IQ3_S>(weights, input, ids, output,
+                                                    rows, tokens, experts_used,
+                                                    input_stride, stream);
+            break;
+          }
           launch_moe<GGML_TYPE_IQ3_S>(weights, input, ids, output, k, rows,
                                       tokens, experts_used, input_stride,
                                       stream);
           break;
         default: GGML_ABORT("unsupported vector weight format");
     }
+}
+
+// One-token IQ3_S gate/up with an output-row tile: all rows in a wave share
+// one decoded Q8_1 input block and the IQ3_S grid decode is hoisted out of
+// the input loop, while each row keeps the routed kernel's dot and reduction.
+template<int row_tile>
+__launch_bounds__(64) static __global__
+    void mul_mat_vec_moe_gated_iq3s_tile(const void* __restrict__ gate,
+                                         const void* __restrict__ up,
+                                         const block_q8_1* __restrict__ input,
+                                         const int32_t* __restrict__ ids,
+                                         float* __restrict__ output,
+                                         const int k, const int rows,
+                                         const int experts_used,
+                                         const int input_stride) {
+  constexpr int qk = QK_K;
+  constexpr int qi = QI3_S;
+  constexpr int vdr = VDR_IQ3_S_Q8_1_MMVQ;
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const bool is_up = tid >= 32;
+  const int row0 = blockIdx.x * row_tile;
+  const int channel_dst = blockIdx.y;
+  const int expert = ids[channel_dst];
+  const int blocks_per_row = k / qk;
+  const int kqs = vdr * (lane % (qi / vdr));
+  const void* weights = is_up ? up : gate;
+  float sum[row_tile] = {};
+  if (expert >= 0) {
+    for (int kb = lane / (qi / vdr); kb < blocks_per_row;
+         kb += blocks_per_iter) {
+      const int kby = kb * (qk / QK8_1);
+      Iq3MoeFragment<GGML_TYPE_IQ3_S> w[row_tile];
+#pragma unroll
+      for (int r = 0; r < row_tile; ++r) {
+        const int row = min(row0 + r, rows - 1);
+        w[r] = Iq3MoeFragment<GGML_TYPE_IQ3_S>(
+            weights, (expert * rows + row) * blocks_per_row + kb, kqs);
+      }
+      const block_q8_1* q = input + kby + kqs / 2;
+      int u[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        u[i] = get_int_b4(q->qs, i);
+      const float d8 = __low2float(q->ds);
+#pragma unroll
+      for (int r = 0; r < row_tile; ++r)
+        sum[r] += w[r].Dot(u, d8);
+    }
+  }
+  __shared__ float values[2][row_tile];
+#pragma unroll
+  for (int r = 0; r < row_tile; ++r) {
+    sum[r] = warp_reduce_sum<32>(sum[r]);
+    if (lane == 0)
+      values[is_up][r] = isfinite(sum[r]) ? sum[r] : 0.0f;
+  }
+  __syncthreads();
+  if (!is_up && lane < row_tile && row0 + lane < rows) {
+    const float g = values[0][lane];
+    const float u = values[1][lane];
+    output[channel_dst * rows + row0 + lane] =
+        (g * (1.0f / (1.0f + __expf(-g)))) * u;
+  }
+}
+
+static int GateTileRows() {
+  static const int value = [] {
+    const char* env = std::getenv("GUFO_GATE_ROWS");
+    return env != nullptr ? std::atoi(env) : 4;
+  }();
+  return value;
+}
+
+static bool launch_moe_gated_iq3s_tile(const void* gate, const void* up,
+                                       const block_q8_1* input,
+                                       const int32_t* ids, float* output,
+                                       int k, int rows, int experts_used,
+                                       int input_stride, hipStream_t stream) {
+  const auto launch = [&](auto tile) {
+    constexpr int kTile = decltype(tile)::value;
+    const dim3 grid((rows + kTile - 1) / kTile, experts_used);
+    mul_mat_vec_moe_gated_iq3s_tile<kTile><<<grid, 64, 0, stream>>>(
+        gate, up, input, ids, output, k, rows, experts_used, input_stride);
+  };
+  const int tile = GateTileRows();
+  if (tile == 2) {
+    launch(std::integral_constant<int, 2>{});
+    return true;
+  }
+  if (tile == 4) {
+    launch(std::integral_constant<int, 4>{});
+    return true;
+  }
+  if (tile == 8) {
+    launch(std::integral_constant<int, 8>{});
+    return true;
+  }
+  return false;
 }
 
 template<ggml_type type>
@@ -2446,6 +3223,10 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
                                               stream, down_q8);
       break;
     case GGML_TYPE_IQ3_S:
+      if (down_q8.y == nullptr &&
+          launch_moe_gated_iq3s_tile(gate, up, input, ids, output, k, rows,
+                                     experts_used, input_stride, stream))
+        break;
       launch_moe_gated_one<GGML_TYPE_IQ3_S>(gate, up, input, ids, output, k,
                                             rows, input_stride, experts_used,
                                             stream, down_q8);

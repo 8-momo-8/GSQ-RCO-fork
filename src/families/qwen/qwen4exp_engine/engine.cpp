@@ -2282,10 +2282,16 @@ bool Session::PrepareDecode(const DecodeRequest& request,
                   (gpu_greedy || (sampled && sampler.config().seed < 0 &&
                                   rocm::Executor::CanCompactWideVerification(
                                       sampler, exec.max_copy_rows())));
+  // Wide copy verification (ForwardWide) reads the wide GEMM route, whose
+  // logits can differ at verification-width boundaries. Keep copied chains
+  // within the ordinary verification width so adaptive width choices cannot
+  // change deterministic outputs.
+  const std::size_t copy_cap =
+      std::min<std::size_t>(exec.max_copy_rows(), exec.max_speculative());
   const std::size_t wide_rows =
       pending->wide
           ? std::min<std::size_t>(
-                {max_tokens, room, exec.max_copy_rows(),
+                {max_tokens, room, copy_cap,
                  std::max<std::size_t>(copy_rows_, exec.max_speculative())})
           : 0;
   if (wide_rows > pending->lookup_cap)
