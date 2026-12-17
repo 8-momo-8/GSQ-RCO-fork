@@ -4,9 +4,10 @@ Downstream fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) optimized f
 
 ## Quick start
 
-**Model files:** <https://huggingface.co/8-momo-8/chameleon>  
-**Engine branch:** `gsq-rco-iq3` (tag `v0.42.0-gsq-rco.5`; engine commit `9695d6e5`)  
-**Latest results:** [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md)
+- **Recommended model:** [Qwen4-35B-A3B-Plato-v5-Heretic-Uncensored-GGUF](https://huggingface.co/smoothovalrock/Qwen4-35B-A3B-Plato-v5-Heretic-Uncensored-GGUF) — **UD-Q4_K_M** (both shards) + `mmproj-BF16.gguf`
+- **Alternate model:** [Chameleon GSQ](https://huggingface.co/8-momo-8/chameleon)
+- **Engine branch:** `gsq-rco-iq3` (tag `v0.42.0-gsq-rco.6`; engine commit `b45be14d`)
+- **Latest results:** [release update below](#latest-release-update-v0420-gsq-rco6-2026-12-17) · [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md)
 
 ### Build from source
 
@@ -39,18 +40,18 @@ cd GSQ-RCO-fork/build/npu-port
 export GUFO_NPU_DIR=$PWD/../tools/npu
 
 ./gufo serve llm \
-  -m chameleon-gsq.gguf \
-  --mmproj mmproj-Qwen4-35B-A3B-BF16.gguf \
+  -m /path/to/Qwen4-35B-A3B-Plato-v5-Heretic-UD-Q4_K_M-00001-of-00002.gguf \
+  --mmproj /path/to/mmproj-BF16.gguf \
   --speculative dflash2 \
-  --dflash-model dflash2-q4_0-sel4.pack \
+  --dflash-model /path/to/dymoo-attn-Q4_K_M.gguf \
   --reasoning-effort xhigh \
   --cache-disk ./cache \
   --cache-disk-bytes 100000000000 \
   -j 4 -i 127.0.0.1 -p 8089 \
-  --served-model-name CHAM-GSQ
+  --served-model-name PLATO-Q4
 ```
 
-Download model files from the HF repo link above. UD-Q4 variant: swap `-m` to `chameleon-ud-Q4.gguf`, `--mmproj` to `mmproj-F16.gguf`, and `--served-model-name` to `CHAM-UD`.
+Download the two Plato-v5-Heretic UD-Q4_K_M shards and `mmproj-BF16.gguf` from the recommended model link above. Pass shard `00001` to `-m` and keep both shards in the same directory. `dymoo-attn-Q4_K_M.gguf` was the best measured drafter on Plato; `RadixArk/Qwen4-35B-A3B-Dflash2` is an alternative. To serve Chameleon GSQ instead, download from the alternate model link and use `-m chameleon-gsq.gguf --mmproj mmproj-Qwen4-35B-A3B-BF16.gguf --dflash-model dflash2-q4_0-sel4.pack --served-model-name CHAM-GSQ`.
 
 ### Test system (2026-12-17)
 
@@ -58,9 +59,41 @@ Download model files from the HF repo link above. UD-Q4 variant: swap `-m` to `c
 - **Kernel:** Linux 7.3.8-1-cachyos (PREEMPT_DYNAMIC, built with clang/LLD 23.1.5); in-tree `amdgpu` and `amdxdna` drivers
 - **ROCm:** 10.2.0, HIP 7.17.0
 - **Compiler:** system GCC 16.2.1 (host) + clang 23.1.5 (HIP) for this build; ROCm AMD clang 24.0.0 also installed
-- **Gufo:** RelWithDebInfo, `gfx1151` + NPU on (`build/npu-port`), commit `9695d6e5`, Extension API 0.3.106
+- **Gufo:** RelWithDebInfo, `gfx1151` + NPU on (`build/npu-port`), commit `b45be14d`, Extension API 0.3.106
 
-## Latest release update (v0.42.0-gsq-rco.5, 2026-12-17)
+## Latest release update (v0.42.0-gsq-rco.6, 2026-12-17)
+
+Engine code at `b45be14d`. Recommended model: **Plato-v5-Heretic UD-Q4_K_M** with the DFlash2 `dymoo-attn-Q4_K_M` drafter. Measurements below use temp 0 on Strix Halo; NPU runs set `GUFO_NPU_DIR`.
+
+### Performance
+
+| Measurement | Prefill | Decode |
+|---|---:|---:|
+| Plato UD-Q4_K_M pp8192, default NPU two-bank | **4,040 ± 7 t/s** | — |
+| Swift UD-Q4_K_XL pp8192, default NPU two-bank | **4,131 ± 6 t/s** | — |
+| Plato UD-Q4_K_M pp8192, GPU-only | 3,779 ± 3 t/s | — |
+| Plato DFlash2 @32K depth (`dymoo_q4`) | — | **208.6–220.5 t/s** |
+| Plato DFlash2 11-prompt corpus mean (`dymoo_q4`) | — | **134.4 t/s** (61.5% acceptance) |
+| Plato single-stream AR | — | ~60 t/s |
+
+- **qwen4exp:** stream staged NPU attention Q/gate/K/V rows directly into `PrepareAttentionStreams` and GDN Z rows directly into `GdnPrefillKernel`, avoiding the F32 decode/re-read round trip. Both paths are bit-identical to the decoded path.
+- **qwen4exp:** add native IQ4_XS routed-expert prefill (`Format<23>` F16 WMMA) for Plato UD-Q4_K_M layers 0–7.
+- **qwen4exp:** enable two-bank prefill by default whenever the NPU is configured (UD and GSQ builds); `GUFO_TWO_BANK=0` opts out.
+- **qwen4exp:** keep the adaptive DFlash2 width policy; the width sweep measured adaptive 111.1 t/s against fixed widths 3–7 at 81.2–95.7 t/s.
+
+### Bug fixes
+
+- **qwen4exp:** make the non-Yarn RoPE paths use the same explicit FMA rounding as `PrepareAttention` in `RopeKernel`, the fused indexer and pooled block keys. Fixes a 1-ulp path mismatch caught by `attention_ops_test`.
+- **qwen4exp:** fuse the Q4_K split multi-token gate/up accumulation into the same two FMA scale steps as `AccumulateLoaded`, so a row's result no longer depends on batch width or group split. Fixes `routed_wmma_ops_test`.
+
+### Tests and quality
+
+- Added bit-identical operator tests for `PrepareAttentionStreams` and streamed GDN Z rows; attention, GDN, routed WMMA, select and DFlash2 operator tests pass.
+- `--validate-prefill 8192` against sequential GPU: Plato `scalar_winner_rank=1`, rmse 0.278, cosine 0.9979; Swift `scalar_winner_rank=1`, rmse 0.246, cosine 0.9981.
+- Greedy output hashes match across GPU, NPU two-bank, AR, MTP and DFlash2 on tested p2048/p8192 prompts for both Plato and Swift.
+- Existing Chameleon results in the sections below are retained as historical measurements from earlier releases.
+
+## Previous release update (v0.42.0-gsq-rco.5, 2026-12-17)
 
 Engine code at `9695d6e5`. The 2026-12-15 tables below are retained as historical results from the `.4` build.
 
@@ -147,18 +180,18 @@ make -C build/npu-port gufo -j16
 
 ## Known limitations
 
-- Two-bank prefill rounding can flip near-tie greedy tokens vs GPU-only path on `>= 8192`-token prompts in GSQ IQ builds. `4096–8191`-token prompts stay on the GPU path; UD builds default two-bank off (bit-identical to GPU-only).
+- Two-bank prefill uses the NPU's block-float activations and can differ slightly from GPU-only logits (validated at 8192 tokens: rank 1, rmse 0.28 Plato / 0.25 Swift; greedy hashes matched on tested prompts). Set `GUFO_TWO_BANK=0` for strict GPU-path parity at lower prefill speed.
 - Cold n-gram table reads are random 4 KiB I/O; without page-cache warmth, prefill is limited by the table's ~10k IOPS storage floor. Do not expect 3.3k+ on an uncached 41 GB table without warming or allowing residency.
 - Short-prompt serve prefill (1.5–2.5k t/s medians) is overhead-bound; headline rates apply to 2k–32k prompts.
 - At xhigh effort some hard items loop in reasoning to token cap with no code. Mitigation: finite caps (8k low / 32k xhigh), keep temperature 0.
 
 ## Release
 
-Branch `gsq-rco-iq3`, latest tag `v0.42.0-gsq-rco.5` (engine code `9695d6e5`).
+Branch `gsq-rco-iq3`, latest tag `v0.42.0-gsq-rco.6` (engine code `b45be14d`).
 
-Since `.4` this release includes an upstream sync, loop-guard/parity fixes, exact grouped decode kernels, DFlash2 deep-context tuning and quality-safe widths, stacked dense Q4_K/IQ4_XS decode with an IQ3_S prefill LUT/realign fast path, and the IQ NPU staging threshold fix. Earlier `.1`–`.4` tags changed documentation only after `.1`.
+Since `.5` this release adds streamed NPU attention and GDN Z outputs, native IQ4_XS prefill, default two-bank prefill for UD builds, RoPE rounding consistency, batch-invariant Q4_K split MoE accumulation, and bit-identical operator tests for the new streams. It recommends Plato-v5-Heretic UD-Q4_K_M and reaches 4,040 tok/s prefill (Plato) / 4,131 tok/s (Swift) and 208.6–220.5 tok/s at 32K depth on Plato. Earlier `.1`–`.5` tags retained their previous documentation and engine changes.
 
 ```sh
 git push origin gsq-rco-iq3
-git tag v0.42.0-gsq-rco.5 && git push origin v0.42.0-gsq-rco.5
+git tag v0.42.0-gsq-rco.6 && git push origin v0.42.0-gsq-rco.6
 ```
