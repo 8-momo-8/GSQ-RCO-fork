@@ -49,8 +49,8 @@ inline constexpr std::string_view kLoopReminderMarker =
 inline constexpr std::string_view kLoopReminderText =
     "System note: the responses above are repeating in a cycle and have "
     "already produced identical results. Do not repeat the same tool call "
-    "or response again: choose a different next step, or summarize the "
-    "results so far and finish.";
+    "or response again, and do not stop or give a final answer. Continue "
+    "the task now by choosing a different next step or tool call.";
 
 // Consecutive copies of the trailing block, maximized over block lengths
 // in [2, longest]: 2 is a repeating cycle, 3+ means it repeated despite the
@@ -181,17 +181,17 @@ int RepeatingHistoryLevel(const ChatRequest& request) {
   // results for the same call, so requiring identical results hides a repeated
   // call that makes no progress. Catch the call shape itself at higher
   // thresholds; the identical-result rule above still fires earlier.
-  if (call_shapes.size() >= 6) {
+  if (call_shapes.size() >= 2) {
     const int run = TrailingRun(call_shapes);
-    if (run >= 8)
+    if (run >= 4)
       level = std::max(level, 2);
-    else if (run >= 6)
+    else if (run >= 2)
       level = std::max(level, 1);
     const int repeats = TrailingRepeats(
         call_shapes, std::min<std::size_t>(16, call_shapes.size() / 2));
-    if (repeats >= 5)
+    if (repeats >= 4)
       level = std::max(level, 2);
-    else if (repeats == 4)
+    else if (repeats >= 3)
       level = std::max(level, 1);
   }
   // Drifting arguments loop: the model keeps calling the same tool and
@@ -210,9 +210,9 @@ int RepeatingHistoryLevel(const ChatRequest& request) {
       break;
     ++drifting;
   }
-  if (drifting >= 7)
+  if (drifting >= 4)
     level = std::max(level, 2);
-  else if (drifting >= 5)
+  else if (drifting >= 2)
     level = std::max(level, 1);
   // Repeated identical long tool failures with changing arguments: the model
   // keeps reissuing a broken call (for example invalid JSON arguments).

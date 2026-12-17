@@ -1814,8 +1814,7 @@ void TestProviderToolDialectSelection() {
                     "reasoning setting");
   }
   {
-    // The same call five times with a different result each time is
-    // progress (polling), not a loop.
+    // A short retry with a changed result (polling) is not yet a loop.
     ChatRequest request;
     request.messages.emplace_back(gufo::tokenization::ChatRole::kUser, "go");
     request.tool_choice = ChatRequest::ToolChoice::kAuto;
@@ -1823,7 +1822,7 @@ void TestProviderToolDialectSelection() {
         {.name = "record",
          .parameters_json =
              R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})"}};
-    for (int attempt = 0; attempt < 5; ++attempt) {
+    for (int attempt = 0; attempt < 1; ++attempt) {
       auto& assistant = request.messages.emplace_back(
           gufo::tokenization::ChatRole::kAssistant, "");
       assistant.tool_calls.push_back(
@@ -1842,9 +1841,9 @@ void TestProviderToolDialectSelection() {
     Expect(constrained && sampling.constraint &&
                constrained->messages.size() == request.messages.size() &&
                accepts(*sampling.constraint->grammar, call),
-           "the same call with different results is not a loop");
+           "a single call is not a loop");
   }
-  for (const int passes : {5, 6, 8}) {
+  for (const int passes : {1, 2, 4}) {
     // A nondeterministic tool (web search) returns slightly different results
     // for the same call. Its repeated call shape still counts as a loop at the
     // higher thresholds, so the reminder/ban breaks it.
@@ -1871,20 +1870,19 @@ void TestProviderToolDialectSelection() {
     std::optional<Constraint::ToolFormat> format;
     const auto constrained =
         gufo::server::ConstrainChatRequest(request, runner, &sampling, &format);
-    const bool reminded = passes == 6;
-    const bool banned = passes == 8;
+    const bool reminded = passes == 2;
+    const bool banned = passes == 4;
     Expect(constrained && sampling.constraint &&
                (accepts(*sampling.constraint->grammar, call) != banned) &&
                constrained->messages.size() ==
                    request.messages.size() + (reminded ? 1 : 0) &&
                constrained->reasoning.enabled.value_or(false) == banned,
-           passes == 5
-               ? "few repeated calls with changing results are not a loop"
-           : passes == 6
-               ? "six repeated calls with changing results add a reminder"
-               : "eight repeated calls with changing results ban calls");
+           passes == 1 ? "one repeated call with a changed result is not a loop"
+           : passes == 2
+               ? "two repeated calls with changing results add a reminder"
+               : "four repeated calls with changing results ban calls");
   }
-  for (const int passes : {5, 6, 8}) {
+  for (const int passes : {2, 3, 5}) {
     // Growing-argument loop: the same tool call extends its query by a word
     // or character each turn without progress.
     ChatRequest request;
@@ -1912,16 +1910,16 @@ void TestProviderToolDialectSelection() {
     std::optional<Constraint::ToolFormat> format;
     const auto constrained =
         gufo::server::ConstrainChatRequest(request, runner, &sampling, &format);
-    const bool reminded = passes == 6;
-    const bool banned = passes == 8;
+    const bool reminded = passes == 3;
+    const bool banned = passes == 5;
     Expect(constrained && sampling.constraint &&
                constrained->messages.size() ==
                    request.messages.size() + (reminded ? 1 : 0) &&
                constrained->reasoning.enabled.value_or(false) == banned &&
                (accepts(*sampling.constraint->grammar, call) != banned),
-           passes == 5   ? "short growing-argument calls stay allowed"
-           : passes == 6 ? "six growing-argument calls add a reminder"
-                         : "eight growing-argument calls ban calls");
+           passes == 2   ? "short growing-argument calls stay allowed"
+           : passes == 3 ? "three growing-argument calls add a reminder"
+                         : "five growing-argument calls ban calls");
   }
   {
     // Distinct arguments sharing a long prefix are progress, not a loop.
