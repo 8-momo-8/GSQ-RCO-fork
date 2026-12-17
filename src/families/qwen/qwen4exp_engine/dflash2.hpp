@@ -43,7 +43,7 @@ namespace gufo::models::qwen4exp {
 class Dflash2 {
 public:
   static constexpr int kLayers = 5, kMaxDraft = 7, kBlock = 8, kMaxSessions = 8,
-                       kTopK = 16;
+                       kTopK = 16, kMaxTopK = 32;
   /// Context positions a block row attends to (the trained window).
   static constexpr std::size_t kWindow = 2048;
   /// Ring rows per layer: the window plus the widest commit (a wide copy's
@@ -131,7 +131,8 @@ public:
   /// A proposal request: up to `n` (<= kMaxDraft) drafts after `anchor`,
   /// the token at position `pos` (== st->valid). Greedy: the selector's
   /// argmax path; `sampled`: each draft is drawn from the selector's
-  /// distribution over the 16 candidates (temperature, top-p, min-p) with
+  /// distribution over the top_k candidates (16 or 32; temperature, top-p,
+  /// min-p) with
   /// the uniforms `u`, and the exact proposal (candidate ids and 2^24-unit
   /// masses, summing to 2^24) comes back for rejection sampling. `subset`:
   /// the candidates come from the draft vocabulary (Target::prefix and the
@@ -156,12 +157,14 @@ public:
     /// Independent uniforms for a draft the grammar refuses
     /// (FitDflash2Block).
     std::array<float, kMaxDraft> redraw{};
+    /// The drafter's selector width (kTopK or kMaxTopK); filled by Propose.
+    int top_k = kTopK;
     // out
     std::array<std::int32_t, kMaxDraft> tokens{};
     std::array<float, kMaxDraft> confidence{};
     std::array<float, kMaxDraft> top{};
-    std::array<std::array<std::int32_t, kTopK>, kMaxDraft> ids{};
-    std::array<std::array<std::uint32_t, kTopK>, kMaxDraft> mass{};
+    std::array<std::array<std::int32_t, kMaxTopK>, kMaxDraft> ids{};
+    std::array<std::array<std::uint32_t, kMaxTopK>, kMaxDraft> mass{};
   };
 
   ~Dflash2();
@@ -184,6 +187,8 @@ public:
     return target_layers_;
   }
   [[nodiscard]] Feature feature() const noexcept { return feature_; }
+  /// The selector's width: 16 (RadixArk/incoai) or 32 (dymoo).
+  [[nodiscard]] int TopK() const noexcept { return top_k_; }
   /// The drafter's width (the target's hidden size), its features per
   /// committed row (F16) and a cached window's row and total bytes.
   [[nodiscard]] std::size_t Width() const noexcept { return width_; }
@@ -239,6 +244,7 @@ private:
   std::unique_ptr<Impl> impl_;
   std::size_t weight_bytes_ = 0;
   std::size_t width_ = 0;
+  int top_k_ = kTopK;
   Feature feature_ = Feature::kStreamMean;
   std::array<std::uint32_t, 5> target_layers_{};
   /// The K/V rows of encoded context rows `c16` (F16 [n][Width()]) at

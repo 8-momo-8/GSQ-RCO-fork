@@ -1011,8 +1011,7 @@ private:
            bool speculative, std::string* error_msg,
            bool embeddings_ready = false,
            std::span<PrefillCheckpoint* const> checkpoints = {},
-           bool projected = false,
-           std::uint32_t token_offset = 0) const;
+           bool projected = false, std::uint32_t token_offset = 0) const;
   /// The LinearAttention stage (stages_); DefaultLinearAttention is its
   /// GGUF default.
   bool LinearAttention(const DeviceLayer& l, Session::LinearState& s,
@@ -1773,6 +1772,19 @@ private:
   /// convolution already ran from the NPU streams; DefaultLinearAttention
   /// consumes it (projections_ready passes only) and clears it.
   mutable bool proj_convolved_{false};
+  /// Set by ForwardBody's prepared attention path when it hands the staged
+  /// Q/gate/K/V streams straight to PrepareAttentionStreams; consumed and
+  /// cleared by DefaultAttention.
+  mutable const std::uint8_t* const* prepared_attn_streams_{nullptr};
+  mutable std::uint32_t prepared_attn_stream_stride_{0};
+  mutable std::uint32_t prepared_attn_stream_tokens_{0};
+  /// Set by ForwardBody's prepared linear path when GatedDeltaNet reads the
+  /// Z rows straight from the staged streams; consumed and cleared by
+  /// DefaultLinearAttention.
+  mutable const std::uint8_t* const* prepared_z_streams_{nullptr};
+  mutable std::uint32_t prepared_z_stream_stride_{0};
+  mutable std::uint32_t prepared_z_stream_tokens_{0};
+  mutable std::uint32_t prepared_z_stream_col0_{0};
   /// NPU GEMM operand buffers (single-bank v1): per group one A (hi), one
   /// A_lo (residual) and kNpuSlicesMax C buffers. Empty when the NPU is off.
   /// Allocated lazily after the NPU is opened (it is opened on the first

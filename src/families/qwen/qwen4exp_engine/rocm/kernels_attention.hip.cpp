@@ -184,15 +184,10 @@ __global__ void RopeKernel(float* x, std::uint32_t heads, std::uint32_t d,
       YarnScale(s, c, yarn);
     const float a = v[i];
     const float b = v[i + half];
-    if constexpr (kYarn) {
-      // Explicit rounding, as in PrepareAttention and the GEMM epilogue:
-      // fast-math may otherwise contract a * s + b * c either way round.
-      v[i] = __fmaf_rn(a, c, -__fmul_rn(b, s));
-      v[i + half] = __fmaf_rn(a, s, __fmul_rn(b, c));
-    } else {
-      v[i] = a * c - b * s;
-      v[i + half] = a * s + b * c;
-    }
+    // Explicit rounding, as in PrepareAttention and the GEMM epilogue:
+    // fast-math may otherwise contract a * s + b * c either way round.
+    v[i] = __fmaf_rn(a, c, -__fmul_rn(b, s));
+    v[i + half] = __fmaf_rn(a, s, __fmul_rn(b, c));
   }
 }
 
@@ -282,7 +277,8 @@ __global__ void PoolBlocksKernel(
       YarnScale(s, c, yarn);
     const float a = v[p];
     const float bb = v[p + half];
-    outv = i < half ? a * c - bb * s : a * s + bb * c;
+    outv = i < half ? __fmaf_rn(a, c, -__fmul_rn(bb, s))
+                    : __fmaf_rn(a, s, __fmul_rn(bb, c));
   }
   if (i < dim) {
     blocks[static_cast<std::size_t>(b) * dim + i] = __float2half_rn(outv);
@@ -2383,6 +2379,141 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   }
 }
 
+__device__ __forceinline__ float NpuAttnStreamValue(const std::uint8_t* stream,
+                                                    std::uint32_t tl,
+                                                    std::uint32_t cc) {
+  constexpr std::uint32_t kTileRowsC = 512;
+  constexpr std::uint32_t kTileN = 128;
+  constexpr std::uint32_t kGroupsPerTile = kTileRowsC * kTileN / 8;
+  constexpr std::uint32_t kTilesN = 1024 / kTileN;
+  const std::uint32_t tile_row = tl / kTileRowsC;
+  const std::uint32_t r = tl % kTileRowsC;
+  const std::uint32_t tile_col = cc / kTileN;
+  const std::uint32_t c = cc % kTileN;
+  const std::uint32_t rib = r & 7;
+  const std::uint32_t br = (r >> 3) & 1;
+  const std::uint32_t sr = r >> 4;
+  const std::uint32_t bc = (c >> 3) & 1;
+  const std::uint32_t sc = c >> 4;
+  const std::uint32_t gi = rib | (bc << 3) | (br << 4) | (sc << 5) | (sr << 8);
+  const std::uint8_t* p =
+      stream +
+      (std::size_t{tile_row * kTilesN + tile_col} * kGroupsPerTile + gi) * 9;
+  return static_cast<float>(static_cast<std::int8_t>(p[1 + (c & 7)])) *
+         (ldexpf(1.0F, static_cast<int>(p[0]) - 127) / 64.0F);
+}
+
+template<bool kYarn>
+__global__ void PrepareAttentionStreamsKernel(
+    const std::uint8_t* const* __restrict__ streams,
+    std::uint32_t stream_stride, std::uint32_t stream_tokens,
+    const float* __restrict__ q_gamma, const float* __restrict__ k_gamma,
+    float* __restrict__ q, float* __restrict__ gate,
+    __half* __restrict__ k_cache, __half* __restrict__ v_cache,
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
+    std::uint32_t rotary, const std::uint32_t* start_pos, float theta,
+    float eps, const qwen::vision::DeviceRope* rope,
+    [[maybe_unused]] YarnRope yarn) {
+  constexpr std::uint32_t kHeadsPerBlock = 4;
+  __shared__ float partial[kHeadsPerBlock][8];
+  __shared__ float norm[kHeadsPerBlock][256];
+  const std::uint32_t t = blockIdx.x, first = blockIdx.y * kHeadsPerBlock,
+                      tid = threadIdx.x;
+  const std::uint32_t pos = *start_pos + t;
+  const std::uint32_t lane = tid % 32, wave = tid / 32;
+  const std::uint32_t live = min(kHeadsPerBlock, heads + kv_heads - first);
+  const std::size_t width = std::size_t(heads) * d,
+                    kv_width = std::size_t(kv_heads) * d;
+  const std::uint8_t* const* row_streams =
+      streams + std::size_t(t / stream_tokens) * stream_stride;
+  const std::uint32_t tl = t % stream_tokens;
+  const auto packed_at = [&](std::uint32_t col) {
+    return NpuAttnStreamValue(row_streams[col >> 10], tl, col & 1023u);
+  };
+  float values[kHeadsPerBlock];
+#pragma unroll
+  for (std::uint32_t j = 0; j < kHeadsPerBlock; ++j) {
+    const std::uint32_t h = first + j;
+    const bool query = h < heads;
+    const std::uint32_t head = query ? h : h - heads;
+    const std::uint32_t col =
+        query ? head * 2 * d + tid : 2 * std::uint32_t(width) + head * d + tid;
+    values[j] = j < live && tid < d ? packed_at(col) : 0.0f;
+    float ss = values[j] * values[j];
+    // Match the separate RMS kernel's rounded square before its reduction.
+    asm volatile("" : "+v"(ss));
+    ss = WaveSum(ss);
+    if (lane == 0)
+      partial[j][wave] = ss;
+  }
+  __syncthreads();
+#pragma unroll
+  for (std::uint32_t j = 0; j < kHeadsPerBlock; ++j) {
+    if (j >= live)
+      continue;
+    const std::uint32_t h = first + j;
+    const bool query = h < heads;
+    const std::uint32_t head = query ? h : h - heads;
+    float total = 0.0f;
+    for (int w = 0; w < static_cast<int>(blockDim.x / warpSize); ++w)
+      total += partial[j][w];
+    const float scale = rsqrtf(total / static_cast<float>(d) + eps);
+    const float* gamma = query ? q_gamma : k_gamma;
+    if (tid < d) {
+      norm[j][tid] = values[j] * scale * (gamma != nullptr ? gamma[tid] : 1.0f);
+      if (query)
+        gate[std::size_t(t) * width + head * d + tid] =
+            packed_at(head * 2 * d + d + tid);
+      else
+        v_cache[std::size_t(pos) * kv_width + head * d + tid] =
+            __float2half(packed_at(2 * std::uint32_t(width) +
+                                   std::uint32_t(kv_width) + head * d + tid));
+    }
+  }
+  __syncthreads();
+  const std::uint32_t half = rotary / 2;
+  float sine = 0.0f, cosine = 0.0f;
+  if (tid < half) {
+    float freq = powf(
+        theta, -2.0f * static_cast<float>(tid) / static_cast<float>(rotary));
+    if constexpr (kYarn)
+      freq = YarnFrequency(freq, tid, yarn);
+    qwen::vision::RopeSinCos(qwen::vision::RopePosition(rope, pos, tid) * freq,
+                             &sine, &cosine);
+    if constexpr (kYarn)
+      YarnScale(sine, cosine, yarn);
+  }
+#pragma unroll
+  for (std::uint32_t j = 0; j < kHeadsPerBlock; ++j) {
+    if (j >= live)
+      continue;
+    const std::uint32_t h = first + j;
+    const bool query = h < heads;
+    const std::uint32_t head = query ? h : h - heads;
+    if (tid < half) {
+      const float a = norm[j][tid], b = norm[j][tid + half];
+      const float lo = __fmaf_rn(a, cosine, -__fmul_rn(b, sine)),
+                  hi = __fmaf_rn(a, sine, __fmul_rn(b, cosine));
+      if (query) {
+        q[std::size_t(t) * width + head * d + tid] = lo;
+        q[std::size_t(t) * width + head * d + tid + half] = hi;
+      } else {
+        k_cache[std::size_t(pos) * kv_width + head * d + tid] =
+            __float2half(lo);
+        k_cache[std::size_t(pos) * kv_width + head * d + tid + half] =
+            __float2half(hi);
+      }
+    }
+    if (tid >= rotary && tid < d) {
+      if (query)
+        q[std::size_t(t) * width + head * d + tid] = norm[j][tid];
+      else
+        k_cache[std::size_t(pos) * kv_width + head * d + tid] =
+            __float2half(norm[j][tid]);
+    }
+  }
+}
+
 }  // namespace
 
 void UnpackQGate(const float* qg, std::uint32_t qg_stride, float* q,
@@ -2440,6 +2571,39 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
                          AttentionBatchTable{});
     }
   }
+  return true;
+}
+
+bool PrepareAttentionStreams(
+    const std::uint8_t* const* streams, std::uint32_t stream_stride,
+    std::uint32_t stream_tokens, std::uint32_t stride, const float* q_gamma,
+    const float* k_gamma, float* q, float* gate, __half* k_cache,
+    __half* v_cache, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t kv_heads, std::uint32_t d, std::uint32_t rotary_dim,
+    const std::uint32_t* start_pos, float theta, float eps, hipStream_t stream,
+    const qwen::vision::DeviceRope* rope, const YarnRope& yarn) {
+  if (streams == nullptr || stream_stride == 0 || stream_tokens == 0 ||
+      d == 0 || d > 256 || rotary_dim == 0 || rotary_dim > d ||
+      rotary_dim % 2 != 0 || kv_heads == 0 ||
+      stride < static_cast<std::size_t>(2) * (heads + kv_heads) * d ||
+      (stride + 1023) / 1024 > stream_stride) {
+    return false;
+  }
+  if (n_tokens == 0)
+    return true;
+  const dim3 grid(n_tokens, (heads + kv_heads + 3) / 4);
+  if (yarn.enabled != 0)
+    hipLaunchKernelGGL((PrepareAttentionStreamsKernel<true>), grid,
+                       dim3(kThreads), 0, stream, streams, stream_stride,
+                       stream_tokens, q_gamma, k_gamma, q, gate, k_cache,
+                       v_cache, heads, kv_heads, d, rotary_dim, start_pos,
+                       theta, eps, rope, yarn);
+  else
+    hipLaunchKernelGGL((PrepareAttentionStreamsKernel<false>), grid,
+                       dim3(kThreads), 0, stream, streams, stream_stride,
+                       stream_tokens, q_gamma, k_gamma, q, gate, k_cache,
+                       v_cache, heads, kv_heads, d, rotary_dim, start_pos,
+                       theta, eps, rope, yarn);
   return true;
 }
 

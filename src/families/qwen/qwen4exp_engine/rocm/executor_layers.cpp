@@ -63,8 +63,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
   // Dense Q4_K / IQ4_XS rows: the native copy carries 4.5 bits per weight
   // against the Q8_0 copy's 8.5, and its own GEMV decodes it.
   const bool native_rows =
-      w.native != nullptr && !MatrixRows(q.n) &&
-      w.cols == q.k &&
+      w.native != nullptr && !MatrixRows(q.n) && w.cols == q.k &&
       (w.native_type == GgmlType::kQ4_K || w.native_type == GgmlType::kIQ4_XS);
   if (native_rows && q.data != nullptr) {
     return DenseNative(w, q.data, out, q.n, error_msg);
@@ -126,12 +125,11 @@ bool Executor::GatedDense(const DeviceLayer& l, const float* x, float* out,
     // >=4096-token prefill chunk has already opened the device.
     NpuGemm* npu = model_ != nullptr ? model_->npu() : nullptr;
     NpuGroupPlan shexp_plan;
-    if (down != nullptr && npu != nullptr &&
-        npu->Healthy() && !npu_a_.empty() && l.npu_shexp.size() == 2 &&
-        MatrixRows(n_tokens) && n_tokens >= 1024 &&
-        n_tokens <= options_.max_batch && up.cols == npu->k() &&
-        up.cols <= model_->max_half_cols() && up.rows <= npu->n() &&
-        gate.cols == up.cols && gate.rows == up.rows &&
+    if (down != nullptr && npu != nullptr && npu->Healthy() &&
+        !npu_a_.empty() && l.npu_shexp.size() == 2 && MatrixRows(n_tokens) &&
+        n_tokens >= 1024 && n_tokens <= options_.max_batch &&
+        up.cols == npu->k() && up.cols <= model_->max_half_cols() &&
+        up.rows <= npu->n() && gate.cols == up.cols && gate.rows == up.rows &&
         DenseF16Route(*down, n_tokens) &&
         PlanNpuGroups(*model_, *npu, n_tokens, scratch_rows_, npu_a_.size(),
                       &shexp_plan)) {
@@ -153,10 +151,9 @@ bool Executor::GatedDense(const DeviceLayer& l, const float* x, float* out,
         if (submitted) {
           NpuEncodeActivations(src, up.cols, run, npu->k(), 0, npu->k(),
                                npu->Device(npu_a_lo_[g]), stream_, true);
-          submitted =
-              npu->Submit(stream_, npu_a_lo_[g], l.npu_shexp.data(),
-                          npu_c_.data() + std::size_t{g} * 12 + 2, 2,
-                          shexp_plan.Program(g));
+          submitted = npu->Submit(stream_, npu_a_lo_[g], l.npu_shexp.data(),
+                                  npu_c_.data() + std::size_t{g} * 12 + 2, 2,
+                                  shexp_plan.Program(g));
         }
       }
       if (submitted && npu->Wait(stream_)) {
@@ -339,8 +336,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     }
     return true;
   }
-  if (w.native != nullptr && !MatrixRows(n_tokens) &&
-      w.cols % 256 == 0 &&
+  if (w.native != nullptr && !MatrixRows(n_tokens) && w.cols % 256 == 0 &&
       (w.native_type == GgmlType::kQ4_K ||
        w.native_type == GgmlType::kIQ4_XS)) {
     Q8Input q;
@@ -606,7 +602,9 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
       case GgmlType::kIQ2_S:
       case GgmlType::kIQ3_XXS:
       case GgmlType::kIQ3_S:
-        // GSQ-RCO's IQ mixture: the same tiled GEMM with its IQ traits.
+      case GgmlType::kIQ4_XS:
+        // GSQ-RCO's and UD-Q4_K_M's IQ experts: the same tiled GEMM with
+        // its IQ traits.
         rc = qwen4exp_mmq_iq_moe_raw(static_cast<int>(w.type), w.data, x, ids,
                                      out, M, K, T, E, U, stream_);
         break;
@@ -638,7 +636,7 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                           a.cols == b.cols && a.experts == b.experts;
   const bool iq = a.type == GgmlType::kIQ2_XXS || a.type == GgmlType::kIQ2_XS ||
                   a.type == GgmlType::kIQ2_S || a.type == GgmlType::kIQ3_XXS ||
-                  a.type == GgmlType::kIQ3_S;
+                  a.type == GgmlType::kIQ3_S || a.type == GgmlType::kIQ4_XS;
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
       (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
        a.type == GgmlType::kQ6_K || a.type == GgmlType::kQ8_0 || iq)) {
@@ -1196,8 +1194,7 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
                    float* res, bool speculative, std::string* error_msg,
                    bool embeddings_ready,
                    std::span<PrefillCheckpoint* const> checkpoints,
-                   bool projected,
-                   std::uint32_t token_offset) const {
+                   bool projected, std::uint32_t token_offset) const {
   const Config& c = config();
   if (!embeddings_ready && !WaitPle(error_msg)) {
     return false;
@@ -1428,6 +1425,11 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   // A prepared two-bank pass already convolved from the NPU streams.
   bool convolved = projections_ready && proj_convolved_;
   proj_convolved_ = false;
+  const std::uint8_t* const* z_streams = prepared_z_streams_;
+  const std::uint32_t z_stream_stride = prepared_z_stream_stride_;
+  const std::uint32_t z_stream_tokens = prepared_z_stream_tokens_;
+  const std::uint32_t z_stream_col0 = prepared_z_stream_col0_;
+  prepared_z_streams_ = nullptr;
   bool whole_done = false;
   hipEvent_t z_ready = nullptr;
   // Until GatedDeltaNet queues its wait for the Z rows, every exit orders
@@ -1659,8 +1661,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
         return false;
       }
       if (const auto site = LoraAt(l, kLoraAlphaBeta))
-        pass_lora_->Add(*site, x, s_.alpha_beta, n_tokens,
-                        LoraRegime(n_tokens), stream_);
+        pass_lora_->Add(*site, x, s_.alpha_beta, n_tokens, LoraRegime(n_tokens),
+                        stream_);
     }
   }
   gdn_lap(1);
@@ -1707,7 +1709,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
           MatrixRows(n_tokens) && !speculative, convolved, c.rms_eps, stream_,
           out_half, checkpoint, half_stride, out_q8_1 ? s_.gdn_q8_1 : nullptr,
           z_ready, n_tokens <= kVecBatch ? gdn_fused_state_ : nullptr,
-          alpha_beta, PendingFor(s))) {
+          alpha_beta, PendingFor(s), z_streams, z_stream_stride,
+          z_stream_tokens, z_stream_col0)) {
     AssignError(error_msg, "DeltaNet launch failed");
     return false;
   }
@@ -1990,7 +1993,22 @@ bool Executor::DefaultAttention(
         }
       }
     }
-    if (whole_done) {
+    if (projections_ready && prepared_attn_streams_ != nullptr) {
+      const std::uint8_t* const* streams = prepared_attn_streams_;
+      const std::uint32_t stream_stride = prepared_attn_stream_stride_;
+      const std::uint32_t stream_tokens = prepared_attn_stream_tokens_;
+      prepared_attn_streams_ = nullptr;
+      prepared = PrepareAttentionStreams(
+          streams, stream_stride, stream_tokens, l.attn_qkv.rows,
+          l.attn_q_norm.f32(), l.attn_k_norm.f32(), s_.q, s_.attn_gate,
+          s.k_cache, s.v_cache, n_tokens, heads.attn, heads.attn_kv,
+          heads.attn_dim, c.rotary_dim, pos, c.rope_theta, c.rms_eps, stream_,
+          s.rope, yarn_);
+      if (!prepared) {
+        AssignError(error_msg, "streamed attention preparation failed");
+        return false;
+      }
+    } else if (whole_done) {
       prepared = PrepareAttention(
           s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
           s_.q, s_.attn_gate, s.k_cache, s.v_cache, n_tokens, heads.attn,
@@ -2831,7 +2849,7 @@ namespace {
 bool RoutedIqType(GgmlType type) {
   return type == GgmlType::kIQ2_XXS || type == GgmlType::kIQ2_XS ||
          type == GgmlType::kIQ2_S || type == GgmlType::kIQ3_XXS ||
-         type == GgmlType::kIQ3_S;
+         type == GgmlType::kIQ3_S || type == GgmlType::kIQ4_XS;
 }
 }  // namespace
 

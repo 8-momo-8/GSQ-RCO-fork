@@ -327,7 +327,7 @@ void FitDflash2Block(Dflash2::Request& rq, Grammar& grammar) {
   for (int j = 0; j < rq.n; ++j) {
     const auto& ids = rq.ids[j];
     auto& mass = rq.mass[j];
-    std::array<bool, Dflash2::kTopK> admitted{};
+    std::array<bool, Dflash2::kMaxTopK> admitted{};
     std::uint64_t kept = 0;
     bool refused = false;
     int drawn = -1;
@@ -336,17 +336,18 @@ void FitDflash2Block(Dflash2::Request& rq, Grammar& grammar) {
     // the rest count as admitted, unchecked and never drafted (a lazy grammar
     // that admits everything costs one check). A refused draft checks them
     // all: its replacement must be one the grammar admits.
-    std::array<int, Dflash2::kTopK> order{};
-    for (int c = 0; c < Dflash2::kTopK; ++c) {
+    std::array<int, Dflash2::kMaxTopK> order{};
+    for (int c = 0; c < rq.top_k; ++c) {
       order[c] = c;
       if (ids[c] == rq.tokens[j] && drawn < 0)
         drawn = c;
     }
-    std::stable_sort(order.begin(), order.end(),
+    std::stable_sort(order.begin(), order.begin() + rq.top_k,
                      [&](int a, int b) { return mass[a] > mass[b]; });
     std::uint64_t checked = 0;
     bool drawn_checked = false;
-    for (const int c : order) {
+    for (int oi = 0; oi < rq.top_k; ++oi) {
+      const int c = order[oi];
       if (mass[c] == 0)
         break;
       if (!rq.sampled && drawn_checked && checked >= kUnits - kUnits / 64) {
@@ -375,10 +376,10 @@ void FitDflash2Block(Dflash2::Request& rq, Grammar& grammar) {
     }
     // the admitted mass as a proposal: the kernel's rule (floored shares,
     // the remainder to the best candidate)
-    std::array<std::uint32_t, Dflash2::kTopK> share{};
+    std::array<std::uint32_t, Dflash2::kMaxTopK> share{};
     std::uint32_t total = 0;
     int best = -1;
-    for (int c = 0; c < Dflash2::kTopK; ++c) {
+    for (int c = 0; c < rq.top_k; ++c) {
       if (!admitted[c])
         continue;
       share[c] =
@@ -388,9 +389,9 @@ void FitDflash2Block(Dflash2::Request& rq, Grammar& grammar) {
         best = c;
     }
     share[best] += kUnits - total;
-    const float top =
-        static_cast<float>(*std::max_element(share.begin(), share.end())) /
-        static_cast<float>(kUnits);
+    const float top = static_cast<float>(*std::max_element(
+                          share.begin(), share.begin() + rq.top_k)) /
+                      static_cast<float>(kUnits);
     if (!rq.sampled) {
       const int pick = drawn_admitted && drawn >= 0 ? drawn : best;
       if (!drawn_admitted)
@@ -413,7 +414,7 @@ void FitDflash2Block(Dflash2::Request& rq, Grammar& grammar) {
         kUnits - 1);
     std::uint32_t run = 0;
     int pick = best;
-    for (int c = 0; c < Dflash2::kTopK; ++c) {
+    for (int c = 0; c < rq.top_k; ++c) {
       run += share[c];
       if (draw < run) {
         pick = c;

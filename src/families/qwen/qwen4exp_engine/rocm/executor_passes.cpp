@@ -227,8 +227,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // PlanNpuWhole / CanForwardPair): do not open or stage the NPU for a
   // shorter prompt that will stay on the GPU path.
   const std::uint32_t npu_min_rows = model_->HasIqExperts() ? 8192u : 4096u;
-  if (mode == ForwardMode::kPrefill && !speculative &&
-      n >= npu_min_rows && model_->EnsureNpuStaged()) {
+  if (mode == ForwardMode::kPrefill && !speculative && n >= npu_min_rows &&
+      model_->EnsureNpuStaged()) {
     (void)EnsureNpuBuffers();
   }
   bool paired = false;
@@ -489,11 +489,10 @@ bool TbAttnEnabled() {
 bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
                               std::uint32_t n_logits, std::uint32_t* nA,
                               std::uint32_t* nB) const {
-  // Two-bank prefill is automatic for IQ-expert (GSQ-RCO) builds and
-  // off for UD builds (see NpuTwoBankEnabled); the measured planner
-  // itself rejects short or unsupported chunks. GUFO_TWO_BANK=0/1
-  // overrides the automatic choice.
-  if (!NpuTwoBankEnabled(model_->HasIqExperts())) {
+  // Two-bank prefill is automatic whenever the NPU is configured (see
+  // NpuTwoBankEnabled); the measured planner itself rejects short or
+  // unsupported chunks. GUFO_TWO_BANK=0/1 overrides the automatic choice.
+  if (!NpuTwoBankEnabled()) {
     return false;
   }
   NpuGemm* npu = model_->npu();
@@ -626,37 +625,35 @@ bool Executor::EnsureBankBScratch(std::string* error_msg) const {
         static_cast<std::uint32_t>(T) / npu->tokens() + 1, 1, 4);
     bool ok = true;
     for (std::uint32_t g = 0; g < groups && ok; ++g) {
-      const auto alloc_set = [&](std::vector<int>& a_out,
-                                 std::vector<int>& a_lo_out,
-                                 std::vector<int>& c_out,
-                                 std::vector<int>& c_lo_out) {
-        const int a = npu->NewBuffer(npu->ABytes(), &npu_error);
-        const int a_lo = npu->NewBuffer(npu->ABytes(), &npu_error);
-        bool set_ok = a >= 0 && a_lo >= 0;
-        std::vector<int> cs;
-        for (std::uint32_t i = 0; i < 12 && set_ok; ++i) {
-          const int id = npu->NewBuffer(npu->CBytes(), &npu_error);
-          set_ok = id >= 0;
-          cs.push_back(id);
-        }
-        std::vector<int> cs_lo;
-        for (std::uint32_t i = 0; i < 12 && set_ok; ++i) {
-          const int id = npu->NewBuffer(npu->CBytes(), &npu_error);
-          set_ok = id >= 0;
-          cs_lo.push_back(id);
-        }
-        if (!set_ok) {
-          return false;
-        }
-        a_out.push_back(a);
-        a_lo_out.push_back(a_lo);
-        c_out.insert(c_out.end(), cs.begin(), cs.end());
-        c_lo_out.insert(c_lo_out.end(), cs_lo.begin(), cs_lo.end());
-        return true;
-      };
+      const auto alloc_set =
+          [&](std::vector<int>& a_out, std::vector<int>& a_lo_out,
+              std::vector<int>& c_out, std::vector<int>& c_lo_out) {
+            const int a = npu->NewBuffer(npu->ABytes(), &npu_error);
+            const int a_lo = npu->NewBuffer(npu->ABytes(), &npu_error);
+            bool set_ok = a >= 0 && a_lo >= 0;
+            std::vector<int> cs;
+            for (std::uint32_t i = 0; i < 12 && set_ok; ++i) {
+              const int id = npu->NewBuffer(npu->CBytes(), &npu_error);
+              set_ok = id >= 0;
+              cs.push_back(id);
+            }
+            std::vector<int> cs_lo;
+            for (std::uint32_t i = 0; i < 12 && set_ok; ++i) {
+              const int id = npu->NewBuffer(npu->CBytes(), &npu_error);
+              set_ok = id >= 0;
+              cs_lo.push_back(id);
+            }
+            if (!set_ok) {
+              return false;
+            }
+            a_out.push_back(a);
+            a_lo_out.push_back(a_lo);
+            c_out.insert(c_out.end(), cs.begin(), cs.end());
+            c_lo_out.insert(c_lo_out.end(), cs_lo.begin(), cs_lo.end());
+            return true;
+          };
       ok = alloc_set(npu_b_a_, npu_b_a_lo_, npu_b_c_, npu_b_c_lo_) &&
-           alloc_set(npu_pair_a_, npu_pair_a_lo_, npu_pair_c_,
-                     npu_pair_c_lo_);
+           alloc_set(npu_pair_a_, npu_pair_a_lo_, npu_pair_c_, npu_pair_c_lo_);
       if (!ok) {
         npu_b_a_.clear();
         npu_b_a_lo_.clear();
@@ -734,8 +731,8 @@ bool Executor::ForwardPair(Session& session,
         const std::uint32_t first = std::max(r.first, lo);
         const std::uint32_t end = std::min(r.first + r.rows, hi);
         if (end > first)
-          segment.ranges[segment.count++] =
-              {first, end - first, r.row + (first - r.first)};
+          segment.ranges[segment.count++] = {first, end - first,
+                                             r.row + (first - r.first)};
       }
       return segment;
     };
@@ -981,8 +978,8 @@ bool Executor::ForwardPair(Session& session,
       return false;
     }
     const std::uint32_t groups = plan.groups;
-    const bool half_only = WideProjections(rows) && rows <= options_.max_batch &&
-                           linear &&
+    const bool half_only = WideProjections(rows) &&
+                           rows <= options_.max_batch && linear &&
                            !(options_.dflash2_mixed && DflashLayer(il)) &&
                            DenseF16Route(l.ssm_in, rows) &&
                            l.ssm_alpha_beta.type == GgmlType::kF16 &&
@@ -1072,8 +1069,8 @@ bool Executor::ForwardPair(Session& session,
     // Only bank B's final layer publishes logits. Downloading at every
     // layer made Forward()'s host copy race the last asynchronous D2H and
     // usually read the previous layer's intermediate logits instead.
-    if (!run(1, b_start, nB, b_sparse, b_pool, il, il + 1,
-             last ? n_logits : 0, last && logits != nullptr)) {
+    if (!run(1, b_start, nB, b_sparse, b_pool, il, il + 1, last ? n_logits : 0,
+             last && logits != nullptr)) {
       return false;
     }
     if (!last && !prefetch(1, il + 1)) {
@@ -1275,9 +1272,9 @@ Executor::DflashWindowPlan Executor::PlanDflashWindows(
   std::uint32_t row = 0;
   for (std::size_t i = 0; i < nw; ++i) {
     auto [lo, hi] = w[i];
-    if (plan.count &&
-        lo < plan.ranges[plan.count - 1].first + plan.ranges[plan.count - 1].rows -
-                 token_offset) {
+    if (plan.count && lo < plan.ranges[plan.count - 1].first +
+                               plan.ranges[plan.count - 1].rows -
+                               token_offset) {
       auto& last = plan.ranges[plan.count - 1];
       const auto end = std::max(last.first + last.rows - token_offset, hi);
       row += end - (last.first + last.rows - token_offset);
@@ -1291,10 +1288,11 @@ Executor::DflashWindowPlan Executor::PlanDflashWindows(
   return plan;
 }
 
-void Executor::CaptureDflash(
-    std::uint32_t il, const float* res, const float* mixed, std::uint32_t n,
-    bool wide, std::span<PrefillCheckpoint* const> checkpoints,
-    const DflashWindowPlan* plan, std::uint32_t first_offset) const {
+void Executor::CaptureDflash(std::uint32_t il, const float* res,
+                             const float* mixed, std::uint32_t n, bool wide,
+                             std::span<PrefillCheckpoint* const> checkpoints,
+                             const DflashWindowPlan* plan,
+                             std::uint32_t first_offset) const {
   const auto& layers = options_.dflash2_layers;
   const auto it = std::find(layers.begin(), layers.end(), il);
   if (it == layers.end() || n == 0)
@@ -1314,8 +1312,8 @@ void Executor::CaptureDflash(
   const std::size_t ld = DflashFeatureValues();
   const int slot = static_cast<int>(it - layers.begin());
   for (std::uint32_t i = 0; i < f.count; ++i) {
-    const int first = static_cast<int>(
-        wide ? f.ranges[i].first - first_offset : f.ranges[i].first);
+    const int first = static_cast<int>(wide ? f.ranges[i].first - first_offset
+                                            : f.ranges[i].first);
     const int rows = static_cast<int>(f.ranges[i].rows);
     _Float16* out = (wide ? dflash_wide_ : dflash_small_) +
                     std::size_t{f.ranges[i].row} * ld;
@@ -1525,6 +1523,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
           const char* v = std::getenv("GUFO_NPU_TB_STREAMS");
           return v != nullptr && v[0] == '0';
         }();
+        const bool tb_attn_streams_off = [] {
+          const char* v = std::getenv("GUFO_NPU_TB_ATTN_STREAMS");
+          return v != nullptr && v[0] == '0';
+        }();
         // Hi+lo decodes both streams; the streams conv reads hi only.
         if (prepared->linear && !tb_streams_off && bank_checkpoints.empty() &&
             prepared->c_lo_ids == nullptr) {
@@ -1534,41 +1536,71 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
           const std::uint32_t channels = l.heads.SsmConvChannels();
           const std::uint32_t qkv_slices = channels / pnpu->n();
           if (channels % pnpu->n() == 0 && qkv_slices <= prepared->slices) {
-            const std::uint8_t* const* table =
-                MakeNpuWholeStreamTable(pnpu, prepared->c_ids, prepared->groups,
-                                        prepared->slices, qkv_slices, stream_);
+            const std::uint8_t* const* table = MakeNpuWholeStreamTable(
+                pnpu, prepared->c_ids, prepared->groups, prepared->slices,
+                prepared->slices, stream_);
             if (table != nullptr) {
               // Convolved rows land in conv_scratch (the GDN recurrence
               // reads them there, as in slice mode); the raw tail decode
               // below fills qkvz's last kernel-1 rows for the history shift.
-              SsmConv4Streams(table, qkv_slices, group_tokens,
+              SsmConv4Streams(table, prepared->slices, group_tokens,
                               l.ssm_conv1d.f32(),
                               session.linear_[il].conv_state, s_.conv_scratch,
                               n, channels, stream_);
               const std::uint32_t tail = std::min(n, c.ssm_conv_kernel - 1);
-              NpuDecodeStreamRows(table, qkv_slices, group_tokens,
+              NpuDecodeStreamRows(table, prepared->slices, group_tokens,
                                   s_.qkvz + std::size_t{n - tail} * stride,
                                   n - tail, tail, channels, stride, 0, stream_);
-              for (std::uint32_t g = 0; g < prepared->groups; ++g) {
-                for (std::uint32_t i = qkv_slices; i < prepared->slices; ++i) {
-                  // col0 already carries the absolute column (i*npu->n());
-                  // adding channels here would shift z a full slice-group
-                  // late and corrupt the following rows.
-                  NpuDecodeOutput(
-                      pnpu->Staged(
-                          stream_,
-                          prepared
-                              ->c_ids[std::size_t{g} * prepared->slices + i]),
-                      dst + std::size_t{g} * group_tokens * stride,
-                      group_rows(g), pnpu->n(), stride, i * pnpu->n(), false,
-                      stream_);
+              const bool z_streams_on = [] {
+                const char* v = std::getenv("GUFO_NPU_TB_Z_STREAMS");
+                return v == nullptr || v[0] != '0';
+              }();
+              const bool z_streamed = z_streams_on && default_stages_ &&
+                                      !speculative && l.heads.ssm_dim == 128 &&
+                                      l.heads.SsmConvChannels() == channels;
+              if (z_streamed) {
+                prepared_z_streams_ = table;
+                prepared_z_stream_stride_ = prepared->slices;
+                prepared_z_stream_tokens_ = pnpu->tokens();
+                prepared_z_stream_col0_ = channels;
+              } else {
+                for (std::uint32_t g = 0; g < prepared->groups; ++g) {
+                  for (std::uint32_t i = qkv_slices; i < prepared->slices;
+                       ++i) {
+                    // col0 already carries the absolute column (i*npu->n());
+                    // adding channels here would shift z a full slice-group
+                    // late and corrupt the following rows.
+                    NpuDecodeOutput(
+                        pnpu->Staged(
+                            stream_,
+                            prepared
+                                ->c_ids[std::size_t{g} * prepared->slices + i]),
+                        dst + std::size_t{g} * group_tokens * stride,
+                        group_rows(g), pnpu->n(), stride, i * pnpu->n(), false,
+                        stream_);
+                  }
                 }
               }
               streamed = true;
             }
           }
         }
-        if (!streamed) {
+        bool attn_streamed = false;
+        if (!prepared->linear && !tb_streams_off && !tb_attn_streams_off &&
+            bank_checkpoints.empty() && prepared->c_lo_ids == nullptr &&
+            default_stages_ && pnpu->n() == 1024 &&
+            prepared->slices * pnpu->n() == l.attn_qkv.rows) {
+          const std::uint8_t* const* table = MakeNpuWholeStreamTable(
+              pnpu, prepared->c_ids, prepared->groups, prepared->slices,
+              prepared->slices, stream_);
+          if (table != nullptr) {
+            prepared_attn_streams_ = table;
+            prepared_attn_stream_stride_ = prepared->slices;
+            prepared_attn_stream_tokens_ = pnpu->tokens();
+            attn_streamed = true;
+          }
+        }
+        if (!streamed && !attn_streamed) {
           for (std::uint32_t g = 0; g < prepared->groups; ++g) {
             for (std::uint32_t i = 0; i < prepared->slices; ++i) {
               NpuDecodeOutput(
@@ -1610,13 +1642,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // writing unused F32/Q8 copies when the wide mixer can supply that
       // input directly. A layer whose mixed read is a drafter feature
       // keeps its F32 copy.
-      const bool half_only = WideProjections(n) && n <= options_.max_batch &&
-                             l.linear &&
-                             !(options_.dflash2_mixed && DflashLayer(il)) &&
-                             DenseF16Route(l.ssm_in, n) &&
-                             l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                             l.ssm_alpha_beta.cols == l.ssm_in.cols &&
-                             !HasMixerInputLora(l);
+      const bool half_only =
+          WideProjections(n) && n <= options_.max_batch && l.linear &&
+          !(options_.dflash2_mixed && DflashLayer(il)) &&
+          DenseF16Route(l.ssm_in, n) &&
+          l.ssm_alpha_beta.type == GgmlType::kF16 &&
+          l.ssm_alpha_beta.cols == l.ssm_in.cols && !HasMixerInputLora(l);
       mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
       begin_stage();
       const bool mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed,
@@ -1651,8 +1682,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
                            speculative, error_msg, use_prepared, true,
                            capture)) {
+        prepared_z_streams_ = nullptr;
         return false;
       }
+      prepared_z_streams_ = nullptr;
       // GSQ-RCO: region 5 is the linear-attention layers' share of region 1.
       end_stage(5);
     } else if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
@@ -1660,8 +1693,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                           &session.control_->blocks, start_pos, pool_grid,
                           session.max_context_, sparse, error_msg,
                           last_attention, use_prepared, true, pass_rows)) {
+      prepared_attn_streams_ = nullptr;
       return false;
     }
+    prepared_attn_streams_ = nullptr;
     if (!l.linear)
       end_stage(1);
 
@@ -1896,10 +1931,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       for (std::size_t i = 0; i < bank_checkpoints.size(); ++i) {
         if (!Check(hipMemcpyAsync(
                        s_.qkvz + (n_logits + i) * c.HcDim(),
-                       s_.res +
-                           std::size_t{bank_checkpoints[i]->tokens -
-                                       token_offset - 1} *
-                               c.HcDim(),
+                       s_.res + std::size_t{bank_checkpoints[i]->tokens -
+                                            token_offset - 1} *
+                                    c.HcDim(),
                        c.HcDim() * sizeof(float), hipMemcpyDeviceToDevice,
                        stream_),
                    "checkpoint head row", error_msg))

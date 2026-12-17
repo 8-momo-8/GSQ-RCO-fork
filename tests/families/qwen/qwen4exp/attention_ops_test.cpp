@@ -9,6 +9,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -245,6 +246,90 @@ void CheckPreparation(std::uint32_t n, std::uint32_t start,
   std::cout << "attention preparation n=" << n << " start=" << start
             << " rotary=" << rotary << " yarn=" << yarn.enabled
             << ": exact, including graph positions\n";
+}
+
+void CheckPreparationStreams(std::uint32_t n, std::uint32_t start,
+                             std::uint32_t rotary,
+                             const qfn::YarnRope& yarn = {}) {
+  const std::uint32_t stride = 2 * (kQWidth + kKvWidth);
+  if (stride % 1024 != 0)
+    throw std::runtime_error("stream test stride is not whole slices");
+  const std::uint32_t slices = stride / 1024;
+  const std::uint32_t padded = (n + 511) / 512 * 512;
+  const std::size_t slice_bytes = std::size_t{padded} * 1024 / 8 * 9;
+  std::vector<std::unique_ptr<HipBuffer<std::uint8_t>>> streams;
+  streams.reserve(slices);
+  std::vector<const std::uint8_t*> table(slices);
+  std::uint32_t seed = 0x5EED1234U;
+  for (std::uint32_t s = 0; s < slices; ++s) {
+    std::vector<std::uint8_t> bytes(slice_bytes);
+    for (std::size_t i = 0; i < slice_bytes; i += 9) {
+      bytes[i] = static_cast<std::uint8_t>(123u + (NextRandom(&seed) & 7u));
+      for (int j = 1; j < 9; ++j)
+        bytes[i + j] = static_cast<std::uint8_t>(NextRandom(&seed) & 0xFFU);
+    }
+    streams.push_back(std::make_unique<HipBuffer<std::uint8_t>>(slice_bytes));
+    Upload(streams.back().get(), bytes);
+    table[s] = streams.back()->get();
+  }
+  HipBuffer<const std::uint8_t*> d_table(slices);
+  Upload(&d_table, table);
+
+  const std::size_t count = static_cast<std::size_t>(n) * kQWidth;
+  const std::size_t cache_rows = start + n + 2;
+  HipBuffer<float> decoded(static_cast<std::size_t>(n) * stride);
+  for (std::uint32_t s = 0; s < slices; ++s)
+    q::NpuDecodeOutput(streams[s]->get(), decoded.get(), n, 1024, stride,
+                       s * 1024, false, nullptr);
+  HipBuffer<float> q_gamma(kDim), k_gamma(kDim);
+  HipBuffer<float> q_ref(count), gate_ref(count), q_out(count), gate_out(count);
+  HipBuffer<__half> k_ref(cache_rows * kKvWidth), v_ref(cache_rows * kKvWidth);
+  HipBuffer<__half> k_out(cache_rows * kKvWidth), v_out(cache_rows * kKvWidth);
+  HipBuffer<std::uint32_t> pos(1);
+  auto qg = MakeValues(kDim, 37, 0.5F);
+  auto kg = MakeValues(kDim, 91, 0.5F);
+  for (auto& x : qg)
+    x += 1.0F;
+  for (auto& x : kg)
+    x += 1.0F;
+  Upload(&q_gamma, qg);
+  Upload(&k_gamma, kg);
+  Upload(&pos, std::vector<std::uint32_t>{start});
+  if (!q::PrepareAttention(
+          decoded.get(), stride, q_gamma.get(), k_gamma.get(), q_ref.get(),
+          gate_ref.get(), k_ref.get(), v_ref.get(), n, kHeads, kKvHeads, kDim,
+          rotary, pos.get(), 1e7F, 1e-6F, nullptr, nullptr, true, yarn))
+    throw std::runtime_error("stream test reference preparation rejected");
+  if (!q::PrepareAttentionStreams(d_table.get(), slices, 4096, stride,
+                                  q_gamma.get(), k_gamma.get(), q_out.get(),
+                                  gate_out.get(), k_out.get(), v_out.get(), n,
+                                  kHeads, kKvHeads, kDim, rotary, pos.get(),
+                                  1e7F, 1e-6F, nullptr, nullptr, yarn))
+    throw std::runtime_error("stream test streamed preparation rejected");
+  CheckHip(hipDeviceSynchronize(), "stream test preparation");
+  const auto same = [&](auto* expected, auto* actual, std::size_t size,
+                        const char* name) {
+    using T = std::remove_pointer_t<decltype(expected)>;
+    std::vector<T> a(size), b(size);
+    CheckHip(
+        hipMemcpy(a.data(), expected, size * sizeof(T), hipMemcpyDeviceToHost),
+        "stream test reference read");
+    CheckHip(
+        hipMemcpy(b.data(), actual, size * sizeof(T), hipMemcpyDeviceToHost),
+        "stream test result read");
+    if (std::memcmp(a.data(), b.data(), size * sizeof(T)) != 0)
+      throw std::runtime_error(std::string("streamed preparation changed ") +
+                               name);
+  };
+  same(q_ref.get(), q_out.get(), count, "queries");
+  same(gate_ref.get(), gate_out.get(), count, "gates");
+  same(k_ref.get() + start * kKvWidth, k_out.get() + start * kKvWidth,
+       n * kKvWidth, "key cache");
+  same(v_ref.get() + start * kKvWidth, v_out.get() + start * kKvWidth,
+       n * kKvWidth, "value cache");
+  std::cout << "attention preparation streams n=" << n << " heads=" << kHeads
+            << " start=" << start << " yarn=" << yarn.enabled
+            << ": bit-identical\n";
 }
 
 qfn::YarnRope Yarn(float factor) {
@@ -1197,6 +1282,15 @@ int main() {
     CheckPreparation(7, 131069, 256);
     CheckPreparation(8, 4096, 64, Yarn(1.5625F));
     CheckPreparation(65, 300000, 64, Yarn(2.5F));
+    for (const std::uint32_t heads : {24U, 16U}) {
+      kHeads = heads;
+      kQWidth = heads * kDim;
+      CheckPreparationStreams(65, 4096, 64);
+      CheckPreparationStreams(8, 4096, 64, Yarn(1.5625F));
+      CheckPreparationStreams(1, 131069, 256);
+    }
+    kHeads = 24;
+    kQWidth = kHeads * kDim;
     CheckRopeSinCos();
     CheckYarnPhase(1.0F, 262143);  // off: sincosf accuracy at native depth
     for (const float factor : {1.5625F, 2.5F, 4.0F})

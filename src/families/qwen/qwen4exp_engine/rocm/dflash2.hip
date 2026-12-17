@@ -779,92 +779,93 @@ __global__ void __launch_bounds__(kTkThreads)
 }
 
 // ---- candidate path walk: block per session, thread per rank dim ------------
-// Wave 0 then scores, ranks and samples the 16 candidates one per lane
-// (lanes 16-31 mirror 0-15); the order-dependent float sums still run in
+// Wave 0 scores, ranks and samples the K candidates (K = 16 or 32); for K = 16
+// lanes 16-31 mirror 0-15. The order-dependent float sums still run in
 // candidate (or score) order, so every value matches a serial walk.
+template<int K>
 __global__ void __launch_bounds__(256) k_select(float cap, SelectBatch b) {
-  __shared__ float red[8][kTopK];
+  __shared__ float red[8][K];
   __shared__ int pred;  // the candidate chosen for the previous proposal
   const SelectSeq& q = b.seq[blockIdx.x];
   const int r = threadIdx.x, w = r / 32, l = r % 32;
   // a proposal's successor rows and hidden value do not depend on the
   // previous pick: the next proposal's load while this one is chosen
-  float sf[kTopK], hid = 0.f;
+  float sf[K], hid = 0.f;
   const auto load = [&](int j) {
 #pragma unroll
-    for (int c = 0; c < kTopK; ++c)
-      sf[c] = q.sf[((size_t)j * kTopK + c) * kRank + r];
+    for (int c = 0; c < K; ++c)
+      sf[c] = q.sf[((size_t)j * K + c) * kRank + r];
     hid = q.hid[j * kRank + r];
   };
   if (q.n > 0)
     load(0);
   for (int j = 0; j < q.n; ++j) {
     const float* pr =
-        j == 0 ? q.pa : q.pf + ((size_t)(j - 1) * kTopK + pred) * kRank;
+        j == 0 ? q.pa : q.pf + ((size_t)(j - 1) * K + pred) * kRank;
     const float a = pr[r] * hid;
-    float v[kTopK];
+    float v[K];
 #pragma unroll
-    for (int c = 0; c < kTopK; ++c)
+    for (int c = 0; c < K; ++c)
       v[c] = a * sf[c];
     if (j + 1 < q.n)
       load(j + 1);
 #pragma unroll
-    for (int c = 0; c < kTopK; ++c) {
+    for (int c = 0; c < K; ++c) {
       const float sv = wsum(v[c]);
       if (l == 0)
         red[w][c] = sv;
     }
     __syncthreads();
     if (w == 0) {
-      const int c = l % kTopK;
+      const int c = l % K;
       float t = 0.f;
       for (int x = 0; x < 8; ++x)
         t += red[x][c];
-      const float z = q.vals[j * kTopK + c] + t;
+      const float z = q.vals[j * K + c] + t;
       const float sc = cap > 0.f ? cap * tanhf(z / cap) : z;
       float mx = sc;
 #pragma unroll
-      for (int o = 8; o > 0; o /= 2)
+      for (int o = K / 2; o > 0; o /= 2)
         mx = fmaxf(mx, __shfl_xor(mx, o, 32));
       // the first candidate with the best score
-      const int best = __ffsll((long long)__ballot(sc == mx && l < kTopK)) - 1;
+      const int best = __ffsll((long long)__ballot(sc == mx && l < K)) - 1;
       int tok;
       float conf;
       int chosen;
       if (q.temperature <= 0.f) {
         const float e = __expf(sc - mx);
         float zs = 0.f;
-        for (int x = 0; x < kTopK; ++x)
+        for (int x = 0; x < K; ++x)
           zs += __shfl(e, x, 32);
-        tok = q.ids[j * kTopK + best];
+        tok = q.ids[j * K + best];
         conf = 1.f / zs;
         chosen = best;
         // every candidate's mass: a grammar may draft another one
         // (Session::D2Constrain)
-        if (l < kTopK)
-          q.mass[j * kTopK + c] =
+        if (l < K)
+          q.mass[j * K + c] =
               (unsigned)fminf(e / zs * (float)(1u << 24), (float)(1u << 24));
       } else {
         // rank in score order (stable: candidate index among ties)
         int rank = 0;
-        for (int x = 0; x < kTopK; ++x) {
+        for (int x = 0; x < K; ++x) {
           const float o = __shfl(sc, x, 32);
           rank += o > sc || (o == sc && x < c);
         }
         const float tt = q.temperature;
         const float p = __expf((sc - mx) / tt);
         float zs = 0.f;
-        for (int x = 0; x < kTopK; ++x)
+        for (int x = 0; x < K; ++x)
           zs += __shfl(p, x, 32);
         // top-p over the score order, then min-p against the best
-        const int first = __ffsll((long long)__ballot(rank == 0 && l < kTopK)) - 1;
+        const int first = __ffsll((long long)__ballot(rank == 0 && l < K)) - 1;
         const float p_first = __shfl(p, first, 32);
         float keep_z = 0.f;
         bool cut = false;
         unsigned kept = 0;
-        for (int x = 0; x < kTopK; ++x) {
+        for (int x = 0; x < K; ++x) {
           const int cx =
-              __ffsll((long long)__ballot(rank == x && l < kTopK)) - 1;
+              __ffsll((long long)__ballot(rank == x && l < K)) - 1;
           const float px = __shfl(p, cx, 32);
           if (cut || px < q.min_p * p_first)
             continue;
@@ -878,7 +879,7 @@ __global__ void __launch_bounds__(256) k_select(float cap, SelectBatch b) {
         unsigned m = (unsigned)floorf(pk / keep_z * (float)kUnits);
         m = min(m, kUnits);
         unsigned total = 0;
-        for (int x = 0; x < kTopK; ++x)
+        for (int x = 0; x < K; ++x)
           total += __shfl(m, x, 32);
         // the remainder (or a rounding excess) to the best candidate: the
         // masses sum to exactly 2^24
@@ -888,16 +889,16 @@ __global__ void __launch_bounds__(256) k_select(float cap, SelectBatch b) {
             min((unsigned)(q.u[j] * (float)kUnits), kUnits - 1);
         unsigned run = 0;
         int pick = first;
-        for (int x = 0; x < kTopK; ++x) {
+        for (int x = 0; x < K; ++x) {
           run += __shfl(m, x, 32);
           if (draw < run) {
             pick = x;
             break;
           }
         }
-        if (l < kTopK)
-          q.mass[j * kTopK + c] = m;
-        tok = q.ids[j * kTopK + pick];
+        if (l < K)
+          q.mass[j * K + c] = m;
+        tok = q.ids[j * K + pick];
         conf = (float)__shfl(m, pick, 32) / (float)kUnits;
         chosen = pick;
       }
@@ -1649,12 +1650,13 @@ __global__ void __launch_bounds__(256)
     out[(size_t)r * kTableRows + c] = acc;
 }
 
-// The 16 best of each row's `kShortlist` (value, id) pairs, and of its
+// The K best of each row's `kShortlist` (value, id) pairs, and of its
 // table's (TableBatch: none for rows outside it): wave per row.
+template<int K>
 __global__ void __launch_bounds__(32)
-    k_top16_of_list(const float* __restrict__ v, const int* __restrict__ id,
-                    const float* __restrict__ tab, TableBatch tb, float* vals,
-                    int* ids) {
+    k_top_of_list(const float* __restrict__ v, const int* __restrict__ id,
+                  const float* __restrict__ tab, TableBatch tb, float* vals,
+                  int* ids) {
   constexpr int P = kShortlist / 32;
   const int row = blockIdx.x, l = threadIdx.x;
   int tn = 0;
@@ -1674,7 +1676,7 @@ __global__ void __launch_bounds__(32)
   }
   float lv = INFINITY;
   int li = -1;
-  for (int k = 0; k < kTopK; ++k) {
+  for (int k = 0; k < K; ++k) {
     float bv = -INFINITY;
     int bi = 0x7fffffff;
 #pragma unroll
@@ -1701,8 +1703,8 @@ __global__ void __launch_bounds__(32)
       }
     }
     if (l == 0) {
-      vals[row * kTopK + k] = bv;
-      ids[row * kTopK + k] = bi;
+      vals[row * K + k] = bv;
+      ids[row * K + k] = bi;
     }
     lv = bv;
     li = bi;
@@ -1806,15 +1808,25 @@ void TopK(hipStream_t s, const float* logits, int ld, int n, int rows,
   if (kout == kShortlist)
     k_tk_select<kShortlist>
         <<<rows, kTkThreads, 0, s>>>(logits, ld, n, ng, gk, vals, ids);
-  else
+  else if (kout == kMaxTopK)
+    k_tk_select<kMaxTopK>
+        <<<rows, kTkThreads, 0, s>>>(logits, ld, n, ng, gk, vals, ids);
+  else if (kout == kTopK)
     k_tk_select<kTopK>
         <<<rows, kTkThreads, 0, s>>>(logits, ld, n, ng, gk, vals, ids);
+  else
+    throw std::runtime_error("dflash2: unsupported top-k width");
   Chk("topk");
 }
 void Select(hipStream_t s, float cap, const SelectBatch& b) {
   if (b.count < 1 || b.count > kMaxSelect)
     throw std::runtime_error("dflash2: bad selector batch");
-  k_select<<<b.count, 256, 0, s>>>(cap, b);
+  if (b.top_k == kTopK)
+    k_select<kTopK><<<b.count, 256, 0, s>>>(cap, b);
+  else if (b.top_k == kMaxTopK)
+    k_select<kMaxTopK><<<b.count, 256, 0, s>>>(cap, b);
+  else
+    throw std::runtime_error("dflash2: unsupported selector width");
   Chk("select");
 }
 __global__ void __launch_bounds__(256)
@@ -2287,10 +2299,16 @@ void Rescore(hipStream_t s, const Shape& sh, const void* head,
   Chk("rescore");
 }
 void Top16OfList(hipStream_t s, const float* v, const int* id, int rows,
-                 float* vals, int* ids) {
-  k_top16_of_list<<<rows, 32, 0, s>>>(v, id, nullptr, TableBatch{}, vals,
-                                      ids);
-  Chk("top16 of list");
+                 float* vals, int* ids, int kout) {
+  if (kout == kTopK)
+    k_top_of_list<kTopK><<<rows, 32, 0, s>>>(v, id, nullptr, TableBatch{},
+                                             vals, ids);
+  else if (kout == kMaxTopK)
+    k_top_of_list<kMaxTopK><<<rows, 32, 0, s>>>(v, id, nullptr, TableBatch{},
+                                                vals, ids);
+  else
+    throw std::runtime_error("dflash2: unsupported top-k width");
+  Chk("top of list");
 }
 void RescoreTable(hipStream_t s, const Shape& sh, const void* head,
                   const _Float16* h, const TableBatch& b, float* out) {
@@ -2313,8 +2331,13 @@ void RescoreTable(hipStream_t s, const Shape& sh, const void* head,
 }
 void Top16OfListTable(hipStream_t s, const float* v, const int* id,
                       const float* tab, const TableBatch& b, int rows,
-                      float* vals, int* ids) {
-  k_top16_of_list<<<rows, 32, 0, s>>>(v, id, tab, b, vals, ids);
-  Chk("top16 of list");
+                      float* vals, int* ids, int kout) {
+  if (kout == kTopK)
+    k_top_of_list<kTopK><<<rows, 32, 0, s>>>(v, id, tab, b, vals, ids);
+  else if (kout == kMaxTopK)
+    k_top_of_list<kMaxTopK><<<rows, 32, 0, s>>>(v, id, tab, b, vals, ids);
+  else
+    throw std::runtime_error("dflash2: unsupported top-k width");
+  Chk("top of list");
 }
 }  // namespace gufo::models::qwen4exp::d2

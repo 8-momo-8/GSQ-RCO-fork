@@ -278,13 +278,12 @@ std::shared_ptr<Model> Model::Load(
   const bool npu_configured = m->device_->WantsNpu();
   const bool whole_npu =
       env_enabled_or_default("GUFO_NPU_WHOLE", npu_configured);
-  // Two-bank defaults on automatically for IQ-expert (GSQ-RCO) builds,
-  // where it measured faster prefill and decode with no prompt-lookup
-  // loss, and off for UD builds, where its rounding flip cost up to
-  // 30% decode on repetitive text. GUFO_TWO_BANK=0/1 overrides either.
-  m->two_bank_prefill_ =
-      npu_configured && whole_npu &&
-      env_enabled_or_default("GUFO_TWO_BANK", m->device_->HasIqExperts());
+  // Two-bank defaults on whenever the NPU is configured: it measured
+  // faster prefill on both GSQ-RCO and UD builds, with UD greedy hashes
+  // matching the GPU path on validation prompts. GUFO_TWO_BANK=0/1
+  // overrides it.
+  m->two_bank_prefill_ = npu_configured && whole_npu &&
+                         env_enabled_or_default("GUFO_TWO_BANK", true);
   m->whole_npu_prefill_ = npu_configured && whole_npu;
   if (m->mtp_weights_ && m->device_->output().format_state != nullptr) {
     // Draft tables copy head rows, which only a GGUF matrix addresses.
@@ -1934,6 +1933,7 @@ Dflash2::Request Session::D2Request(const PendingDecode& pending,
   Dflash2::Request rq;
   rq.st = &d2_;
   rq.anchor = anchor;
+  rq.top_k = model_->dflash_->TopK();
   rq.subset = D2DraftSubset(anchor);
   rq.constrained = sampler.HasConstraint() || sampler.ForcedToken();
   rq.pos = pending.base;
@@ -1964,8 +1964,8 @@ void Session::D2Append(PendingDecode& pending, const Dflash2::Request& rq,
     pending.d2_top[pending.d2_drafts++] = rq.top[j];
     if (pending.sampled) {
       MtpProposal proposal;
-      proposal.size = Dflash2::kTopK;
-      for (int c = 0; c < Dflash2::kTopK; ++c) {
+      proposal.size = rq.top_k;
+      for (int c = 0; c < rq.top_k; ++c) {
         proposal.ids[c] = static_cast<sampling::TokenId>(rq.ids[j][c]);
         proposal.probabilities[c] =
             static_cast<float>(rq.mass[j][c]) / static_cast<float>(1U << 24);

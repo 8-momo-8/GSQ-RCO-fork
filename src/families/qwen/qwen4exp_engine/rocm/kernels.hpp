@@ -463,9 +463,8 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
 /// tiles over the same pad_bounds/rows layout, one launch for all experts.
 /// `x` rows are indexed by rows_in (token rows); results land at
 /// slot * m + row as F16. False unless k % 32 == 0.
-bool RoutedF16GroupedGateUp(const void* gate, const void* up,
-                            const __half* x, const std::int32_t* tiles,
-                            std::uint32_t n_tiles,
+bool RoutedF16GroupedGateUp(const void* gate, const void* up, const __half* x,
+                            const std::int32_t* tiles, std::uint32_t n_tiles,
                             const std::int32_t* pad_bounds,
                             const std::int32_t* rows_in,
                             const std::int32_t* rows_out, __half* out,
@@ -682,7 +681,11 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
                    std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
                    hipEvent_t z_ready = nullptr, void* fused_state = nullptr,
-                   GdnAlphaBeta projection = {}, GdnPending pending = {});
+                   GdnAlphaBeta projection = {}, GdnPending pending = {},
+                   const std::uint8_t* const* z_streams = nullptr,
+                   std::uint32_t z_stream_stride = 0,
+                   std::uint32_t z_stream_tokens = 0,
+                   std::uint32_t z_stream_col0 = 0);
 
 /// Bytes of the zeroed device state GatedDeltaNet's `fused_state` points to.
 /// With it, a pass of one to eight rows that keeps its convolution history
@@ -752,6 +755,19 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
                       float theta, float eps, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
                       bool prefill = false, const YarnRope& yarn = {});
+
+/// PrepareAttention reading the packed Q/gate/K/V rows straight from staged
+/// NPU block-float streams (stream_stride slices of 1024 columns per token
+/// group of stream_tokens rows) instead of an F32 packed buffer. The values
+/// and arithmetic match NpuDecodeOutput followed by PrepareAttention.
+bool PrepareAttentionStreams(
+    const std::uint8_t* const* streams, std::uint32_t stream_stride,
+    std::uint32_t stream_tokens, std::uint32_t stride, const float* q_gamma,
+    const float* k_gamma, float* q, float* gate, __half* k_cache,
+    __half* v_cache, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t kv_heads, std::uint32_t d, std::uint32_t rotary_dim,
+    const std::uint32_t* start_pos, float theta, float eps, hipStream_t stream,
+    const qwen::vision::DeviceRope* rope, const YarnRope& yarn);
 
 /// NEOX partial rotary on x [t][heads][d] at positions start_pos + t.
 /// Positions are read from device memory (`start_pos` points at the

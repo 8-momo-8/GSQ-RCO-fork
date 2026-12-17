@@ -602,13 +602,10 @@ inline bool PlanNpuWhole(const DeviceModel& model, const NpuGemm& npu,
     total_npu = max_npu;
   // Even chunks must cover what the NPU chunks leave (each at most max_rows).
   while (total_npu + 512 <= max_npu &&
-         n - total_npu >
-             static_cast<std::uint64_t>(even_count) * max_rows)
+         n - total_npu > static_cast<std::uint64_t>(even_count) * max_rows)
     total_npu += 512;
-  if (total_npu > n ||
-      n - total_npu < static_cast<std::uint64_t>(even_count) ||
-      n - total_npu >
-          static_cast<std::uint64_t>(even_count) * max_rows) {
+  if (total_npu > n || n - total_npu < static_cast<std::uint64_t>(even_count) ||
+      n - total_npu > static_cast<std::uint64_t>(even_count) * max_rows) {
     return false;
   }
   const std::uint32_t odd_units = static_cast<std::uint32_t>(total_npu / 512);
@@ -674,22 +671,20 @@ inline bool NpuWholeEnabled() {
   return on;
 }
 
-/// Two-bank prefill defaults on automatically for IQ-expert (GSQ-RCO)
-/// builds and off otherwise; GUFO_TWO_BANK=0/1 overrides either way.
-/// Its block-float rounding can flip near-tie greedy tokens vs the GPU
-/// path, which on repetitive corpora also loses prompt-lookup hits
-/// (UD pack @d32768 tg 157 -> 110), so UD builds stay on the
-/// parity-preserving whole-projection default (measured bit-identical
-/// there). GSQ builds measured faster prefill and decode with no
-/// lookup loss under two-bank, hence the automatic split.
-inline bool NpuTwoBankEnabled(bool iq_experts) {
+/// Two-bank prefill defaults on whenever the NPU is configured;
+/// GUFO_TWO_BANK=0 opts out. Both GSQ-RCO and UD builds measure above the
+/// one-bank/GPU routes with it: UD 8192-token validation against sequential
+/// ranks the reference winner first with rmse 0.249, cosine 0.998, and
+/// 8192+64 greedy outputs match the GPU path; the streamed attention and Z
+/// rows read the same block-float values as the decoded path.
+inline bool NpuTwoBankEnabled() {
   static const int forced = [] {
     const char* v = std::getenv("GUFO_TWO_BANK");
     if (v == nullptr)
       return -1;
     return v[0] != '\0' && v[0] != '0' ? 1 : 0;
   }();
-  const bool on = forced >= 0 ? forced == 1 : iq_experts;
+  const bool on = forced >= 0 ? forced == 1 : true;
   return on && NpuWholeEnabled();
 }
 

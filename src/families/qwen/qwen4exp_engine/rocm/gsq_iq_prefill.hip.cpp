@@ -352,8 +352,8 @@ struct Format<21> {
   static __device__ __forceinline__ Sub sub(const Raw<kWords>& b, int ib) {
     // qs bytes 2 + 8 ib, qh byte 66 + ib, signs 74 + 4 ib, scale 106 + ib / 2.
     const uint32_t qh = (b.w[(66 + ib) / 4] >> (8 * ((66 + ib) % 4))) & 0xffu;
-    const uint32_t sb = (b.w[(106 + ib / 2) / 4] >> (8 * ((106 + ib / 2) % 4))) &
-                        0xffu;
+    const uint32_t sb =
+        (b.w[(106 + ib / 2) / 4] >> (8 * ((106 + ib / 2) % 4))) & 0xffu;
     const float d =
         half_bits(b.w[0]) *
         static_cast<float>(1 + 2 * ((ib & 1) ? (sb >> 4) : (sb & 0x0fu)));
@@ -368,15 +368,71 @@ struct Format<21> {
                                                 uint32_t* out) {
     const int b0 = 2 * l, b1 = b0 + 1;
     const uint32_t i0 =
-        ((s.q[b0 / 4] >> (8 * (b0 % 4))) & 0xffu) |
-        (((s.aux >> b0) & 1u) << 8);
+        ((s.q[b0 / 4] >> (8 * (b0 % 4))) & 0xffu) | (((s.aux >> b0) & 1u) << 8);
     const uint32_t i1 =
-        ((s.q[b1 / 4] >> (8 * (b1 % 4))) & 0xffu) |
-        (((s.aux >> b1) & 1u) << 8);
+        ((s.q[b1 / 4] >> (8 * (b1 % 4))) & 0xffu) | (((s.aux >> b1) & 1u) << 8);
     const uint2 g0 = t.grid[i0], g1 = t.grid[i1];
     const uint32_t sg = (s.signs >> (8 * l)) & 0xffu;
-    Format<16>::apply(make_uint4(g0.x, g0.y, g1.x, g1.y), t.signs[sg],
-                      s.scale, out);
+    Format<16>::apply(make_uint4(g0.x, g0.y, g1.x, g1.y), t.signs[sg], s.scale,
+                      out);
+  }
+};
+
+/* IQ4_XS (136 bytes): d, scales_h (4 x 6-bit high scale bits), four
+ * scales_l bytes (two 6-bit low nibbles each), then 128 nibble bytes. Each
+ * 32-value sub-block ib has 16 qs bytes: byte j holds value j in its low
+ * nibble and value j + 16 in its high nibble; its scale is
+ * d * (ls - 32). The 16-entry codebook is small enough to pack every pair of
+ * codes into one half2 word in LDS, so decode is two LDS loads per group. */
+template<>
+struct Format<23> {
+  static constexpr int kBytes = 136, kWords = 34;
+  static constexpr bool kAligned = true;
+  static constexpr bool kShareActivations = false;
+  struct Tables {
+    uint32_t pair[256];
+  };
+  static __device__ void fill(Tables& t, int tid) {
+    const int lo = tid >> 4, hi = tid & 15;
+    t.pair[tid] = pack_half2(static_cast<float>(kvalues_iq4nl[lo]),
+                             static_cast<float>(kvalues_iq4nl[hi]));
+  }
+  struct Sub {
+    uint32_t q[4];   // the sub-block's 16 qs bytes
+    uint32_t scale;  // half2 (s, s)
+  };
+  static __device__ __forceinline__ Sub sub(const Raw<kWords>& b, int ib) {
+    const uint32_t sh = b.w[0] >> 16;
+    const uint32_t sl = b.w[1];
+    const uint32_t ls = ((sl >> (8 * (ib / 2) + 4 * (ib & 1))) & 0x0Fu) |
+                        (((sh >> (2 * ib)) & 0x03u) << 4);
+    const float scale =
+        half_bits(b.w[0]) * (static_cast<float>(static_cast<int>(ls)) - 32.0f);
+    Sub s;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      s.q[i] = b.w[2 + 4 * ib + i];
+    s.scale = pack_half2(scale, scale);
+    return s;
+  }
+  static __device__ __forceinline__ void decode(const Sub& s, int l,
+                                                const Tables& t,
+                                                uint32_t* out) {
+    const int wbase = (l & 1) * 2;
+    const int shift = l >= 2 ? 4 : 0;
+    const half2_t scale = __builtin_bit_cast(half2_t, s.scale);
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+      const uint32_t word = s.q[wbase + w];
+      const uint32_t c0 = (word >> (shift + 0)) & 0x0Fu;
+      const uint32_t c1 = (word >> (shift + 8)) & 0x0Fu;
+      const uint32_t c2 = (word >> (shift + 16)) & 0x0Fu;
+      const uint32_t c3 = (word >> (shift + 24)) & 0x0Fu;
+      const half2_t a = __builtin_bit_cast(half2_t, t.pair[c0 * 16 + c1]);
+      const half2_t b = __builtin_bit_cast(half2_t, t.pair[c2 * 16 + c3]);
+      out[2 * w] = __builtin_bit_cast(uint32_t, a* scale);
+      out[2 * w + 1] = __builtin_bit_cast(uint32_t, b* scale);
+    }
   }
 };
 
@@ -428,9 +484,8 @@ __global__ __launch_bounds__(256) void routed_iq_f16_kernel(
 #pragma unroll
   for (int p = 0; p < 2; ++p) {
     row[p] = r_wave + (kPair ? 0 : 16 * p) + lane % 16;
-    const uint8_t* base =
-        (kPair && p) ? w1 + (uint64_t)expert * expert_bytes
-                     : w0 + (uint64_t)expert * expert_bytes;
+    const uint8_t* base = (kPair && p) ? w1 + (uint64_t)expert * expert_bytes
+                                       : w0 + (uint64_t)expert * expert_bytes;
     wp[p] = base + (uint64_t)(row[p] < m ? row[p] : m - 1) * row_bytes;
   }
 
@@ -492,7 +547,8 @@ __global__ __launch_bounds__(256) void routed_iq_f16_kernel(
       for (int p = 0; p < 2; ++p) {
         const uint32_t shift =
             static_cast<uint32_t>(reinterpret_cast<uintptr_t>(wp[p]) +
-                                  sb * F::kBytes) & 3u;
+                                  sb * F::kBytes) &
+            3u;
         if (shift != 0)
           blk[p] = realign(blk[p], shift);
       }
@@ -618,11 +674,11 @@ bool RoutedIqF16Gemm(const void* gate, const void* up, int type,
                      const __half* x, std::uint32_t x_div,
                      const std::int32_t* tiles, std::uint32_t n_tiles,
                      const std::int32_t* pad_bounds,
-                     const std::int32_t* rows_slot, __half* out,
-                     std::size_t m, std::size_t k, hipStream_t stream) {
+                     const std::int32_t* rows_slot, __half* out, std::size_t m,
+                     std::size_t k, hipStream_t stream) {
   if (x == nullptr || out == nullptr || rows_slot == nullptr ||
-      pad_bounds == nullptr || m == 0 || k == 0 || k % 256 != 0 || n_tiles == 0 ||
-      x_div == 0 || m > 65535) {
+      pad_bounds == nullptr || m == 0 || k == 0 || k % 256 != 0 ||
+      n_tiles == 0 || x_div == 0 || m > 65535) {
     return false;
   }
   const auto* a = static_cast<const uint8_t*>(gate);
@@ -652,6 +708,9 @@ bool RoutedIqF16Gemm(const void* gate, const void* up, int type,
       break;
     case 22:
       call(std::integral_constant<int, 22>{});
+      break;
+    case 23:
+      call(std::integral_constant<int, 23>{});
       break;
     default:
       return false;

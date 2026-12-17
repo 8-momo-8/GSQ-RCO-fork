@@ -13,9 +13,9 @@
 
 namespace gufo::models::qwen4exp::d2 {
 
-inline constexpr int kHead = 128, kBlock = 8, kTopK = 16, kRank = 256,
-                     kFeatures = 5,  // target layers
-    kShortlist = 64;                 // head rows rescored exactly per draft row
+inline constexpr int kHead = 128, kBlock = 8, kTopK = 16, kMaxTopK = 32,
+                     kRank = 256, kFeatures = 5,  // target layers
+    kShortlist = 64;  // head rows rescored exactly per draft row
 
 /// A drafter's widths. The kernels are compiled for each of kShapes, and a
 /// launch takes its drafter's Shape.
@@ -182,33 +182,34 @@ inline std::size_t TopKWorkspace(int rows, int n) {
 /// kShortlist.
 void Rescore(hipStream_t s, const Shape& sh, const void* head,
              const _Float16* h, const int* ids, int rows, float* out);
-/// The 16 best (value, id) of each row's kShortlist pairs.
+/// The `kout` best (value, id) of each row's kShortlist pairs (kout 16 or
+/// 32).
 void Top16OfList(hipStream_t s, const float* v, const int* id, int rows,
-                 float* vals, int* ids);
+                 float* vals, int* ids, int kout = kTopK);
 
 /// The candidate path walk of one block per session: for proposal j (0..n-1),
 /// score[c] = vals[j][c] + <P[pred] * hid[j], S[ids[j][c]]> (cap > 0: cap *
-/// tanh(score / cap)) over the 16 candidates, pred the previous choice (the
+/// tanh(score / cap)) over the top_k candidates, pred the previous choice (the
 /// anchor at j = 0). Greedy (temperature 0): the argmax (first among ties in
 /// candidate order), conf = its softmax probability. Sampled: p =
 /// softmax(score / T) restricted to the smallest prefix (score order) whose
 /// mass reaches top_p and to p >= min_p * max p, as 2^24-unit masses
-/// (floor, the remainder to the best candidate; `mass` [n][16]); the
+/// (floor, the remainder to the best candidate; `mass` [n][kout]); the
 /// candidate where the running mass (candidate order) passes u[j] * 2^24;
 /// conf = its mass / 2^24. The codebook rows come gathered as F32: the
 /// successor rows of every candidate, the predecessor rows of every
 /// candidate (a proposal's choice is the next one's predecessor) and of the
 /// anchor.
 struct SelectSeq {
-  const float* vals;  // [7][16]
-  const int* ids;     // [7][16]
+  const float* vals;  // [7][kout]
+  const int* ids;     // [7][kout]
   const float* hid;   // [7][256] (rows 1..7 of the block)
-  const float* sf;    // [7][16][256] S[ids]
-  const float* pf;    // [7][16][256] P[ids]
+  const float* sf;    // [7][kout][256] S[ids]
+  const float* pf;    // [7][kout][256] P[ids]
   const float* pa;    // [256] P[anchor]
   int* tokens;        // [7]
   float* conf;        // [7]
-  unsigned* mass;     // [7][16] (greedy: the softmax masses)
+  unsigned* mass;     // [7][kout] (greedy: the softmax masses)
   int n;
   float temperature;  // 0: greedy
   float top_p;
@@ -219,6 +220,7 @@ inline constexpr int kMaxSelect = 8;
 struct SelectBatch {
   SelectSeq seq[kMaxSelect];
   int count;
+  int top_k = kTopK;
 };
 void Select(hipStream_t s, float cap, const SelectBatch& b);
 
@@ -241,7 +243,7 @@ void RescoreTable(hipStream_t s, const Shape& sh, const void* head,
 /// its table's scores (`tab` [rows][kTableRows]).
 void Top16OfListTable(hipStream_t s, const float* v, const int* id,
                       const float* tab, const TableBatch& b, int rows,
-                      float* vals, int* ids);
+                      float* vals, int* ids, int kout = kTopK);
 
 inline constexpr int kMaxGemvMats = 12;
 /// Rows of a row-invariant Q4_K or Q6_K GemvK (context encoding).

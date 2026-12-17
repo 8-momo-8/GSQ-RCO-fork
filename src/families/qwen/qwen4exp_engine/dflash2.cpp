@@ -103,8 +103,8 @@ DflashPack OpenDflashPack(const std::string& path) {
         out.config.emplace(std::move(name), std::move(value));
     } else if (tag == "t") {
       std::uint64_t d0 = 0, d1 = 0, offset = 0, tensor_bytes = 0;
-      if (!(fields >> type >> d0 >> d1 >> offset >> tensor_bytes) ||
-          d0 == 0 || d1 == 0 || offset > size - data_offset ||
+      if (!(fields >> type >> d0 >> d1 >> offset >> tensor_bytes) || d0 == 0 ||
+          d1 == 0 || offset > size - data_offset ||
           tensor_bytes > size - data_offset - offset)
         throw std::runtime_error("invalid DFlash2 pack tensor record");
       GgmlType ggml_type;
@@ -116,9 +116,9 @@ DflashPack OpenDflashPack(const std::string& path) {
         throw std::runtime_error("unsupported DFlash2 pack tensor type " +
                                  type);
       const std::uint64_t elements = d0 * d1;
-      const std::uint64_t expected =
-          ggml_type == GgmlType::kQ4_0 ? (elements / 32) * 18
-                                       : elements * sizeof(float);
+      const std::uint64_t expected = ggml_type == GgmlType::kQ4_0
+                                         ? (elements / 32) * 18
+                                         : elements * sizeof(float);
       if (elements / d0 != d1 || expected != tensor_bytes ||
           (ggml_type == GgmlType::kQ4_0 && elements % 32 != 0))
         throw std::runtime_error("DFlash2 pack tensor size mismatch: " + name);
@@ -129,8 +129,8 @@ DflashPack OpenDflashPack(const std::string& path) {
         throw std::runtime_error("duplicate DFlash2 pack tensor");
     } else if (tag == "end") {
       break;
-    } else if (!line.empty() && line.find_first_not_of(" \t\r") !=
-                                    std::string::npos) {
+    } else if (!line.empty() &&
+               line.find_first_not_of(" \t\r") != std::string::npos) {
       throw std::runtime_error("unknown DFlash2 pack header record");
     }
   }
@@ -154,6 +154,7 @@ struct Dflash2::Impl {
   float theta = 1e4f, eps = 1e-6f, softcap = 0.f;
   bool causal = false;  // dflash.attention.causal: block-causal attention
   int mask_id = 0;
+  int top_k = d2::kTopK;
   int head_rows = 0;
   void* head2 = nullptr;  // draft-only Q2_K copy of the target head
 
@@ -379,13 +380,39 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
                      std::get_if<std::vector<std::int64_t>>(&m->value))
           spec.target_layers = *vi;
       }
+      const std::string_view tap =
+          r.GetMetadataString("dflash.target_feature_tap").value_or("");
       const std::string_view f =
           r.GetMetadataString("dflash.target_feature").value_or("");
-      if (f == "hc_mixed")
-        spec.feature = Feature::kMixedRead;
-      else if (!f.empty() && f != "stream_mean")
+      auto map_feature = [](std::string_view value) -> std::optional<Feature> {
+        if (value.empty())
+          return std::nullopt;
+        if (value == "hc_mixed" || value == "attn_mix" || value == "attn_input")
+          return Feature::kMixedRead;
+        if (value == "stream_mean" || value == "hc_mean" ||
+            value == "layer_input")
+          return Feature::kStreamMean;
         throw std::runtime_error("unsupported DFlash2 target feature " +
-                                 std::string(f));
+                                 std::string(value));
+      };
+      if (const auto tf = map_feature(tap))
+        spec.feature = *tf;
+      if (const auto tf = map_feature(f)) {
+        if (!tap.empty() && spec.feature != *tf)
+          throw std::runtime_error("conflicting DFlash2 target feature taps");
+        spec.feature = *tf;
+      }
+      if (tap.empty() && f.empty()) {
+        if (path.find("attn_mix") != std::string::npos)
+          spec.feature = Feature::kMixedRead;
+        else if (path.find("hc_mean") == std::string::npos &&
+                 path.find("stream_mean") == std::string::npos &&
+                 D.sh.embd == d2::kQwen4Shape.embd)
+          // Published Qwen4 drafters (RadixArk, incoai and their quants)
+          // train on the attention input; only dymoo's explicit hc_mean
+          // track uses the stream mean without recording the tap.
+          spec.feature = Feature::kMixedRead;
+      }
       D.theta = r.GetMetadataFloat32("dflash.rope.freq_base").value_or(1e4f);
       D.eps = r.GetMetadataFloat32("dflash.attention.layer_norm_rms_epsilon")
                   .value_or(1e-6f);
@@ -428,15 +455,22 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
       if (dim("head_dim") != d2::kHead)
         throw std::runtime_error("unsupported DFlash2 pack head dimension");
       if (dim("vocab") != target.vocab)
-        throw std::runtime_error("DFlash2 pack vocabulary does not match target");
+        throw std::runtime_error(
+            "DFlash2 pack vocabulary does not match target");
     }
     const d2::Shape& sh = D.sh;
     const int E = sh.embd;
-    if (spec.layers != kLayers || !d2::KnownShape(sh) || spec.block != B ||
+    // A causal block-16 drafter (dymoo) runs up to 7 drafts here: the first
+    // 8 rows of its causal block have the same attention and convolution
+    // context as a block-8 draft.
+    const bool block_ok = spec.block == B || (spec.block == 16 && D.causal);
+    if (spec.layers != kLayers || !d2::KnownShape(sh) || !block_ok ||
         spec.conv_kernel != 2 || spec.conv_group != 16 ||
-        spec.rank != d2::kRank || spec.top_k != d2::kTopK ||
+        spec.rank != d2::kRank ||
+        (spec.top_k != d2::kTopK && spec.top_k != d2::kMaxTopK) ||
         spec.window != static_cast<int>(kWindow))
       throw std::runtime_error("unsupported DFlash2 hyperparameters");
+    D.top_k = spec.top_k;
     if (E != target.width)
       throw std::runtime_error("DFlash2 width " + std::to_string(E) +
                                " is not the target's hidden size " +
@@ -556,8 +590,8 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     D.a16 = D.Alloc<_Float16>(R * sh.ff);
     D.q = D.Alloc<float>(R * sh.q());
     D.o16 = D.Alloc<_Float16>(R * sh.q());
-    D.succ_f = D.Alloc<float>(R * d2::kTopK * d2::kRank);
-    D.pred_f = D.Alloc<float>(R * d2::kTopK * d2::kRank);
+    D.succ_f = D.Alloc<float>(R * D.top_k * d2::kRank);
+    D.pred_f = D.Alloc<float>(R * D.top_k * d2::kRank);
     D.panc_f = D.Alloc<float>(static_cast<std::size_t>(S) * d2::kRank);
     D.k = D.Alloc<float>(R * sh.kv());
     D.v = D.Alloc<float>(R * sh.kv());
@@ -576,14 +610,14 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     D.wsa = D.Alloc<float>(static_cast<std::size_t>(S) * AttnWs(sh));
     D.tk_ws =
         D.Alloc<float>(d2::TopKWorkspace(static_cast<int>(R), D.head_rows));
-    D.tk_vals = D.Alloc<float>(R * d2::kTopK);
-    D.tk_ids = D.Alloc<int>(R * d2::kTopK);
+    D.tk_vals = D.Alloc<float>(R * D.top_k);
+    D.tk_ids = D.Alloc<int>(R * D.top_k);
     D.mask = D.Alloc<float>(E);
     D.d_anchor = D.Alloc<int>(S);
     D.d_pos = D.Alloc<int>(S);
     D.d_tok = D.Alloc<int>(R);
     D.d_conf = D.Alloc<float>(R);
-    D.d_mass = D.Alloc<unsigned>(R * d2::kTopK);
+    D.d_mass = D.Alloc<unsigned>(R * D.top_k);
     // GEMV activation scratch: kInjectRows rows of up to feat() inputs
     const std::size_t qrows = kInjectRows;
     D.qa = D.Alloc<char>(qrows * sh.feat());
@@ -598,7 +632,7 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
                             sh.kv());
     Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_in), 2 * S * sizeof(int)),
           "pinned");
-    D.h_out_bytes = R * (2 * sizeof(int) + d2::kTopK * 2 * sizeof(int));
+    D.h_out_bytes = R * (2 * sizeof(int) + D.top_k * 2 * sizeof(int));
     Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_out), D.h_out_bytes),
           "pinned");
     // The mask row: the target's embedding of the mask token.
@@ -612,6 +646,7 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     out->weight_bytes_ = total;
     out->width_ = static_cast<std::size_t>(E);
     out->feature_ = feature;
+    out->top_k_ = D.top_k;
     out->target_layers_ = layers;
     return out;
   } catch (const std::exception& e) {
@@ -837,6 +872,7 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
   bool invariant = false;
   for (int g = 0; g < ns; ++g) {
     req[g].n = std::clamp(req[g].n, 0, kMaxDraft);
+    req[g].top_k = D.top_k;
     nmax = std::max(nmax, req[g].n);
     invariant = invariant || (ns > 1 && req[g].sampled);
     D.h_in[g] = req[g].anchor;
@@ -965,16 +1001,17 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
                 .rows = req[g].n};
         d2::RescoreTable(s, sh, D.target.output, hh, tb, D.tab_x);
         d2::Top16OfListTable(s, D.cand_x, D.cand_i, D.tab_x, tb, hrows,
-                             D.tk_vals, D.tk_ids);
+                             D.tk_vals, D.tk_ids, D.top_k);
       } else {
-        d2::Top16OfList(s, D.cand_x, D.cand_i, hrows, D.tk_vals, D.tk_ids);
+        d2::Top16OfList(s, D.cand_x, D.cand_i, hrows, D.tk_vals, D.tk_ids,
+                        D.top_k);
       }
     }
     // the selector's GEMV reads the Q2_K head's int8 copy of the rows
     D.Gemv(s, D.sel_hidden, d2::kRank, E, hh, D.hid, hrows, true, invariant);
-    d2::DequantRows256(s, D.scb.type, D.scb.w, D.tk_ids, hrows * d2::kTopK,
+    d2::DequantRows256(s, D.scb.type, D.scb.w, D.tk_ids, hrows * D.top_k,
                        D.succ_f);
-    d2::DequantRows256(s, D.pcb.type, D.pcb.w, D.tk_ids, hrows * d2::kTopK,
+    d2::DequantRows256(s, D.pcb.type, D.pcb.w, D.tk_ids, hrows * D.top_k,
                        D.pred_f);
     d2::DequantRows256(s, D.pcb.type, D.pcb.w, D.d_anchor, ns, D.panc_f);
   };
@@ -1029,20 +1066,21 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
   }
   d2::SelectBatch sb{};
   sb.count = 0;
+  sb.top_k = D.top_k;
   for (int g = 0; g < ns; ++g) {
     if (req[g].n == 0)
       continue;
     d2::SelectSeq& q = sb.seq[sb.count++];
     const std::size_t o = static_cast<std::size_t>(off[g]);
-    q.vals = D.tk_vals + o * d2::kTopK;
-    q.ids = D.tk_ids + o * d2::kTopK;
+    q.vals = D.tk_vals + o * D.top_k;
+    q.ids = D.tk_ids + o * D.top_k;
     q.hid = D.hid + o * d2::kRank;
-    q.sf = D.succ_f + o * d2::kTopK * d2::kRank;
-    q.pf = D.pred_f + o * d2::kTopK * d2::kRank;
+    q.sf = D.succ_f + o * D.top_k * d2::kRank;
+    q.pf = D.pred_f + o * D.top_k * d2::kRank;
     q.pa = D.panc_f + static_cast<std::size_t>(g) * d2::kRank;
     q.tokens = D.d_tok + o;
     q.conf = D.d_conf + o;
-    q.mass = D.d_mass + o * d2::kTopK;
+    q.mass = D.d_mass + o * D.top_k;
     q.n = req[g].n;
     q.temperature = req[g].sampled ? std::max(req[g].temperature, 1e-3f) : 0.f;
     q.top_p = req[g].top_p;
@@ -1055,22 +1093,20 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
   int* out_tok = reinterpret_cast<int*>(D.h_out);
   float* out_conf = reinterpret_cast<float*>(out_tok + hr);
   int* out_ids = reinterpret_cast<int*>(out_conf + hr);
-  unsigned* out_mass = reinterpret_cast<unsigned*>(out_ids + hr * d2::kTopK);
+  unsigned* out_mass = reinterpret_cast<unsigned*>(out_ids + hr * D.top_k);
   bool any_candidates = false;
   for (int g = 0; g < ns; ++g)
-    any_candidates =
-        any_candidates ||
-        ((req[g].sampled || req[g].constrained) &&
-         req[g].n > 0);
+    any_candidates = any_candidates ||
+                     ((req[g].sampled || req[g].constrained) && req[g].n > 0);
   Check(hipMemcpyAsync(out_tok, D.d_tok, hr * 4, hipMemcpyDeviceToHost, s),
         "drafts");
   Check(hipMemcpyAsync(out_conf, D.d_conf, hr * 4, hipMemcpyDeviceToHost, s),
         "confidence");
   if (any_candidates) {
-    Check(hipMemcpyAsync(out_ids, D.tk_ids, hr * d2::kTopK * 4,
+    Check(hipMemcpyAsync(out_ids, D.tk_ids, hr * D.top_k * 4,
                          hipMemcpyDeviceToHost, s),
           "candidates");
-    Check(hipMemcpyAsync(out_mass, D.d_mass, hr * d2::kTopK * 4,
+    Check(hipMemcpyAsync(out_mass, D.d_mass, hr * D.top_k * 4,
                          hipMemcpyDeviceToHost, s),
           "masses");
   }
@@ -1085,14 +1121,13 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
       rq.confidence[j] = out_conf[o + j];
       rq.top[j] = rq.confidence[j];  // greedy draws the top candidate
       if (rq.sampled || rq.constrained) {
-        std::memcpy(rq.ids[j].data(), out_ids + (o + j) * d2::kTopK,
-                    d2::kTopK * 4);
-        std::memcpy(rq.mass[j].data(), out_mass + (o + j) * d2::kTopK,
-                    d2::kTopK * 4);
+        std::memcpy(rq.ids[j].data(), out_ids + (o + j) * D.top_k, D.top_k * 4);
+        std::memcpy(rq.mass[j].data(), out_mass + (o + j) * D.top_k,
+                    D.top_k * 4);
       }
       if (rq.sampled) {
-        const std::uint32_t top =
-            *std::max_element(rq.mass[j].begin(), rq.mass[j].end());
+        const std::uint32_t top = *std::max_element(
+            rq.mass[j].begin(), rq.mass[j].begin() + rq.top_k);
         rq.top[j] = static_cast<float>(top) / static_cast<float>(1U << 24);
       }
     }

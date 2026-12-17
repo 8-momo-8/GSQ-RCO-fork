@@ -355,7 +355,7 @@ int qwen4exp_mmq_moe_impl(
 static bool is_iq_expert_format(ggml_type type) {
   return type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
          type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS ||
-         type == GGML_TYPE_IQ3_S;
+         type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS;
 }
 
 static int moe_vector_projection(int weight_type, const void* W,
@@ -841,6 +841,10 @@ extern "C" int qwen4exp_mmq_iq_moe_raw(
             return qwen4exp_mmq_moe_impl<GGML_TYPE_IQ3_S>(
                 "qwen4exp_mmq_iq3_s_moe_raw", W, X, ids, out, M, K, n_tokens,
                 n_experts, n_expert_used, stream, nullptr, nullptr);
+        case GGML_TYPE_IQ4_XS:
+            return qwen4exp_mmq_moe_impl<GGML_TYPE_IQ4_XS>(
+                "qwen4exp_mmq_iq4_xs_moe_raw", W, X, ids, out, M, K, n_tokens,
+                n_experts, n_expert_used, stream, nullptr, nullptr);
         default:
             fprintf(stderr, "qwen4exp_mmq_iq_moe_raw: unsupported weight type %d\n",
                     weight_type);
@@ -1048,5 +1052,7 @@ template void mul_mat_q_case<GGML_TYPE_IQ2_S>(
 template void mul_mat_q_case<GGML_TYPE_IQ3_XXS>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_IQ3_S>(
+    ggml_backend_hip_context&, const mmq_args&, hipStream_t);
+template void mul_mat_q_case<GGML_TYPE_IQ4_XS>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 } // namespace qwen4exp_mmq

@@ -2921,6 +2921,11 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
           launch_moe<GGML_TYPE_Q6_K>(weights, input, ids, output, k, rows,
                                      tokens, experts_used, input_stride, stream);
           break;
+        case GGML_TYPE_IQ4_XS:
+          launch_moe<GGML_TYPE_IQ4_XS>(weights, input, ids, output, k, rows,
+                                       tokens, experts_used, input_stride,
+                                       stream);
+          break;
         case GGML_TYPE_IQ2_XXS:
           if (k == 512 && dst_slots == nullptr && IqDownPairsEnabled()) {
             launch_moe_iq_down_pairs<GGML_TYPE_IQ2_XXS>(weights, input, ids, output,
@@ -3149,6 +3154,11 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
                                            rows, tokens, experts_used,
                                            input_stride, stream);
         break;
+      case GGML_TYPE_IQ4_XS:
+        launch_moe_grouped<GGML_TYPE_IQ4_XS>(gate, up, input, groups, output,
+                                            k, rows, tokens, experts_used,
+                                            input_stride, stream);
+        break;
       // GSQ-RCO's IQ experts: the grouped kernel takes each format's traits,
       // so gate and up share one Q8_1 read of the batch's activations.
       case GGML_TYPE_IQ2_XXS:
@@ -3230,6 +3240,11 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
       launch_moe_gated_one<GGML_TYPE_IQ3_S>(gate, up, input, ids, output, k,
                                             rows, input_stride, experts_used,
                                             stream, down_q8);
+      break;
+    case GGML_TYPE_IQ4_XS:
+      launch_moe_gated_one<GGML_TYPE_IQ4_XS>(gate, up, input, ids, output, k,
+                                             rows, input_stride, experts_used,
+                                             stream, down_q8);
       break;
     default:
       GGML_ABORT("unsupported gated vector weight format");

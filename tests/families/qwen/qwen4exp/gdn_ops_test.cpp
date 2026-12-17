@@ -1487,6 +1487,98 @@ void CheckChainedPasses() {
 
 }  // namespace
 
+void CheckStreamedZ() {
+  constexpr std::uint32_t kTokens = 37;
+  const std::uint32_t slices = (kChannels + kZ) / 1024;
+  if (slices * 1024 != kChannels + kZ || kChannels % 1024 != 0)
+    throw std::runtime_error("GDN z stream test geometry is not whole slices");
+  const std::uint32_t padded = (kTokens + 511) / 512 * 512;
+  const std::size_t slice_bytes = std::size_t{padded} * 1024 / 8 * 9;
+  std::vector<std::unique_ptr<HipBuffer<std::uint8_t>>> streams;
+  streams.reserve(slices);
+  std::vector<const std::uint8_t*> table(slices);
+  std::uint32_t seed = 0x2A17BEEFU;
+  for (std::uint32_t s = 0; s < slices; ++s) {
+    std::vector<std::uint8_t> bytes(slice_bytes);
+    for (std::size_t i = 0; i < slice_bytes; i += 9) {
+      bytes[i] = static_cast<std::uint8_t>(123u + (NextRandom(&seed) & 7u));
+      for (int j = 1; j < 9; ++j)
+        bytes[i + j] = static_cast<std::uint8_t>(NextRandom(&seed) & 0xFFU);
+    }
+    streams.push_back(std::make_unique<HipBuffer<std::uint8_t>>(slice_bytes));
+    CheckHip(hipMemcpy(streams.back()->get(), bytes.data(), slice_bytes,
+                       hipMemcpyHostToDevice),
+             "z stream upload");
+    table[s] = streams.back()->get();
+  }
+  HipBuffer<const std::uint8_t*> d_table(slices);
+  CheckHip(hipMemcpy(d_table.get(), table.data(),
+                     table.size() * sizeof(table[0]), hipMemcpyHostToDevice),
+           "z stream table upload");
+  const std::size_t z_count = std::size_t{kTokens} * kZ;
+  HipBuffer<float> d_z(z_count);
+  const std::uint32_t z_slice0 = kChannels / 1024;
+  const std::uint32_t z_slices = kZ / 1024;
+  for (std::uint32_t s = 0; s < z_slices; ++s)
+    q::NpuDecodeOutput(streams[z_slice0 + s]->get(), d_z.get(), kTokens, 1024,
+                       kZ, s * 1024, false, nullptr);
+  const std::size_t qkv_count = std::size_t{kTokens} * kChannels;
+  const std::size_t state_count = std::size_t{kVHeads} * kDim * kDim;
+  const std::size_t conv_state_count = std::size_t{kKernel - 1} * kChannels;
+  const std::size_t scratch_count = std::size_t{kTokens + kKernel} * kChannels;
+  const std::size_t qn_count = std::size_t{kTokens} * kKHeads * kDim;
+  const std::size_t raw_count = std::size_t{kTokens} * kVHeads * kDim;
+  HipBuffer<float> d_qkv(qkv_count),
+      d_alpha(std::size_t{kTokens} * 2 * kVHeads),
+      d_conv_w(std::size_t{kChannels} * kKernel), d_a(kVHeads), d_dt(kVHeads),
+      d_norm(kDim), d_scratch(scratch_count), d_qn(qn_count), d_kn(qn_count),
+      d_raw(raw_count);
+  Upload(&d_qkv, MakeValues(qkv_count, 0x1234ABCDU, 1.0F));
+  Upload(&d_alpha,
+         MakeValues(std::size_t{kTokens} * 2 * kVHeads, 0xBADC0FFEU, 2.0F));
+  Upload(&d_conv_w,
+         MakeValues(std::size_t{kChannels} * kKernel, 0xDEADBEEFU, 0.5F));
+  Upload(&d_a, MakeValues(kVHeads, 0xC0FFEE11U, 1.0F, -1.5F));
+  Upload(&d_dt, MakeValues(kVHeads, 0xFEEDFACEU, 1.0F));
+  Upload(&d_norm, MakeValues(kDim, 0x600DCAFEU, 0.5F, 1.0F));
+  const auto conv0 = MakeValues(conv_state_count, 0x13579BDFU, 1.0F);
+  const auto state0 = MakeValues(state_count, 0x2468ACE0U, 0.1F);
+  HipBuffer<float> d_state_ref(state_count), d_state_out(state_count),
+      d_conv_ref(conv_state_count), d_conv_out(conv_state_count),
+      d_out_ref(z_count), d_out_out(z_count);
+  Upload(&d_state_ref, state0);
+  Upload(&d_conv_ref, conv0);
+  q::GatedDeltaNet(d_qkv.get(), kChannels, d_z.get(), kZ, d_alpha.get(),
+                   d_conv_w.get(), d_a.get(), d_dt.get(), d_norm.get(),
+                   d_conv_ref.get(), d_scratch.get(), d_qn.get(), d_kn.get(),
+                   d_raw.get(), d_state_ref.get(), d_out_ref.get(), nullptr, {},
+                   {}, kTokens, kKHeads, kVHeads, kDim, kKernel, true, false,
+                   kEps, nullptr);
+  CheckHip(hipDeviceSynchronize(), "z stream reference");
+  Upload(&d_state_out, state0);
+  Upload(&d_conv_out, conv0);
+  // The streamed run receives a valid z pointer (unused) and the stream table.
+  q::GatedDeltaNet(d_qkv.get(), kChannels, d_z.get(), kZ, d_alpha.get(),
+                   d_conv_w.get(), d_a.get(), d_dt.get(), d_norm.get(),
+                   d_conv_out.get(), d_scratch.get(), d_qn.get(), d_kn.get(),
+                   d_raw.get(), d_state_out.get(), d_out_out.get(), nullptr, {},
+                   {}, kTokens, kKHeads, kVHeads, kDim, kKernel, true, false,
+                   kEps, nullptr, nullptr, q::GdnCheckpoint{}, std::uint32_t{0},
+                   nullptr, nullptr, nullptr, q::GdnAlphaBeta{},
+                   q::GdnPending{}, d_table.get(), slices, 4096, kChannels);
+  CheckHip(hipDeviceSynchronize(), "z stream result");
+  const auto same = [](const auto& a, const auto& b, const char* name) {
+    if (std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) != 0)
+      throw std::runtime_error(std::string("streamed GDN changed ") + name);
+  };
+  same(Download(&d_out_ref, z_count), Download(&d_out_out, z_count), "output");
+  same(Download(&d_state_ref, state_count), Download(&d_state_out, state_count),
+       "state");
+  same(Download(&d_conv_ref, conv_state_count),
+       Download(&d_conv_out, conv_state_count), "conv state");
+  std::cout << "GDN z streams: bit-identical\n";
+}
+
 int main() {
   try {
     // Short batches cover every rollback prefix and the no-snapshot case.
@@ -1516,6 +1608,7 @@ int main() {
       CheckSplitPasses(99, mode, {1U, 7U, 8U, 9U, 40U});
     // Several hundred windows; prefixes end at every position of a window.
     CheckSplitPasses(1031, SplitOutput::kHalf, {1U, 2U, 3U, 4U, 5U, 515U});
+    CheckStreamedZ();
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

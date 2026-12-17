@@ -1572,13 +1572,8 @@ __launch_bounds__(kThreads) __global__ void IndexerDecodeFusedKernel(
         YarnScale(sn, cs, yarn);
       const float a = row[i];
       const float b = row[i + half];
-      if constexpr (kYarn) {
-        row[i] = __fmaf_rn(a, cs, -__fmul_rn(b, sn));
-        row[i + half] = __fmaf_rn(a, sn, __fmul_rn(b, cs));
-      } else {
-        row[i] = a * cs - b * sn;
-        row[i + half] = a * sn + b * cs;
-      }
+      row[i] = __fmaf_rn(a, cs, -__fmul_rn(b, sn));
+      row[i + half] = __fmaf_rn(a, sn, __fmul_rn(b, cs));
     }
     (void)h;
   } else {
@@ -1618,7 +1613,8 @@ __launch_bounds__(kThreads) __global__ void IndexerDecodeFusedKernel(
           YarnScale(sn, cs, yarn);
         const float a = v[p];
         const float bb = v[p + half];
-        outv = i < half ? a * cs - bb * sn : a * sn + bb * cs;
+        outv = i < half ? __fmaf_rn(a, cs, -__fmul_rn(bb, sn))
+                        : __fmaf_rn(a, sn, __fmul_rn(bb, cs));
       }
       if (i < d) {
         blocks[static_cast<std::size_t>(b) * d + i] = __float2half_rn(outv);

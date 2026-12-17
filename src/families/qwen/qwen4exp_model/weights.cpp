@@ -211,11 +211,11 @@ struct Binder {
     // re-encoded as Q8_0 at upload, in any layer. IQ1_M experts are too: the
     // tiled IQ kernels have no IQ1_M tile loader.
     const auto experts = {
-        GgmlType::kQ4_K,    GgmlType::kQ5_K,   GgmlType::kQ6_K,
-        GgmlType::kQ5_1,    GgmlType::kQ8_0,   GgmlType::kBF16,
-        GgmlType::kF16,     GgmlType::kIQ2_XXS, GgmlType::kIQ2_XS,
-        GgmlType::kIQ2_S,   GgmlType::kIQ3_XXS, GgmlType::kIQ3_S,
-        GgmlType::kIQ1_M};
+        GgmlType::kQ4_K,   GgmlType::kQ5_K,    GgmlType::kQ6_K,
+        GgmlType::kQ5_1,   GgmlType::kQ8_0,    GgmlType::kBF16,
+        GgmlType::kF16,    GgmlType::kIQ2_XXS, GgmlType::kIQ2_XS,
+        GgmlType::kIQ2_S,  GgmlType::kIQ3_XXS, GgmlType::kIQ3_S,
+        GgmlType::kIQ4_XS, GgmlType::kIQ1_M};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
@@ -370,6 +370,7 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   }
   w.token_embd = b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1,
                        {GgmlType::kQ8_0, GgmlType::kIQ4_NL, GgmlType::kQ6_K,
+                        GgmlType::kQ5_K, GgmlType::kQ4_K, GgmlType::kIQ4_XS,
                         GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
   w.output =
       b.Get("output.weight", c.hidden_size, c.vocab_size, 1, dense, false);

@@ -13,6 +13,39 @@ __device__ __forceinline__ float SoftplusF(float x) {
   return x > 20.0f ? x : log1pf(__expf(x));
 }
 
+__device__ __forceinline__ float4 NpuGdnStreamZ4(
+    const std::uint8_t* const* streams, std::uint32_t stream_stride,
+    std::uint32_t stream_tokens, std::uint32_t t, std::uint32_t col) {
+  const uint8_t* stream =
+      streams[std::size_t(t / stream_tokens) * stream_stride + (col >> 10)];
+  const uint32_t cc = col & 1023u;
+  constexpr std::uint32_t kTileRowsC = 512;
+  constexpr std::uint32_t kTileN = 128;
+  constexpr std::uint32_t kGroupsPerTile = kTileRowsC * kTileN / 8;
+  constexpr std::uint32_t kTilesN = 1024 / kTileN;
+  const std::uint32_t tl = t % stream_tokens;
+  const std::uint32_t tile_row = tl / kTileRowsC;
+  const std::uint32_t r = tl % kTileRowsC;
+  const std::uint32_t tile_col = cc / kTileN;
+  const std::uint32_t c = cc % kTileN;
+  const std::uint32_t rib = r & 7;
+  const std::uint32_t br = (r >> 3) & 1;
+  const std::uint32_t sr = r >> 4;
+  const std::uint32_t bc = (c >> 3) & 1;
+  const std::uint32_t sc = c >> 4;
+  const std::uint32_t gi = rib | (bc << 3) | (br << 4) | (sc << 5) | (sr << 8);
+  const uint8_t* p =
+      stream +
+      (std::size_t{tile_row * kTilesN + tile_col} * kGroupsPerTile + gi) * 9;
+  const float scale = ldexpf(1.0F, static_cast<int>(p[0]) - 127) / 64.0F;
+  const uint32_t off = 1 + (c & 7);
+  return make_float4(
+      static_cast<float>(static_cast<std::int8_t>(p[off])) * scale,
+      static_cast<float>(static_cast<std::int8_t>(p[off + 1])) * scale,
+      static_cast<float>(static_cast<std::int8_t>(p[off + 2])) * scale,
+      static_cast<float>(static_cast<std::int8_t>(p[off + 3])) * scale);
+}
+
 __global__ void PleGateKernel(const float* key_n, const float* query_n,
                               const float* value, float* gated,
                               std::uint32_t hidden, std::uint32_t streams) {
@@ -718,15 +751,15 @@ constexpr int kGdnRawSplit = 1;
 enum class GdnOutput { kF32, kF32Q8_1, kHalf, kQ8, kRaw };
 
 template<GdnOutput kOutput, int kSplit = 1>
-__launch_bounds__(kGdnPrefillWaves * 32) __global__
-    void GdnPrefillKernel(const float* conv_out, const float* alpha_beta,
-                          const float* a, const float* dt, const float* z,
-                          std::uint32_t z_stride, const float* norm_w,
-                          float* state, float* out, void* out_q8,
-                          __half* out_half, void* out_q8_1,
-                          std::uint32_t out_half_stride, std::uint32_t n_tokens,
-                          std::uint32_t k_heads, std::uint32_t v_heads,
-                          float eps, GdnCheckpoint checkpoint) {
+__launch_bounds__(kGdnPrefillWaves * 32) __global__ void GdnPrefillKernel(
+    const float* conv_out, const float* alpha_beta, const float* a,
+    const float* dt, const float* z, std::uint32_t z_stride,
+    const float* norm_w, float* state, float* out, void* out_q8,
+    __half* out_half, void* out_q8_1, std::uint32_t out_half_stride,
+    std::uint32_t n_tokens, std::uint32_t k_heads, std::uint32_t v_heads,
+    float eps, GdnCheckpoint checkpoint, const std::uint8_t* const* z_streams,
+    std::uint32_t z_stream_stride, std::uint32_t z_stream_tokens,
+    std::uint32_t z_stream_col0) {
   // kSplit blocks share a head (grid.y), each owning d / kSplit of its
   // independent state rows; a row's arithmetic is the same at any split.
   static_assert(kSplit == 1 || kOutput == GdnOutput::kRaw,
@@ -815,8 +848,15 @@ __launch_bounds__(kGdnPrefillWaves * 32) __global__
   const auto load_window = [&](int w, Window& r) {
     const auto t = static_cast<std::size_t>(min((w * kW) + load_token, last));
     r.x0 = *reinterpret_cast<const float4*>(src0 + t * channels);
-    if (kOutput != GdnOutput::kRaw || qk_wave)
+    if (qk_wave) {
       r.x1 = *reinterpret_cast<const float4*>(src1 + t * stride1);
+    } else if constexpr (kOutput != GdnOutput::kRaw) {
+      r.x1 = z_streams != nullptr
+                 ? NpuGdnStreamZ4(z_streams, z_stream_stride, z_stream_tokens,
+                                  static_cast<std::uint32_t>(t),
+                                  z_stream_col0 + h * d + lane * 4)
+                 : *reinterpret_cast<const float4*>(src1 + t * stride1);
+    }
     r.gate = gate_src[t * 2 * v_heads];
   };
   const auto commit_window = [&](const Window& r, int lds, int zslot) {
@@ -1697,20 +1737,24 @@ void HistoryPrefix(const float* in, std::uint32_t stride, const float* history,
                      destination, tokens, channels, history_rows);
 }
 
-bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
-                   std::uint32_t z_stride, const float* alpha_beta,
-                   const float* conv_w, const float* a, const float* dt,
-                   const float* norm_w, float* conv_state, float* conv_scratch,
-                   float* qn, float* kn, float* raw, float* state, float* out,
-                   void* out_q8, RollbackRows state_snapshots,
-                   RollbackRows conv_snapshots, std::uint32_t n_tokens,
-                   std::uint32_t k_heads, std::uint32_t v_heads,
-                   std::uint32_t d, std::uint32_t kernel, bool row_split,
-                   bool convolved, float eps, hipStream_t stream,
-                   __half* out_half, GdnCheckpoint checkpoint,
-                   std::uint32_t out_half_stride, void* out_q8_1,
-                   hipEvent_t z_ready, void* fused_state,
-                   GdnAlphaBeta projection, GdnPending pending) {
+bool GatedDeltaNet(
+    const float* qkv, std::uint32_t qkv_stride, const float* z,
+    std::uint32_t z_stride, const float* alpha_beta, const float* conv_w,
+    const float* a, const float* dt, const float* norm_w, float* conv_state,
+    float* conv_scratch, float* qn, float* kn, float* raw, float* state,
+    float* out, void* out_q8, RollbackRows state_snapshots,
+    RollbackRows conv_snapshots, std::uint32_t n_tokens, std::uint32_t k_heads,
+    std::uint32_t v_heads, std::uint32_t d, std::uint32_t kernel,
+    bool row_split, bool convolved, float eps, hipStream_t stream,
+    __half* out_half, GdnCheckpoint checkpoint, std::uint32_t out_half_stride,
+    void* out_q8_1, hipEvent_t z_ready, void* fused_state,
+    GdnAlphaBeta projection, GdnPending pending,
+    const std::uint8_t* const* z_streams, std::uint32_t z_stream_stride,
+    std::uint32_t z_stream_tokens, std::uint32_t z_stream_col0) {
+  if (z_streams != nullptr &&
+      !(row_split && d == kGdnDim && state_snapshots.rows[0] == nullptr &&
+        z_ready == nullptr))
+    return false;
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
   const std::size_t count = static_cast<std::size_t>(n_tokens) * channels;
   const bool saved_history = !convolved && kernel == kSsmConvTaps &&
@@ -1790,7 +1834,8 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
       out_q8 == nullptr && out_half == nullptr && d == kGdnDim ? out_q8_1
                                                                : nullptr;
   if (row_split && d == kGdnDim && state_snapshots.rows[0] == nullptr) {
-    if (z_ready != nullptr && n_tokens >= kGdnRawMinTokens) {
+    if (z_ready != nullptr && n_tokens >= kGdnRawMinTokens &&
+        z_streams == nullptr) {
       // The Z rows are still being projected on the side stream: run the
       // recurrence now, beside that GEMM (it occupies one block per head),
       // and gate its raw rows once they arrive. Shorter passes keep the
@@ -1801,7 +1846,7 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                          dim3(kGdnPrefillWaves * 32), 0, stream, conv_scratch,
                          alpha_beta, a, dt, z, z_stride, norm_w, state, raw,
                          nullptr, nullptr, nullptr, 0, n_tokens, k_heads,
-                         v_heads, eps, checkpoint);
+                         v_heads, eps, checkpoint, nullptr, 0, 0, 0);
       if (hipStreamWaitEvent(stream, z_ready, 0) != hipSuccess)
         return false;
       const std::uint32_t rows = n_tokens * v_heads;
@@ -1829,7 +1874,8 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                          stream, conv_scratch, alpha_beta, a, dt, z, z_stride,
                          norm_w, state, out, out_q8, out_half, out_q8_1_rows,
                          out_half_stride, n_tokens, k_heads, v_heads, eps,
-                         checkpoint);
+                         checkpoint, z_streams, z_stream_stride,
+                         z_stream_tokens, z_stream_col0);
     };
     if (out_q8 != nullptr) {
       launch(GdnPrefillKernel<GdnOutput::kQ8>);
