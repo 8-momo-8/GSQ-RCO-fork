@@ -2,9 +2,10 @@
 
 Measured results for **Chameleon**, a LoRA-merged quantized finetune of
 Qwen4-35B-A3B (GSQ IQ3_S-family experts and UD-Q4 variants), served with this
-fork (`gsq-rco-iq3` branch, tag `v0.42.0-gsq-rco.1`) on a single
-AMD Strix Halo system. All comparisons are against the corresponding stock
-base model on the identical engine build, draft pack, and commands.
+fork (`gsq-rco-iq3` branch). Sections 1–4 are the 2026-12-15 comparison run
+(tags `.1`–`.4`); section 0 records the 2026-12-17 `.5` update. All comparisons
+are against the corresponding stock base model on the identical engine build,
+draft pack, and commands.
 
 Model files: <https://huggingface.co/8-momo-8/chameleon>
 
@@ -25,6 +26,28 @@ Model files: <https://huggingface.co/8-momo-8/chameleon>
 
 > Speeds are specific to this NPU+GPU engine build on Strix Halo. The GGUF
 > files themselves run in other GGUF engines/GPUs; the numbers do not transfer.
+
+---
+
+## 0 · v0.42.0-gsq-rco.5 update (2026-12-17)
+
+Engine commit `9695d6e5`, GPU-only unless noted, temperature 0.
+
+| Chameleon GSQ six-prompt suite | Prefill t/s | Decode t/s |
+|---|---:|---:|
+| prose_4k | 3254 | 84.7 |
+| code_4k | 3293 | 181.8 |
+| prose_32k | 3274 | 89.1 |
+| code_32k | 3258 | 168.8 |
+| prose_128k | 3111 | 86.5 |
+| code_128k | 3015 | 166.1 |
+| **Mean** | **3201** | **129.5** |
+
+- Warm quick 3-case (`prose_4k`/`code_4k`/`code_32k`): prefill **3254 / 3293 / 3258**, decode **85 / 182 / 176** t/s.
+- With NPU two-bank (`GUFO_NPU_DIR`): `code_32k` prefill **~3.4–3.51k t/s**. IQ prompts below 8192 tokens stay GPU-only without NPU staging.
+- UD-Q4_K_XL quick suite: prefill **3433–3743**, decode **85.2 / 119.2 / 152.2** t/s.
+- Matched A/B vs previous engine commit `66bf9cc5`: prefill **+2.6–3.5%**, quick outputs exact, decode neutral within noise.
+- Cold 41 GB PLE/ngram page cache: ~1.8–2.5k prefill until the table's random-read pages are warm (~10k IOPS floor); no resident RAM loading is enabled by default.
 
 ---
 

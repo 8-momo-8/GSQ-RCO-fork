@@ -5,7 +5,7 @@ Downstream fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) optimized f
 ## Quick start
 
 **Model files:** <https://huggingface.co/8-momo-8/chameleon>  
-**Engine branch:** `gsq-rco-iq3` (tag `v0.42.0-gsq-rco.4`)  
+**Engine branch:** `gsq-rco-iq3` (tag `v0.42.0-gsq-rco.5`; engine commit `9695d6e5`)  
 **Latest results:** [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md)
 
 ### Build from source
@@ -52,13 +52,31 @@ export GUFO_NPU_DIR=$PWD/../tools/npu
 
 Download model files from the HF repo link above. UD-Q4 variant: swap `-m` to `chameleon-ud-Q4.gguf`, `--mmproj` to `mmproj-F16.gguf`, and `--served-model-name` to `CHAM-UD`.
 
-### Test system (2026-12-15)
+### Test system (2026-12-17)
 
 - **Machine:** Ryzen AI MAX+ 395 (16 cores / 32 threads), Radeon 8060S (`gfx1151`, 40 CU, 128 GiB unified memory), XDNA2 NPU (`/dev/accel/accel0`)
 - **Kernel:** Linux 7.3.8-1-cachyos (PREEMPT_DYNAMIC, built with clang/LLD 23.1.5); in-tree `amdgpu` and `amdxdna` drivers
 - **ROCm:** 10.2.0, HIP 7.17.0
 - **Compiler:** system GCC 16.2.1 (host) + clang 23.1.5 (HIP) for this build; ROCm AMD clang 24.0.0 also installed
-- **Gufo:** RelWithDebInfo, `gfx1151` + NPU on (`build/npu-port`), commit `34b6e56d`, Extension API 0.3.97
+- **Gufo:** RelWithDebInfo, `gfx1151` + NPU on (`build/npu-port`), commit `9695d6e5`, Extension API 0.3.106
+
+## Latest release update (v0.42.0-gsq-rco.5, 2026-12-17)
+
+Engine code at `9695d6e5`. The 2026-12-15 tables below are retained as historical results from the `.4` build.
+
+### Current measurements (temp 0, Strix Halo, GPU-only unless noted)
+
+| Measurement | Prefill | Decode |
+|---|---:|---:|
+| Chameleon GSQ six-prompt suite, mean (latest run) | 3,201 t/s | 129.5 t/s |
+| Chameleon GSQ warm quick suite (`prose_4k` / `code_4k` / `code_32k`) | 3,254 / 3,293 / 3,258 t/s | 85 / 182 / 176 t/s |
+| Chameleon GSQ `code_32k` with NPU two-bank (`GUFO_NPU_DIR`) | 3.4–3.51k t/s | — |
+| UD-Q4_K_XL warm quick suite (same three cases) | 3,433–3,743 t/s | 85 / 119 / 152 t/s |
+
+- Matched A/B against the previous engine commit (`66bf9cc5`): prefill **+2.6–3.5%**, quick outputs **exact**, decode neutral within run noise.
+- IQ3_S prefill LUT/realign changes were verified bit-identical by standalone kernel hash; `StackDenseNative` decode outputs exact on the quick suite.
+- **Cold n-gram cache:** the first prompt after the 41 GB BF16 PLE table is evicted from page cache can prefill at only ~1.8–2.5k t/s because the table requires ~10k random 4 KiB reads/s on this SSD. The table is **not** loaded into RAM; warm page cache gives the rates above.
+- NPU note: for IQ builds, `4096–8191`-token prompts now stay GPU-only (no NPU open/staging); NPU whole/two-bank engages at `n >= 8192`.
 
 ## Measured performance (temp 0, Strix Halo, re-measured 2026-12-15)
 
@@ -99,11 +117,12 @@ Full tables: [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md
 
 ## Key features
 
-- **NPU prefill offload:** whole-projection XDNA offload by default (`GUFO_NPU_DIR=tools/npu`). Two-bank lock-step prefill automatic for GSQ IQ builds at ≥8192 tokens. Device opens lazily at first qualifying chunk.
-- **GSQ-RCO IQ3_XXS / IQ3_S / IQ4_XS experts:** full Qwen4 engine support including IQ4_NL row decode.
-- **DFlash2 `.pack` drafter:** pack reader + Q4_0 GEMV, 98.7% acceptance at 32k depth.
+- **NPU prefill offload:** whole-projection XDNA offload by default (`GUFO_NPU_DIR=tools/npu`). GSQ IQ builds keep `4096–8191`-token prompts on the GPU and only open/stage the NPU at `>= 8192`, where lock-step two-bank prefill runs automatically. The device opens lazily at the first qualifying chunk.
+- **GSQ-RCO IQ3_XXS / IQ3_S / IQ4_XS experts:** native mixed-quant support including IQ4_NL row decode, native dense IQ4_XS/Q4_K decode copies, and `StackDenseNative` for linear `ssm_in`.
+- **Exact decode and prefill kernels:** grouped IQ MoE decode, DFlash2-optimized widths, IQ3_S sign LUT/realign prefill path, and native Q6_K output head routes.
+- **DFlash2 `.pack` drafter:** native memory-mapped pack reader + Q4_0 GEMV, exact greedy verification, adaptive width/cost policy.
 - **Reasoning-loop guard:** exact repeating cycles end the reasoning phase (inactive without budget).
-- **Cache-aware serving:** 100 GB on-disk component cache enables long-context checkpoint reuse across sessions.
+- **Cache-aware serving:** on-disk component cache enables long-context checkpoint reuse across sessions.
 
 ## Build
 
@@ -128,15 +147,18 @@ make -C build/npu-port gufo -j16
 
 ## Known limitations
 
-- Two-bank prefill rounding can flip near-tie greedy tokens vs GPU-only path. Defaults off for UD builds (bit-identical to GPU-only), on for GSQ IQ builds (no measured lookup loss).
+- Two-bank prefill rounding can flip near-tie greedy tokens vs GPU-only path on `>= 8192`-token prompts in GSQ IQ builds. `4096–8191`-token prompts stay on the GPU path; UD builds default two-bank off (bit-identical to GPU-only).
+- Cold n-gram table reads are random 4 KiB I/O; without page-cache warmth, prefill is limited by the table's ~10k IOPS storage floor. Do not expect 3.3k+ on an uncached 41 GB table without warming or allowing residency.
 - Short-prompt serve prefill (1.5–2.5k t/s medians) is overhead-bound; headline rates apply to 2k–32k prompts.
 - At xhigh effort some hard items loop in reasoning to token cap with no code. Mitigation: finite caps (8k low / 32k xhigh), keep temperature 0.
 
 ## Release
 
-Branch `gsq-rco-iq3`, latest tag `v0.42.0-gsq-rco.4`. Engine code unchanged since tag `.1`; releases `.2`–`.4` added documentation and run-command improvements.
+Branch `gsq-rco-iq3`, latest tag `v0.42.0-gsq-rco.5` (engine code `9695d6e5`).
+
+Since `.4` this release includes an upstream sync, loop-guard/parity fixes, exact grouped decode kernels, DFlash2 deep-context tuning and quality-safe widths, stacked dense Q4_K/IQ4_XS decode with an IQ3_S prefill LUT/realign fast path, and the IQ NPU staging threshold fix. Earlier `.1`–`.4` tags changed documentation only after `.1`.
 
 ```sh
 git push origin gsq-rco-iq3
-git tag v0.42.0-gsq-rco.4 && git push origin v0.42.0-gsq-rco.4
+git tag v0.42.0-gsq-rco.5 && git push origin v0.42.0-gsq-rco.5
 ```
