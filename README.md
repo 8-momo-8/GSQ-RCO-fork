@@ -81,6 +81,20 @@ Engine code at `b45be14d`. Recommended model: **Plato-v5-Heretic UD-Q4_K_M** wit
 - **qwen4exp:** enable two-bank prefill by default whenever the NPU is configured (UD and GSQ builds); `GUFO_TWO_BANK=0` opts out.
 - **qwen4exp:** keep the adaptive DFlash2 width policy; the width sweep measured adaptive 111.1 t/s against fixed widths 3–7 at 81.2–95.7 t/s.
 
+### NPU build decode (NPU prefill + GPU decode)
+
+`build/npu-port/gufo` with `GUFO_NPU_DIR` set; two-bank prefill is active and decode runs on the GPU path.
+
+| Mode (`-p 2048 -n 128`) | Plato UD-Q4_K_M | Swift UD-Q4_K_XL |
+|---|---:|---:|
+| AR pp2048 / tg128 | 3,612 / **60.1 t/s** | 3,673 / **62.5 t/s** |
+| MTP pp2048 / tg128 | 3,481 / **99.4 t/s** | 3,513 / **99.9 t/s** |
+| DFlash2 `dymoo_q4` pp2048 / tg128 | 3,584 / **91.2 t/s** (62.6% acc) | 3,651 / **112.3 t/s** (68.4% acc) |
+| DFlash2 @32K depth, `-p 2048 -n 256` | — / **208.6–220.5 t/s** | — / **166.1 t/s** |
+
+- Decode is always executed by the GPU kernels; the NPU serves prefill projections only. Offloading decode to XDNA was tested and rejected: its ~63 GB/s streaming path caps AR decode at roughly 20–40 t/s versus ~60 t/s on the GPU.
+- Two-bank prefill uses the NPU's block-float activations; validation at 8192 tokens against sequential GPU gave rank 1, rmse 0.278 (Plato) / 0.246 (Swift), with matching greedy hashes on tested prompts. Use `GUFO_TWO_BANK=0` for strict GPU-path parity.
+
 ### Bug fixes
 
 - **qwen4exp:** make the non-Yarn RoPE paths use the same explicit FMA rounding as `PrepareAttention` in `RopeKernel`, the fused indexer and pooled block keys. Fixes a 1-ulp path mismatch caught by `attention_ops_test`.
