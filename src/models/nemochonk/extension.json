@@ -1,0 +1,120 @@
+{
+  "schema": 1,
+  "name": "nemochonk",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "entry": "nemochonk_register",
+  "registration_target": "gufo_nemochonk",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "providers": [
+    {
+      "id": "nemochonk",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:nemochonk",
+        "safetensors:nemochonk"
+      ],
+      "model_ids": [
+        "nemochonk"
+      ],
+      "speculative": [
+        "mtp"
+      ],
+      "target": "gufo_nemochonk_hip",
+      "entry": "nemochonk_provider_register"
+    }
+  ],
+  "models": [],
+  "options": [
+    {
+      "name": "--npu",
+      "type": "boolean",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt",
+        "chat"
+      ],
+      "providers": [
+        "nemochonk"
+      ],
+      "help": "Run NemoChonk GDP dense projections on the XDNA NPU during prefill"
+    }
+  ],
+  "targets": {
+    "gufo_nemochonk": {
+      "requires": []
+    },
+    "gufo_nemochonk_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "nemochonk_probe_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_tokenizer_dump": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_engine_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_mtp_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_vision_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_prompt_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.h",
+      "**/*.hpp",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/"
+    ]
+  },
+  "vendored_paths": [],
+  "tests": [
+    {
+      "target": "nemochonk_probe_test",
+      "ctest": "nemochonk\\.probe",
+      "check_pr": true,
+      "windows_build": false
+    }
+  ],
+  "test_labels": [
+    "nemochonk"
+  ]
+}

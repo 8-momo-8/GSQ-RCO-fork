@@ -1,0 +1,217 @@
+// NemoChonk native decode and prefill kernels.
+//
+// All activations are row-major FP32 [tokens][width] unless noted. Weight
+// tensors use their GGUF row-major layout ([rows][cols], cast to BF16 or
+// MXFP4 as stored). Functions return 0 on success.
+#pragma once
+
+#include <hip/hip_runtime_api.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Dense BF16 projection: out[t][r] = sum_k W[r][k] * x[t][k]. */
+int nemo_matmul_bf16(const uint16_t* w, const float* x, float* out,
+                     uint32_t rows, uint32_t k, uint32_t n);
+
+/* F32 weight projection (small vectors/tensors converted on load). */
+int nemo_matmul_f32(const float* w, const float* x, float* out, uint32_t rows,
+                    uint32_t k, uint32_t n);
+
+/* Q8_0 weight projection: blocks of 32 [fp16 scale, 32 int8], row-major. */
+int nemo_matmul_q8_0(const uint8_t* w, const float* x, float* out,
+                     uint32_t rows, uint32_t k, uint32_t n);
+
+/* out[r][i] = weight[i] * x[r][i] / sqrt(mean(x[r]^2) + eps). */
+int nemo_rms_norm(const float* x, const float* weight, float* out,
+                  uint32_t rows, uint32_t n, float eps);
+
+/* LayerNorm over dim 0 with optional weight/bias (both F32). */
+int nemo_layer_norm(const float* x, const float* weight, const float* bias,
+                    float* out, uint32_t rows, uint32_t n, float eps);
+
+/* out[t][i] = RMSNorm(sum_s read_w[s] * stream_s[t][i], norm_w). */
+int nemo_hc_read_norm(const float* s0, const float* s1, const float* s2,
+                      const float* read_w, const float* norm_w, float* out,
+                      uint32_t n, uint32_t dim, float eps);
+
+/* stream_s[t] = mix_diag[s] * stream_s[t] + write_w[s] * update[t]. */
+int nemo_hc_write(float* s0, float* s1, float* s2, const float* mix_diag,
+                  const float* write_w, const float* update, uint32_t n,
+                  uint32_t dim);
+
+/* Copy x into three initial streams. */
+int nemo_streams_init(const float* x, float* s0, float* s1, float* s2,
+                      uint32_t n, uint32_t dim);
+
+/* Embedding gather from BF16 [vocab][dim] into F32 [n][dim] (one or all
+ * streams). */
+int nemo_embed_gather(const uint16_t* table, const int32_t* tokens, float* out,
+                      uint32_t n, uint32_t dim);
+int nemo_embed_gather_streams(const uint16_t* table, const int32_t* tokens,
+                              float* s0, float* s1, float* s2, uint32_t n,
+                              uint32_t dim);
+/* Q8_0 embedding row gather into the three initial streams. */
+int nemo_embed_gather_streams_q8(const uint8_t* table, const int32_t* tokens,
+                                 float* s0, float* s1, float* s2, uint32_t n,
+                                 uint32_t dim);
+
+/* Squared ReLU with tanh clamp: relu(limit * tanh(x / limit))^2, in place. */
+int nemo_relu_sqr_clamp(float* x, uint64_t count, float limit);
+
+/* In-place dst += src over count floats. */
+int nemo_add_inplace(float* dst, const float* src, uint64_t count);
+
+/* Scale in place. */
+int nemo_scale_inplace(float* x, uint64_t count, float scale);
+
+/* Pack q [n][q_dim], k [n][k_dim], v [n][v_dim] into [n][channels]. */
+int nemo_qkv_pack(const float* q, const float* k, const float* v, float* qkv,
+                  uint32_t n);
+
+/* Causal depthwise conv (kernel 4) + SiLU over channels; updates state
+ * [kernel-1][channels] (oldest to newest) and writes out [n][channels]. */
+int nemo_conv1d_silu_state(const float* qkv, const float* weight, float* state,
+                           float* out, uint32_t n, uint32_t channels,
+                           uint32_t kernel, float* snapshots,
+                           uint64_t snapshot_stride, uint32_t capture_tokens);
+
+/* Split convolved q/k/v into normalized prep buffers. */
+int nemo_gdp_prep(const float* mixed, const float* alpha,
+                  const float* beta_logits, const float* dt_bias,
+                  const float* ssm_a, float* q_buf, float* k_buf, float* v_buf,
+                  float* g_buf, float* beta_buf, uint32_t n, float decay_min,
+                  int has_decay_min);
+
+/* Gated Delta Net recurrence over n tokens for all GDP heads. state is
+ * [heads][128][128] F32; out_raw is [n][heads][64] F32. */
+int nemo_gdp_recurrence(const float* q_buf, const float* k_buf,
+                        const float* v_buf, const float* g_buf,
+                        const float* beta_buf, float* state, float* out_raw,
+                        uint32_t n, float* snapshots, uint64_t snapshot_stride,
+                        uint32_t capture_tokens);
+
+/* out = RMSNorm_per_head(raw * silu(gate), 64) * norm_w. */
+int nemo_gdp_gate_epilogue(const float* raw, const float* gate,
+                           const float* norm_w, float* out, uint32_t n,
+                           float eps);
+
+/* Routed top-k: probs=sigmoid(logits), selection=probs+bias. ids/weights are
+ * [n][k]; normalized weights are scaled by route_scale. */
+int nemo_route(const float* logits, const float* bias, int32_t* ids,
+               float* weights, uint32_t n, uint32_t n_experts, uint32_t k,
+               float route_scale, int norm_w);
+
+/* MXFP4 flocked matrix-vector for top-k slots: y[s][r] = W[ids[s]] x_s.
+ * sl/per_x slots share one input row of x_slot floats. */
+int nemo_mxfp4_gemv_experts(const uint8_t* w, uint64_t expert_bytes,
+                            const int32_t* ids, uint32_t slots, const float* x,
+                            uint32_t x_slot, uint32_t slots_per_x, float* y,
+                            uint32_t m, uint32_t k);
+
+/* Native safetensors MXFP4 experts: packed nibbles (low = even element) in
+ * [experts][rows][cols/2] and E8M0 scale bytes in [experts][rows][cols/32]. */
+int nemo_mxfp4_gemv_experts_native(const uint8_t* packed, const uint8_t* scales,
+                                   uint64_t packed_expert_bytes,
+                                   uint64_t scale_expert_bytes,
+                                   const int32_t* ids, uint32_t slots,
+                                   const float* x, uint32_t x_slot,
+                                   uint32_t slots_per_x, float* y, uint32_t m,
+                                   uint32_t k);
+
+/* Group top-k expert slots by expert: offsets[512], sorted_slots[slots],
+ * active_experts and active_count are written on device. */
+int nemo_moe_prep_routes(const int32_t* ids, uint32_t slots, uint32_t n_experts,
+                         int32_t* offsets, int32_t* sorted_slots,
+                         int32_t* active_experts, uint32_t* active_count);
+
+/* Grouped native MXFP4 experts over the sorted slot list. x holds the input
+ * row of slot / x_div; token_tile is 1, 2, 4 or 8. */
+int nemo_mxfp4_experts_grouped(
+    const uint8_t* packed, const uint8_t* scales, uint64_t packed_expert_bytes,
+    uint64_t scale_expert_bytes, const int32_t* offsets,
+    const int32_t* sorted_slots, const int32_t* active_experts,
+    const uint32_t* active_count, uint32_t slots, const float* x,
+    uint32_t x_slot, uint32_t x_div, float* y, uint32_t m, uint32_t k,
+    uint32_t rows_per_block, uint32_t token_tile);
+
+/* BF16 WMMA grouped native MXFP4 experts over the sorted slot list, in
+ * tiles of 16 slots per expert. x holds the input row of slot / x_div. */
+int nemo_mxfp4_experts_wmma(const uint8_t* packed, const uint8_t* scales,
+                            uint64_t packed_expert_bytes,
+                            uint64_t scale_expert_bytes, const int32_t* offsets,
+                            const int32_t* sorted_slots,
+                            const int32_t* active_experts,
+                            const uint32_t* active_count, uint32_t slots,
+                            const float* x, uint32_t x_slot, uint32_t x_div,
+                            float* y, uint32_t m, uint32_t k);
+
+/* Element-wise BF16 bit patterns to F32 on the GPU (may read pinned host
+ * memory). */
+int nemo_bf16_to_f32_rows(const uint16_t* in, float* out, uint64_t count);
+
+/* Weighted sum of k top slots: out[t][d] = sum_j w[t*k+j] down[t*k+j][d]. */
+int nemo_moe_reduce(const float* down_slots, const float* weights, float* out,
+                    uint32_t n_tokens, uint32_t k, uint32_t width);
+
+/* F16 KV cache stores. k/v are [n][dimlow], cache is [max_ctx][dim]. */
+int nemo_kv_store_f16(const float* k, const float* v, uint16_t* k_cache,
+                      uint16_t* v_cache, uint32_t pos0, uint32_t n,
+                      uint32_t dim);
+int nemo_indexer_k_store_f16(const float* ik, uint16_t* cache, uint32_t pos0,
+                             uint32_t n, uint32_t dim);
+
+/* Dense causal attention with one KV head. q/out are [n][heads][head_dim]. */
+int nemo_attention_dense(const float* q, const uint16_t* k_cache,
+                         const uint16_t* v_cache, float* out, uint32_t pos0,
+                         uint32_t n, uint32_t heads, uint32_t head_dim,
+                         float scale);
+
+/* Lightning indexer scores for a chunk of tokens, plus top-k selection and
+ * sparse causal attention over the selected cells. */
+int nemo_indexer_scores(const float* q, const uint16_t* ik_cache,
+                        const float* weights, float* scores, uint32_t pos0,
+                        uint32_t n, uint32_t stride);
+int nemo_indexer_topk(const float* scores, uint32_t pos0, uint32_t n,
+                      uint32_t stride, int32_t* indices, uint32_t* counts,
+                      uint32_t k);
+int nemo_attention_indexed(const float* q, const uint16_t* k_cache,
+                           const uint16_t* v_cache, const int32_t* indices,
+                           const uint32_t* counts, float* out, uint32_t pos0,
+                           uint32_t n, uint32_t heads, uint32_t head_dim,
+                           uint32_t k_stride, float scale);
+
+/* Pixtral vision encoder kernels. */
+int nemo_vision_im2col(const float* pixels, float* patches, uint32_t height,
+                       uint32_t width, uint32_t grid_w, uint32_t grid_h);
+int nemo_vision_rope2d(float* q, float* k, uint32_t grid_w, uint32_t tokens,
+                       uint32_t heads, uint32_t head_dim);
+int nemo_vision_attention(const float* q, const float* k, const float* v,
+                          float* out, uint32_t n, uint32_t heads,
+                          uint32_t head_dim);
+int nemo_vision_gelu_tanh(float* x, uint64_t count);
+int nemo_vision_swiglu(float* gate, const float* up, uint64_t count);
+int nemo_vision_patch_merge(const float* normed, float* merge_in,
+                            uint32_t grid_w, uint32_t tok_w, uint32_t tok_h);
+
+/* Overwrite stream rows where mask[t] != 0 with src[t]. */
+int nemo_apply_row_overrides(float* s0, float* s1, float* s2, const float* src,
+                             const uint8_t* mask, uint32_t n, uint32_t dim);
+
+/* Copy rows of F32 [n][width] selected by indices (may be null: copy n). */
+int nemo_select_rows(const float* x, const int32_t* indices, float* out,
+                     uint32_t n, uint32_t width);
+
+/* out[t] = [a[t], b[t]] for two F32 [n][width] matrices. */
+int nemo_concat2_rows(const float* a, const float* b, float* out, uint32_t n,
+                      uint32_t width);
+
+/* Device-to-host helper used by allocation code: returns the last HIP error
+ * string (empty when no error). */
+const char* nemo_hip_last_error(void);
+
+#ifdef __cplusplus
+}
+#endif

@@ -2689,7 +2689,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
     bool required, bool parallel, const ToolSyntax& syntax) {
-  if (syntax.open.empty() || syntax.close.empty())
+  // A JSON call may end at its object end (no literal closer), e.g. Mistral.
+  if (syntax.open.empty() || (syntax.close.empty() && syntax.tagged))
     Invalid("a tool syntax needs open and close literals");
   return BuildTools(std::move(answer), std::move(tools), required, parallel,
                     &syntax);
@@ -2887,7 +2888,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
   // each other, and no text may follow them. Text after a call is where
   // echoed framing used to leak into content (#383, #438).
   const bool qwen = tagged && !block;
-  const bool ends_output = tagged || block || !plain_answer;
+  const bool no_close = syntax && syntax->close.empty();
+  const bool ends_output = tagged || block || !plain_answer || no_close;
   auto after = ends_output ? static_cast<std::uint32_t>(grammar->rules_.size())
                : parallel  ? prose
                            : text(UINT32_MAX);

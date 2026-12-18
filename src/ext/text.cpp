@@ -277,9 +277,9 @@ void RegisterToolDialect(ToolDialect dialect) {
   if (dialect.markers.empty() || dialect.scan_tool_calls == nullptr)
     fail("needs markers and scan_tool_calls");
   if (std::ranges::any_of(dialect.markers, [](std::string_view marker) {
-        return marker.find('<') == std::string_view::npos;
+        return marker.empty();
       }))
-    fail("has a marker without '<'");
+    fail("has an empty marker");
   if (dialect.syntax
           ? std::ranges::find(dialect.markers,
                               std::string_view(dialect.syntax->open)) ==

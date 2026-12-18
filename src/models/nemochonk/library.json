@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "name": "nemochonk",
+  "target": "gufo_nemochonk",
+  "kind": "static",
+  "purpose": "NemoChonk Nano 95B-A7B (Mistral 5 Nano) native GGUF/safetensors provider.",
+  "consumers": []
+}

@@ -1,0 +1,598 @@
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <gufo/ext/experimental/managed_alloc.hpp>
+#include <gufo/ext/experimental/weight_upload.hpp>
+#include <gufo/ext/gguf_reader.hpp>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "src/models/nemochonk/runtime/dense_npu.hpp"
+#include "src/models/nemochonk/runtime/engine.hpp"
+#include "src/models/nemochonk/runtime/workspace.hpp"
+#include "src/models/nemochonk/vision/encoder.hpp"
+
+namespace gufo::models::nemochonk {
+
+namespace {
+
+using core::GgmlType;
+using core::GgufReader;
+using core::GgufTensorInfo;
+
+std::string ShapeString(const std::vector<std::uint64_t>& dims) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < dims.size(); ++i) {
+    if (i != 0)
+      out += ", ";
+    out += std::to_string(dims[i]);
+  }
+  out += "]";
+  return out;
+}
+
+bool IsFloatType(GgmlType type) {
+  return type == GgmlType::kF32 || type == GgmlType::kBF16 ||
+         type == GgmlType::kF16;
+}
+
+float ReadFloat(const GgufTensorInfo& info, std::uint64_t index) {
+  const std::uint8_t* base = static_cast<const std::uint8_t*>(info.data);
+  switch (info.type) {
+    case GgmlType::kF32: {
+      float v;
+      std::memcpy(&v, base + index * 4, sizeof(v));
+      return v;
+    }
+    case GgmlType::kBF16: {
+      std::uint16_t b;
+      std::memcpy(&b, base + index * 2, sizeof(b));
+      const std::uint32_t bits = (std::uint32_t)b << 16;
+      float v;
+      std::memcpy(&v, &bits, sizeof(v));
+      return v;
+    }
+    case GgmlType::kF16: {
+      const std::uint16_t bits =
+          *reinterpret_cast<const std::uint16_t*>(base + index * 2);
+      // IEEE half to float.
+      const std::uint32_t sign = (std::uint32_t)(bits & 0x8000u) << 16;
+      const std::uint32_t exp = (bits >> 10) & 0x1fu;
+      std::uint32_t mant = bits & 0x3ffu;
+      std::uint32_t out;
+      if (exp == 0) {
+        if (mant == 0) {
+          out = sign;
+        } else {
+          int e = -1;
+          do {
+            e++;
+            mant <<= 1;
+          } while ((mant & 0x400u) == 0);
+          out = sign | (std::uint32_t)(127 - 15 - e) << 23 |
+                (mant & 0x3ffu) << 13;
+        }
+      } else if (exp == 31) {
+        out = sign | 0x7f800000u | mant << 13;
+      } else {
+        out = sign | (exp + 127 - 15) << 23 | mant << 13;
+      }
+      float v;
+      std::memcpy(&v, &out, sizeof(v));
+      return v;
+    }
+    default:
+      return 0.0f;
+  }
+}
+
+struct RawUpload {
+  const void* source;
+  std::size_t bytes;
+  std::size_t offset;
+  const char* name;
+};
+
+struct ConvertedUpload {
+  std::vector<std::uint8_t> bytes;
+  std::size_t offset;
+};
+
+struct Builder {
+  const GgufReader& reader;
+  std::string* error;
+  bool ok{true};
+  std::size_t bytes{0};
+  std::vector<RawUpload> raw;
+  std::vector<ConvertedUpload> converted;
+  std::vector<std::function<void(char*)>> fixups;
+
+  std::size_t Reserve(std::size_t size) {
+    const std::size_t offset = (bytes + 255) & ~std::size_t{255};
+    bytes = offset + size;
+    return offset;
+  }
+
+  void Fail(std::string message) {
+    if (ok && error != nullptr)
+      *error = std::move(message);
+    ok = false;
+  }
+
+  const GgufTensorInfo* Find(const std::string& name,
+                             const std::vector<std::uint64_t>& dims,
+                             std::initializer_list<GgmlType> types,
+                             bool required = true) {
+    const auto* info = reader.FindTensor(name);
+    if (info == nullptr) {
+      if (required) {
+        Fail("missing tensor " + name);
+      }
+      return nullptr;
+    }
+    if (info->dimensions != dims) {
+      Fail("tensor " + name + " has shape " + ShapeString(info->dimensions) +
+           ", expected " + ShapeString(dims));
+      return nullptr;
+    }
+    bool type_ok = false;
+    for (const auto t : types)
+      type_ok = type_ok || t == info->type;
+    if (!type_ok) {
+      Fail("tensor " + name + " has unsupported type " +
+           std::string(core::ToString(info->type)));
+      return nullptr;
+    }
+    if (!info->sized) {
+      Fail("tensor " + name + " could not be sized");
+      return nullptr;
+    }
+    return info;
+  }
+
+  bool BindDense(const std::string& name, DenseWeight* out, std::uint32_t rows,
+                 std::uint32_t cols) {
+    const auto* info =
+        Find(name, {cols, rows}, {GgmlType::kBF16, GgmlType::kF32});
+    if (info == nullptr)
+      return false;
+    const bool is_f32 = info->type == GgmlType::kF32;
+    const std::size_t size = (std::size_t)rows * cols * (is_f32 ? 4 : 2);
+    if (info->size_bytes != size) {
+      Fail("tensor " + name + " has unexpected byte size");
+      return false;
+    }
+    const std::size_t offset = Reserve(size);
+    raw.push_back({info->data, size, offset, "dense"});
+    out->rows = rows;
+    out->cols = cols;
+    out->format = is_f32 ? DenseFormat::kF32 : DenseFormat::kBF16;
+    fixups.push_back([out, offset](char* base) {
+      out->data = reinterpret_cast<const std::uint16_t*>(base + offset);
+    });
+    return true;
+  }
+
+  // Bind a small vector and store it as F32 on device.
+  bool BindVec(const std::string& name, VecF32* out, std::uint32_t size) {
+    const auto* info =
+        Find(name, {size}, {GgmlType::kF32, GgmlType::kBF16, GgmlType::kF16});
+    if (info == nullptr)
+      return false;
+    ConvertedUpload item;
+    item.bytes.resize((std::size_t)size * sizeof(float));
+    float* dst = reinterpret_cast<float*>(item.bytes.data());
+    for (std::uint32_t i = 0; i < size; ++i)
+      dst[i] = ReadFloat(*info, i);
+    item.offset = Reserve(item.bytes.size());
+    const std::size_t offset = item.offset;
+    converted.push_back(std::move(item));
+    out->size = size;
+    fixups.push_back([out, offset](char* base) {
+      out->data = reinterpret_cast<const float*>(base + offset);
+    });
+    return true;
+  }
+
+  // Bind a diagonal 3x3 stream mix matrix and keep only its diagonal.
+  bool BindMix(const std::string& name, VecF32* out) {
+    const auto* info =
+        Find(name, {3, 3}, {GgmlType::kF32, GgmlType::kBF16, GgmlType::kF16});
+    if (info == nullptr)
+      return false;
+    ConvertedUpload item;
+    item.bytes.resize(3 * sizeof(float));
+    float* dst = reinterpret_cast<float*>(item.bytes.data());
+    for (int i = 0; i < 3; ++i)
+      dst[i] = ReadFloat(*info, (std::uint64_t)i * 3 + i);
+    item.offset = Reserve(item.bytes.size());
+    const std::size_t offset = item.offset;
+    converted.push_back(std::move(item));
+    out->size = 3;
+    fixups.push_back([out, offset](char* base) {
+      out->data = reinterpret_cast<const float*>(base + offset);
+    });
+    return true;
+  }
+
+  // Bind a small 2D F32-converted tensor (conv1d weights).
+  bool BindVectorised(const std::string& name, VecF32* out, std::uint32_t dim0,
+                      std::uint32_t dim1, std::uint32_t total) {
+    const auto* info = Find(name, {dim0, dim1},
+                            {GgmlType::kF32, GgmlType::kBF16, GgmlType::kF16});
+    if (info == nullptr)
+      return false;
+    if ((std::uint64_t)dim0 * dim1 != total) {
+      Fail("tensor " + name + " has unexpected element count");
+      return false;
+    }
+    ConvertedUpload item;
+    item.bytes.resize((std::size_t)total * sizeof(float));
+    float* dst = reinterpret_cast<float*>(item.bytes.data());
+    for (std::uint32_t i = 0; i < total; ++i)
+      dst[i] = ReadFloat(*info, i);
+    item.offset = Reserve(item.bytes.size());
+    const std::size_t offset = item.offset;
+    converted.push_back(std::move(item));
+    out->size = total;
+    fixups.push_back([out, offset](char* base) {
+      out->data = reinterpret_cast<const float*>(base + offset);
+    });
+    return true;
+  }
+
+  bool BindExperts(const std::string& name, const uint8_t** out,
+                   std::uint32_t cols, std::uint32_t rows,
+                   std::uint32_t experts) {
+    const auto* info = Find(name, {cols, rows, experts}, {GgmlType::kMXFP4});
+    if (info == nullptr)
+      return false;
+    const std::uint64_t expected =
+        (std::uint64_t)experts * rows * (cols / 32) * 17;
+    if (info->size_bytes != expected) {
+      Fail("tensor " + name + " has unexpected MXFP4 byte size");
+      return false;
+    }
+    const std::size_t offset = Reserve(info->size_bytes);
+    raw.push_back({info->data, info->size_bytes, offset, "experts"});
+    fixups.push_back([out, offset](char* base) {
+      *out = reinterpret_cast<const std::uint8_t*>(base + offset);
+    });
+    return true;
+  }
+
+  const GgufTensorInfo* FindDenseInfo(const std::string& name,
+                                      std::uint32_t rows, std::uint32_t cols) {
+    return Find(name, {cols, rows}, {GgmlType::kBF16});
+  }
+};
+
+std::size_t Align(std::size_t n) {
+  return (n + 255) & ~std::size_t{255};
+}
+
+}  // namespace
+
+NemoModel::NemoModel() = default;
+
+NemoModel::~NemoModel() = default;
+
+bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
+  if (options_.npu) {
+    if (error)
+      *error = "NemoChonk --npu requires the safetensors model directory";
+    return false;
+  }
+  std::string why;
+  auto reader = GgufReader::OpenFile(path, &why);
+  if (!reader) {
+    if (error)
+      *error = "failed to open NemoChonk GGUF: " + why;
+    return false;
+  }
+  const auto arch = reader->GetMetadataString("general.architecture");
+  if (!arch || *arch != "nemochonk") {
+    if (error)
+      *error = "GGUF is not a nemochonk model: " + path;
+    return false;
+  }
+  if (const auto name = reader->GetMetadataString("general.name"))
+    model_name_ = std::string(*name);
+  if (model_name_.empty())
+    model_name_ = "nemochonk";
+  if (const auto eps = reader->GetMetadataFloat32(
+          "nemochonk.attention.layer_norm_rms_epsilon"))
+    rms_eps_ = *eps;
+  if (const auto eps =
+          reader->GetMetadataFloat32("nemochonk.attention.layer_norm_epsilon"))
+    norm_eps_ = *eps;
+  if (const auto dm = reader->GetMetadataFloat32("nemochonk.ssm.decay_min")) {
+    has_decay_min_ = true;
+    decay_min_ = *dm;
+  }
+  if (const auto scale =
+          reader->GetMetadataFloat32("nemochonk.expert_weights_scale"))
+    expert_scale_ = *scale;
+  if (const auto ctx = reader->GetMetadataUint32("nemochonk.context_length"))
+    native_context_ = *ctx;
+
+  tokenizer_ = text::Tokenizer::CreateFromGguf(*reader, &why);
+  if (!tokenizer_) {
+    if (error)
+      *error = "failed to create NemoChonk tokenizer: " + why;
+    return false;
+  }
+  if (tokenizer_->VocabSize() != kNVocab) {
+    if (error)
+      *error = "NemoChonk vocabulary size " +
+               std::to_string(tokenizer_->VocabSize()) + " != 262144";
+    return false;
+  }
+
+  Builder b{*reader, error};
+  auto& layers = layers_;
+  n_gdp_layers_ = 0;
+  n_attention_layers_ = 0;
+  for (uint32_t i = 0; i <= kNLayer; ++i)
+    attn_layer_index_[i] = gdp_layer_index_[i] = 0xffffffffu;
+
+  auto bind_hc = [&](uint32_t i, NemoLayerWeights& l, bool is_mtp) {
+    if (!is_mtp) {
+      const std::string p = "blk." + std::to_string(i) + ".";
+      b.BindVec(p + "hc_attn_read.weight", &l.hc_attn_read, kNStreams);
+      b.BindVec(p + "hc_attn_write.weight", &l.hc_attn_write, kNStreams);
+      b.BindMix(p + "hc_attn_mix.weight", &l.hc_attn_mix);
+    }
+  };
+
+  for (uint32_t i = 0; i < kNLayer && b.ok; ++i) {
+    const std::string p = "blk." + std::to_string(i) + ".";
+    auto& l = layers[i];
+    const bool is_gdp = reader->FindTensor(p + "ssm_conv1d.weight") != nullptr;
+    l.is_gdp = is_gdp;
+    l.is_attention = !is_gdp;
+    if (is_gdp) {
+      gdp_layer_index_[i] = n_gdp_layers_++;
+    } else {
+      attn_layer_index_[i] = n_attention_layers_++;
+    }
+    b.BindVec(p + "attn_norm.weight", &l.attn_norm, kNEmbd);
+    bind_hc(i, l, false);
+    if (is_gdp) {
+      b.BindDense(p + "attn_q.weight", &l.gdp_wq, kNGdpHeads * kNGdpD, kNEmbd);
+      b.BindDense(p + "attn_k.weight", &l.gdp_wk, kNGdpHeads * kNGdpR * kNGdpD,
+                  kNEmbd);
+      b.BindDense(p + "attn_v.weight", &l.gdp_wv, kNGdpHeads * kNGdpR * kNGdpV,
+                  kNEmbd);
+      b.BindDense(p + "attn_output.weight", &l.gdp_wo, kNEmbd,
+                  kNGdpHeads * kNGdpV);
+      b.BindDense(p + "attn_gate.weight", &l.gdp_wg, kNGdpHeads * kNGdpV,
+                  kNEmbd);
+      b.BindVectorised(p + "ssm_conv1d.weight", &l.ssm_conv1d, 4, kNGdpChannels,
+                       4 * kNGdpChannels);
+      b.BindDense(p + "ssm_alpha.weight", &l.ssm_alpha, kNGdpHeads, kNEmbd);
+      b.BindDense(p + "ssm_beta.weight", &l.ssm_beta, kNGdpHeads * kNGdpR,
+                  kNEmbd);
+      b.BindVec(p + "ssm_a.weight", &l.ssm_a, kNGdpHeads);
+      b.BindVec(p + "ssm_dt.bias", &l.ssm_dt_b, kNGdpHeads);
+      b.BindVec(p + "ssm_norm.weight", &l.ssm_norm, kNGdpHeads * kNGdpV);
+    } else {
+      b.BindDense(p + "attn_q.weight", &l.attn_wq, kNAttnHeads * kNAttnHeadDim,
+                  kNEmbd);
+      b.BindDense(p + "attn_k.weight", &l.attn_wk, kNAttnHeadDim, kNEmbd);
+      b.BindDense(p + "attn_v.weight", &l.attn_wv, kNAttnHeadDim, kNEmbd);
+      b.BindDense(p + "attn_output.weight", &l.attn_wo, kNEmbd,
+                  kNAttnHeads * kNAttnHeadDim);
+      b.BindVec(p + "indexer.q_norm.weight", &l.indexer_q_norm_w, kNEmbd);
+      b.BindVec(p + "indexer.q_norm.bias", &l.indexer_q_norm_b, kNEmbd);
+      b.BindVec(p + "indexer.k_norm.weight", &l.indexer_k_norm_w, kNIndexDim);
+      b.BindVec(p + "indexer.k_norm.bias", &l.indexer_k_norm_b, kNIndexDim);
+      b.BindDense(p + "indexer.attn_q_b.weight", &l.indexer_q_b,
+                  kNIndexHeads * kNIndexDim, kNEmbd);
+      b.BindDense(p + "indexer.attn_k.weight", &l.indexer_k, kNIndexDim,
+                  kNEmbd);
+      b.BindDense(p + "indexer.proj.weight", &l.indexer_proj, kNIndexHeads,
+                  kNEmbd);
+    }
+    if (reader->FindTensor(p + "ffn_norm.weight") != nullptr) {
+      l.has_ffn = true;
+      b.BindVec(p + "ffn_norm.weight", &l.ffn_norm, kNEmbd);
+      if (!is_gdp) {
+        // Attention blocks still have hc_ffn_*; GDP blocks too.
+      }
+      if (reader->FindTensor(p + "hc_ffn_read.weight") != nullptr) {
+        b.BindVec(p + "hc_ffn_read.weight", &l.hc_ffn_read, kNStreams);
+        b.BindVec(p + "hc_ffn_write.weight", &l.hc_ffn_write, kNStreams);
+        b.BindMix(p + "hc_ffn_mix.weight", &l.hc_ffn_mix);
+      }
+      if (reader->FindTensor(p + "ffn_up_exps.weight") != nullptr) {
+        l.is_moe = true;
+        b.BindVec(p + "hc_moe_read.weight", &l.hc_moe_read, kNStreams);
+        b.BindVec(p + "ffn_pre_exp_norm.weight", &l.moe_pre_exp_norm, kNEmbd);
+        b.BindDense(p + "ffn_gate_inp.weight", &l.moe_gate_inp, kNExperts,
+                    kNEmbd);
+        b.BindVec(p + "exp_probs_b.bias", &l.moe_exp_probs_b, kNExperts);
+        b.BindDense(p + "ffn_latent_down.weight", &l.moe_latent_down, kNLatent,
+                    kNEmbd);
+        b.BindDense(p + "ffn_latent_up.weight", &l.moe_latent_up, kNEmbd,
+                    kNLatent);
+        b.BindVec(p + "ffn_routed_norm.weight", &l.moe_routed_norm, kNLatent);
+        b.BindDense(p + "ffn_up_shexp.weight", &l.moe_shared_up, kExpertFF,
+                    kNEmbd);
+        b.BindDense(p + "ffn_down_shexp.weight", &l.moe_shared_down, kNEmbd,
+                    kExpertFF);
+        b.BindExperts(p + "ffn_up_exps.weight", &l.experts_up, kNLatent,
+                      kExpertFF, kNExperts);
+        b.BindExperts(p + "ffn_down_exps.weight", &l.experts_down, kExpertFF,
+                      kNLatent, kNExperts);
+      } else if (reader->FindTensor(p + "ffn_up.weight") != nullptr) {
+        b.BindDense(p + "ffn_up.weight", &l.ffn_up, 12288, kNEmbd);
+        b.BindDense(p + "ffn_down.weight", &l.ffn_down, kNEmbd, 12288);
+      } else {
+        b.Fail("block " + std::to_string(i) + " has an ffn_norm but no FFN");
+      }
+    }
+  }
+
+  if (options_.load_mtp && b.ok) {
+    const uint32_t i = kNLayer;
+    const std::string p = "blk." + std::to_string(i) + ".";
+    auto& l = layers[i];
+    l.is_attention = true;
+    l.is_gdp = false;
+    attn_layer_index_[i] = 0xffffffffu;
+    b.BindVec(p + "attn_norm.weight", &l.attn_norm, kNEmbd);
+    b.BindDense(p + "attn_q.weight", &l.attn_wq, kNAttnHeads * kNAttnHeadDim,
+                kNEmbd);
+    b.BindDense(p + "attn_k.weight", &l.attn_wk, kNAttnHeadDim, kNEmbd);
+    b.BindDense(p + "attn_v.weight", &l.attn_wv, kNAttnHeadDim, kNEmbd);
+    b.BindDense(p + "attn_output.weight", &l.attn_wo, kNEmbd,
+                kNAttnHeads * kNAttnHeadDim);
+    b.BindDense(p + "nextn.eh_proj.weight", &l.nextn_eh_proj, kNEmbd,
+                2 * kNEmbd);
+    b.BindVec(p + "nextn.enorm.weight", &l.nextn_enorm, kNEmbd);
+    b.BindVec(p + "nextn.hnorm.weight", &l.nextn_hnorm, kNEmbd);
+    b.BindVec(p + "nextn.shared_head_norm.weight", &l.nextn_shared_head_norm,
+              kNEmbd);
+    b.BindVec(p + "ffn_norm.weight", &l.ffn_norm, kNEmbd);
+    l.has_ffn = true;
+    l.is_moe = true;
+    b.BindVec(p + "ffn_pre_exp_norm.weight", &l.moe_pre_exp_norm, kNEmbd);
+    b.BindDense(p + "ffn_gate_inp.weight", &l.moe_gate_inp, kNExperts, kNEmbd);
+    b.BindVec(p + "exp_probs_b.bias", &l.moe_exp_probs_b, kNExperts);
+    b.BindDense(p + "ffn_latent_down.weight", &l.moe_latent_down, kNLatent,
+                kNEmbd);
+    b.BindDense(p + "ffn_latent_up.weight", &l.moe_latent_up, kNEmbd, kNLatent);
+    b.BindVec(p + "ffn_routed_norm.weight", &l.moe_routed_norm, kNLatent);
+    b.BindDense(p + "ffn_up_shexp.weight", &l.moe_shared_up, kExpertFF, kNEmbd);
+    b.BindDense(p + "ffn_down_shexp.weight", &l.moe_shared_down, kNEmbd,
+                kExpertFF);
+    b.BindExperts(p + "ffn_up_exps.weight", &l.experts_up, kNLatent, kExpertFF,
+                  kNExperts);
+    b.BindExperts(p + "ffn_down_exps.weight", &l.experts_down, kExpertFF,
+                  kNLatent, kNExperts);
+  }
+
+  // Global tensors.
+  DenseWeight token_embd, output;
+  VecF32 output_norm, hc_head_read;
+  b.BindDense("token_embd.weight", &token_embd, kNVocab, kNEmbd);
+  b.BindDense("output.weight", &output, kNVocab, kNEmbd);
+  b.BindVec("output_norm.weight", &output_norm, kNEmbd);
+  b.BindVec("hc_head_read.weight", &hc_head_read, kNStreams);
+  if (!b.ok)
+    return false;
+
+  weight_bytes_ = b.bytes;
+
+  gufo::hip::WeightAllocator allocator(weight_bytes_);
+  void* device = nullptr;
+  const auto status = allocator.Allocate(&device, weight_bytes_);
+  if (status != hipSuccess || device == nullptr) {
+    if (error)
+      *error = std::string("failed to allocate NemoChonk weights: ") +
+               hipGetErrorString(status);
+    return false;
+  }
+  weight_allocation_ =
+      std::shared_ptr<void>(device, [](void* p) { (void)hipFree(p); });
+
+  std::string upload_error;
+  auto uploader = gufo::hip::WeightUpload::Create(reader->GetMappedRegions(),
+                                                  &upload_error);
+  if (!uploader) {
+    if (error)
+      *error = "failed to create weight uploader: " + upload_error;
+    return false;
+  }
+  for (const auto& item : b.raw) {
+    if (!uploader->CopyMapped(item.source, item.bytes,
+                              static_cast<char*>(device) + item.offset,
+                              &upload_error)) {
+      if (error)
+        *error =
+            std::string("failed to upload ") + item.name + ": " + upload_error;
+      return false;
+    }
+  }
+  if (!uploader->Finish(&upload_error)) {
+    if (error)
+      *error = "failed to finish weight upload: " + upload_error;
+    return false;
+  }
+  uploader.reset();
+  hipStream_t stream = nullptr;
+  for (const auto& item : b.converted) {
+    const auto err = hipMemcpyAsync(static_cast<char*>(device) + item.offset,
+                                    item.bytes.data(), item.bytes.size(),
+                                    hipMemcpyHostToDevice, stream);
+    if (err != hipSuccess) {
+      if (error)
+        *error = std::string("converted weight upload failed: ") +
+                 hipGetErrorString(err);
+      return false;
+    }
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    if (error)
+      *error = "converted weight upload sync failed";
+    return false;
+  }
+  char* base = static_cast<char*>(device);
+  for (auto& fixup : b.fixups)
+    fixup(base);
+
+  // Keep global tensors in fields on the model.
+  token_embd_ = token_embd;
+  output_ = output;
+  output_norm_ = output_norm;
+  hc_head_read_ = hc_head_read;
+  return true;
+}
+
+std::shared_ptr<NemoModel> NemoModel::Load(const std::string& model_path,
+                                           const NemoOptions& options,
+                                           std::string* error) {
+  if (model_path.empty()) {
+    if (error)
+      *error = "NemoChonk model path is empty";
+    return nullptr;
+  }
+  std::shared_ptr<NemoModel> model(new NemoModel());
+  model->options_ = options;
+  if (model->options_.prefill_batch == 0)
+    model->options_.prefill_batch = 512;
+  std::error_code path_error;
+  const bool is_directory =
+      std::filesystem::is_directory(model_path, path_error) &&
+      std::filesystem::is_regular_file(
+          std::filesystem::path(model_path) / "params.json", path_error);
+  if (is_directory) {
+    if (!model->LoadSafetensorsWeights(model_path, error))
+      return nullptr;
+  } else if (!model->LoadWeights(model_path, error)) {
+    return nullptr;
+  }
+  if (model->options_.max_context == 0)
+    model->options_.max_context = model->native_context_;
+  std::string workspace_error;
+  model->workspace_ = std::make_unique<NemoWorkspace>();
+  if (!model->workspace_->Init(model->options_.prefill_batch, 512,
+                               model->options_.max_context, &workspace_error)) {
+    if (error)
+      *error = "failed to initialize NemoChonk workspace: " + workspace_error;
+    return nullptr;
+  }
+  return model;
+}
+
+}  // namespace gufo::models::nemochonk
