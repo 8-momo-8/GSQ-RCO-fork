@@ -747,12 +747,12 @@ __global__ void gdp_prep_kernel(const float* mixed, const float* alpha,
   }
 }
 
-__global__ __launch_bounds__(256) void gdp_recurrence_kernel(
+__global__ __launch_bounds__(512) void gdp_recurrence_kernel(
     const float* q_buf, const float* k_buf, const float* v_buf,
     const float* g_buf, const float* beta_buf, float* state, float* out_raw,
     uint32_t n, float* snapshots, uint64_t snapshot_stride,
     uint32_t capture_tokens) {
-  constexpr uint32_t kWarps = 8;
+  constexpr uint32_t kWarps = 16;
   const uint32_t warp = threadIdx.x / warpSize;
   const uint32_t lane = threadIdx.x % warpSize;
   const uint32_t j = blockIdx.x * kWarps + warp;  // 0..63
@@ -2868,7 +2868,7 @@ extern "C" int nemo_gdp_recurrence(const float* q_buf, const float* k_buf,
                                    uint32_t capture_tokens) {
   if (n == 0)
     return 0;
-  constexpr uint32_t kWarps = 8;
+  constexpr uint32_t kWarps = 16;
   const dim3 grid(kGdpV / kWarps, kGdpHeads);
   gdp_recurrence_kernel<<<grid, kWarps * 32>>>(
       q_buf, k_buf, v_buf, g_buf, beta_buf, state, out_raw, n, snapshots,
