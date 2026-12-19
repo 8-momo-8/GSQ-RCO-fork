@@ -2689,8 +2689,9 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
     bool required, bool parallel, const ToolSyntax& syntax) {
-  // A JSON call may end at its object end (no literal closer), e.g. Mistral.
-  if (syntax.open.empty() || (syntax.close.empty() && syntax.tagged))
+  const bool ends_itself = !syntax.name_suffix.empty() && !syntax.tagged &&
+                           !syntax.values.keyword_root;  // NAME[ARGS]{...}
+  if (syntax.open.empty() || (syntax.close.empty() && !ends_itself))
     Invalid("a tool syntax needs open and close literals");
   return BuildTools(std::move(answer), std::move(tools), required, parallel,
                     &syntax);

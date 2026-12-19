@@ -177,7 +177,7 @@ int loom_text_embed_row_prefill_request(loom_text_embed_t*, uint32_t,
 int loom_text_embed_output_feed(loom_text_embed_request_t* r, const char* text,
                                 size_t n, int final, char* out, size_t capacity,
                                 size_t* out_size) {
-  static constexpr std::string_view kMarker = "<tool_call>";
+  const std::string_view kMarker = fake::state().call_marker;
   if (!fake::state().withhold_calls) {
     *out_size = std::min(n, capacity);
     std::memcpy(out, text, *out_size);
@@ -458,7 +458,9 @@ int loom_text_embed_row_restore(loom_text_embed_t*, uint32_t,
   return 1;
 }
 void loom_text_embed_checkpoint_release(loom_text_embed_t*,
-                                        loom_text_embed_checkpoint_t*) {}
+                                        loom_text_embed_checkpoint_t* c) {
+  fake::state().released.push_back(c);
+}
 void loom_text_embed_image_layout(loom_text_embed_t*,
                                   loom_text_embed_image_layout_t* l) {
   std::memset(l, 0, sizeof(*l));

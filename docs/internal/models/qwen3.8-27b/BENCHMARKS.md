@@ -4,11 +4,17 @@ AMD Strix Halo `gfx1151`, 128 GB unified memory. Gufo versus llama.cpp
 `b11069`, using the same Q4_K_XL / Q8_K_XL targets and Q4_K_M DFlash2 draft.
 Gufo uses its adaptive controller. HTTP, greedy, thinking off.
 
-All Gufo rows were refreshed October 19, 2026 on `11813e51` (wave64
-verification attention, rebased on main `23fd87dc`). DFlash2 completions match
-the earlier October 19 rows at every depth; decode gains grow with depth.
-AR pp, multi-user rates and memory match matched main controls; their changes
-from September predate this revision. All llama.cpp measurements are unchanged.
+The Gufo Q4 rows were re-measured December 18, 2026 on `f87cc9d2` with
+`tools/bench/bench-model.py` (Nix release build, Performance profile). Depth 0
+is no longer measured; the depth grid runs from 4,096 to 258,048 tokens.
+Against the `04e41f8a` rows of the same day, AR prefill is within 4.5% and AR
+decode is flat. The Gufo rows ran with GCC 16.2, ROCm 10.1 and Linux 7.3.7;
+the llama.cpp rows ran with GCC 15.3, ROCm 7.2.3 and Linux 7.1.8, so the Q4
+gains over llama.cpp include the toolchain change as well as Gufo's code. The Q8 rows
+keep their October 19 measurement on `11813e51` (wave64 verification
+attention, rebased on main `23fd87dc`): no Q8 weights were available for the
+refresh. All llama.cpp measurements are unchanged. A Gorgon Halo host's Q4
+results are in [their own section](#gorgon-halo-gfx1151-radeon-8065s).
 
 The [component-cache refresh](artifacts/component-cache-review.json) has separate
 per-request short-history controls and remains under qualification. These
@@ -23,8 +29,7 @@ Main `0c03748a` versus `perf/qwen27b-dflash2-speed`, with the same production
 CMake release preset, Nix toolchain (GCC 15.3 / ROCm 7.2.3), weights and
 HTTP benchmark. Q4 target / Q4 DFlash2 draft, C1, pp2048/tg128, greedy,
 thinking off; one warmed sample per cell. Context capacity is 133760.
-This is a two-depth comparison; the October 19 sweep and llama.cpp data below
-retain their original date.
+This is a two-depth comparison; it predates the December 18 Q4 sweep below.
 
 | Mode / workload | Cached depth | Main pp (tok/s) | Candidate pp (tok/s) | Main tg (tok/s) | Candidate tg (tok/s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -57,7 +62,8 @@ A separate matched default-sampled copying fixture improves 70.40 → 77.15
 tok/s. Two/four concurrent copies improve approximately 50.4 → 54.9 and
 27.5 → 30.0 tok/s per request, with identical outputs and cache work.
 
-The older repetitive 32K row below is a different history and completion:
+The October 19 repetitive 32K row (since replaced by the December 18 sweep)
+was a different history and completion:
 32,733 cached / 2,023 prefilled tokens and 109/114 accepted drafts, versus
 32,767 / 2,055 and 84/182 on current main. The candidate accepts 108/120
 proposals on that same current history. The older 51.20 tok/s therefore
@@ -102,7 +108,8 @@ prompt/cache and draft counts. No full sweep was repeated:
 | 0 | 585.54 | 579.34 | 26.98 | 27.01 |
 | 32,768 | 413.72 | 420.90 | 21.75 | 21.83 |
 
-The October 19 sweep and all llama.cpp rows remain unchanged.
+These focused controls are not re-measured; the tables below hold the
+December 18 Q4 sweep, the October 19 Q8 sweep and unchanged llama.cpp rows.
 
 ## Single user, autoregressive
 
@@ -111,14 +118,15 @@ Approximately pp2048 / tg128; depth is the cached prefix in tokens.
 <!-- bench:single-ar-q4 -->
 | Qwen27B Q4 AR<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain | Gufo tg (tok/s) | llama.cpp tg (tok/s) | Gain |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 648.89 | 357.54 | +81.5% | 12.37 | 12.06 | +2.6% |
-| 4,096 | 608.70 | 330.42 | +84.2% | 12.20 | 11.88 | +2.7% |
-| 8,192 | 586.09 | 316.09 | +85.4% | 12.03 | 11.73 | +2.6% |
-| 12,288 | 565.92 | 302.54 | +87.1% | 11.87 | 11.59 | +2.4% |
-| 16,384 | 546.20 | 290.23 | +88.2% | 11.71 | 11.44 | +2.4% |
-| 32,768 | 469.28 | 246.97 | +90.0% | 11.13 | 10.89 | +2.2% |
-| 65,536 | 342.31 | 193.61 | +76.8% | 10.07 | 9.93 | +1.4% |
-| 131,072 | 259.73 | 135.95 | +91.0% | 8.51 | 8.46 | +0.6% |
+| 0 | TODO | 357.54 | TODO | TODO | 12.06 | TODO |
+| 4,096 | 624.20 | 330.42 | +88.9% | 12.15 | 11.88 | +2.3% |
+| 8,192 | 590.99 | 316.09 | +87.0% | 11.99 | 11.73 | +2.2% |
+| 12,288 | 570.05 | 302.54 | +88.4% | 11.82 | 11.59 | +2.0% |
+| 16,384 | 545.36 | 290.23 | +87.9% | 11.68 | 11.44 | +2.1% |
+| 32,768 | 472.56 | 246.97 | +91.3% | 11.10 | 10.89 | +1.9% |
+| 65,536 | 383.98 | 193.61 | +98.3% | 10.09 | 9.93 | +1.6% |
+| 131,072 | 271.42 | 135.95 | +99.6% | 8.52 | 8.46 | +0.7% |
+| 258,048 | 171.24 | TODO | TODO | 6.46 | TODO | TODO |
 <!-- /bench -->
 
 ![Single user, autoregressive](artifacts/charts/single-ar-q4.svg)
@@ -136,6 +144,7 @@ Approximately pp2048 / tg128; depth is the cached prefix in tokens.
 | 32,768 | 363.22 | 236.32 | +53.7% | 6.76 | 6.76 | +0.0% |
 | 65,536 | 293.26 | 186.67 | +57.1% | 6.37 | 6.38 | -0.2% |
 | 131,072 | 228.10 | 133.34 | +71.1% | 5.72 | 5.74 | -0.3% |
+| 258,048 | TODO | TODO | TODO | TODO | TODO | TODO |
 <!-- /bench -->
 
 ![Single user, autoregressive](artifacts/charts/single-ar-q8.svg)
@@ -146,24 +155,25 @@ pp is the highest measured rate per engine and depth across mixed/repetitive
 text. Output-consistency controls and their dated scope are recorded in
 the [quality details](QUALITY.md#meaning-of-exact).
 
-<!-- bench:single-dflash2-q4 -->
+<!-- bench:single-drafter-q4 -->
 | Qwen27B Q4 DFlash2<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain pp | Gufo tg mixed (tok/s) | llama.cpp tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | llama.cpp tg repetitive (tok/s) | Gain repetitive |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 579.58 | 347.51 | +66.8% | 26.91 | 23.40 | +15.0% | 64.74 | 35.86 | +80.5% |
-| 4,096 | 527.39 | 316.58 | +66.6% | 27.99 | 23.03 | +21.5% | 54.04 | 34.47 | +56.8% |
-| 8,192 | 502.57 | 302.47 | +66.2% | 26.44 | 21.73 | +21.7% | 63.83 | 34.73 | +83.8% |
-| 12,288 | 487.00 | 289.98 | +67.9% | 24.88 | 23.05 | +7.9% | 55.72 | 34.19 | +63.0% |
-| 16,384 | 471.44 | 278.53 | +69.3% | 24.80 | 21.84 | +13.6% | 52.23 | 33.75 | +54.8% |
-| 32,768 | 413.41 | 239.21 | +72.8% | 19.77 | 18.88 | +4.7% | 51.20 | 31.75 | +61.3% |
-| 65,536 | 339.15 | 190.92 | +77.6% | 18.61 | 18.53 | +0.4% | 31.85 | 26.33 | +21.0% |
-| 131,072 | 246.56 | 133.37 | +84.9% | 15.30 | 14.58 | +4.9% | 29.93 | 22.93 | +30.5% |
+| 0 | TODO | 347.51 | TODO | TODO | 23.40 | TODO | TODO | 35.86 | TODO |
+| 4,096 | 565.42 | 316.58 | +78.6% | 25.96 | 23.03 | +12.7% | 90.34 | 34.47 | +162.1% |
+| 8,192 | 532.10 | 302.47 | +75.9% | 24.67 | 21.73 | +13.5% | 89.35 | 34.73 | +157.3% |
+| 12,288 | 512.58 | 289.98 | +76.8% | 24.38 | 23.05 | +5.8% | 88.13 | 34.19 | +157.8% |
+| 16,384 | 496.33 | 278.53 | +78.2% | 23.34 | 21.84 | +6.9% | 86.16 | 33.75 | +155.3% |
+| 32,768 | 437.75 | 239.21 | +83.0% | 23.24 | 18.88 | +23.1% | 82.43 | 31.75 | +159.6% |
+| 65,536 | 357.00 | 190.92 | +87.0% | 21.33 | 18.53 | +15.1% | 70.80 | 26.33 | +168.9% |
+| 131,072 | 261.60 | 133.37 | +96.1% | 19.21 | 14.58 | +31.8% | 63.23 | 22.93 | +175.8% |
+| 258,048 | 165.31 | TODO | TODO | 13.66 | TODO | TODO | 40.90 | TODO | TODO |
 <!-- /bench -->
 
-![Single user, DFlash2](artifacts/charts/single-dflash2-q4.svg)
+![Single user, DFlash2](artifacts/charts/single-drafter-q4.svg)
 
 ---
 
-<!-- bench:single-dflash2-q8 -->
+<!-- bench:single-drafter-q8 -->
 | Qwen27B Q8 DFlash2<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain pp | Gufo tg mixed (tok/s) | llama.cpp tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | llama.cpp tg repetitive (tok/s) | Gain repetitive |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | 445.02 | 333.85 | +33.3% | 16.44 | 15.00 | +9.6% | 47.69 | 23.83 | +100.1% |
@@ -174,23 +184,25 @@ the [quality details](QUALITY.md#meaning-of-exact).
 | 32,768 | 332.88 | 231.89 | +43.6% | 15.17 | 14.44 | +5.1% | 37.88 | 21.16 | +79.0% |
 | 65,536 | 283.99 | 185.73 | +52.9% | 12.38 | 12.62 | -1.9% | 27.70 | 19.03 | +45.6% |
 | 131,072 | 216.84 | 131.80 | +64.5% | 10.06 | 11.62 | -13.4% | 26.80 | 17.23 | +55.5% |
+| 258,048 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
 <!-- /bench -->
 
-![Single user, DFlash2](artifacts/charts/single-dflash2-q8.svg)
+![Single user, DFlash2](artifacts/charts/single-drafter-q8.svg)
 
 ## Multiple users, autoregressive
 
-Context 4096 per user, tg128. Throughput sums individual request decode rates,
-excluding prefill and scheduling. One AR workload per concurrency.
+Context 4096 per user, pp2048 + tg128 per user on prepared sessions.
+Throughput sums individual request decode rates, excluding prefill and
+scheduling. One AR workload per concurrency.
 
 <!-- bench:multi-ar-q4 -->
 | Qwen27B Q4 AR<br>Users | Gufo AR (tok/s) | llama.cpp AR (tok/s) | Gain |
 | ---: | ---: | ---: | ---: |
-| 1 | 12.42 | 12.20 | +1.8% |
-| 2 | 23.83 | 22.58 | +5.5% |
-| 4 | 44.27 | 38.94 | +13.7% |
-| 6 | 61.02 | 47.45 | +28.6% |
-| 8 | 74.95 | 50.14 | +49.5% |
+| 1 | 12.33 | 12.20 | +1.1% |
+| 2 | 23.66 | 22.58 | +4.8% |
+| 4 | 43.46 | 38.94 | +11.6% |
+| 6 | 59.72 | 47.45 | +25.9% |
+| 8 | 72.30 | 50.14 | +44.2% |
 <!-- /bench -->
 
 ![Multiple users, autoregressive](artifacts/charts/multi-ar-q4.svg)
@@ -211,24 +223,30 @@ excluding prefill and scheduling. One AR workload per concurrency.
 
 ## Multiple users, DFlash2
 
-Mixed prompts and repetitive output, context 4096 per user, up to 128 output
-tokens. Rates sum individual request decode rates. No prompt-cache hits.
+Context 4096 per user, pp2048 + up to 128 output tokens per user on prepared
+sessions; mixed is prose, repetitive asks for repeated output. Rates sum
+individual request decode rates. The December 18 `f87cc9d2` mixed rows are
+20–30% below the earlier rows because the earlier mixed workload was nine
+short, distinct corpus prompts (code, JSON, reasoning), on which DFlash2
+accepts more drafts; with the new prose prompt the warm-up round makes no
+difference (26.5 against 26.6 tok/s at one user). Repetitive rows are within
+2–5% up to four users.
 
-<!-- bench:multi-dflash2-q4 -->
+<!-- bench:multi-drafter-q4 -->
 | Qwen27B Q4 DFlash2<br>Users | Gufo mixed (tok/s) | llama.cpp mixed (tok/s) | Gain | Gufo repetitive (tok/s) | llama.cpp repetitive (tok/s) | Gain |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 37.19 | 27.15 | +37.0% | 71.55 | 37.56 | +90.5% |
-| 2 | 57.20 | 40.04 | +42.9% | 105.08 | 51.65 | +103.4% |
-| 4 | 74.29 | 74.43 | -0.2% | 113.45 | 93.38 | +21.5% |
-| 6 | 83.30 | 77.19 | +7.9% | 117.03 | 97.52 | +20.0% |
-| 8 | 91.27 | 71.71 | +27.3% | 128.42 | 113.56 | +13.1% |
+| 1 | 26.63 | 27.15 | -1.9% | 93.07 | 37.56 | +147.8% |
+| 2 | 42.79 | 40.04 | +6.9% | 107.03 | 51.65 | +107.2% |
+| 4 | 53.40 | 74.43 | -28.3% | 118.73 | 93.38 | +27.1% |
+| 6 | 61.74 | 77.19 | -20.0% | 118.60 | 97.52 | +21.6% |
+| 8 | 73.68 | 71.71 | +2.7% | 119.30 | 113.56 | +5.1% |
 <!-- /bench -->
 
-![Multiple users, DFlash2](artifacts/charts/multi-dflash2-q4.svg)
+![Multiple users, DFlash2](artifacts/charts/multi-drafter-q4.svg)
 
 ---
 
-<!-- bench:multi-dflash2-q8 -->
+<!-- bench:multi-drafter-q8 -->
 | Qwen27B Q8 DFlash2<br>Users | Gufo mixed (tok/s) | llama.cpp mixed (tok/s) | Gain | Gufo repetitive (tok/s) | llama.cpp repetitive (tok/s) | Gain |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 25.04 | 17.54 | +42.8% | 51.69 | 24.09 | +114.6% |
@@ -238,16 +256,21 @@ tokens. Rates sum individual request decode rates. No prompt-cache hits.
 | 8 | 66.63 | 60.64 | +9.9% | 123.47 | 86.25 | +43.2% |
 <!-- /bench -->
 
-![Multiple users, DFlash2](artifacts/charts/multi-dflash2-q8.svg)
+![Multiple users, DFlash2](artifacts/charts/multi-drafter-q8.svg)
 
 ## Loading time
 
 C1, context capacity 262144, DFlash2. Cold target/draft files to HTTP readiness.
+The December 18 Q4 row (7.24 s on `f87cc9d2`) evicts the files with `POSIX_FADV_DONTNEED` and checks
+them with a random-read latency probe, because `mincore` cannot verify
+residency on the read-only model store; the earlier rows dropped the page
+cache. Part of the change from 6.27 s may come from this method rather than from
+the code.
 
 <!-- bench:loading -->
 | Qwen27B<br>Target | Gufo ready (s) | llama.cpp ready (s) | Gain |
 | --- | ---: | ---: | ---: |
-| Q4 | 6.27 | 23.33 | +272.1% |
+| Q4 | 7.24 | 23.33 | +222.2% |
 | Q8 | 8.59 | 36.47 | +324.6% |
 <!-- /bench -->
 
@@ -255,16 +278,17 @@ C1, context capacity 262144, DFlash2. Cold target/draft files to HTTP readiness.
 
 ## Memory occupation
 
-C1, context capacity 262144, AR. Peak memory reported by HIP. Main `23fd87dc`
-gives the same peaks. Gufo now loads the vision projector by default, and HIP
-counts retained RAM prompt snapshots: with `--cache-ram-bytes 1073741824`, Q4
-peaks at 39.14 GiB in both rows.
+C1, context capacity 262144, AR. Peak memory reported by HIP. The Q4 rows are
+December 18 on `f87cc9d2`. The October 19 note for the Q8 rows: main `23fd87dc`
+gave the same peaks, Gufo loaded the vision projector by default and HIP
+counted retained RAM prompt snapshots; with `--cache-ram-bytes 1073741824`, Q4
+then peaked at 39.14 GiB in both rows.
 
 <!-- bench:memory-q4 -->
 | Qwen27B Q4 AR<br>Workload | Gufo GiB | llama.cpp GiB | Gain |
 | --- | ---: | ---: | ---: |
-| pp2048 + tg128 | 40.20 | 36.19 | -10.0% |
-| 16K prefix, pp4096 + tg128 | 50.27 | 36.62 | -27.2% |
+| pp2048 + tg128 | 34.52 | 36.19 | +4.8% |
+| 16K prefix, pp4096 + tg128 | 37.52 | 36.62 | -2.4% |
 <!-- /bench -->
 
 ![Memory occupation](artifacts/charts/memory-q4.svg)
@@ -280,24 +304,118 @@ peaks at 39.14 GiB in both rows.
 
 ![Memory occupation](artifacts/charts/memory-q8.svg)
 
+## Gorgon Halo (`gfx1151`, Radeon 8065S)
+
+These tables come from a Gorgon Halo host: Ryzen AI Max+ PRO 495, Radeon
+8065S, about 187 GiB of unified memory. They repeat the Q4 Strix Halo
+workloads above with the same Gufo build (`f87cc9d2`, December 18, 2026),
+Performance power profile, HTTP, greedy, thinking off. Q8 is not measured: no
+Q8 weights were available, so the Q8 loading row is empty. llama.cpp was not
+run on this platform; its cells and the gain cells read `TODO` because a
+reference result can only be recorded from a run on this platform. The Strix
+Halo llama.cpp numbers do not apply to this host.
+
+The platform is not uniformly faster for this model. Against the Strix Halo
+rows, AR decode is 0.8–3.0% slower up to 131,072 tokens (single user) and
+1.5–3.0% slower concurrent, AR prefill is 0.6–4.9% faster, DFlash2 prefill is
+1.2–4.1% faster, single-user DFlash2 decode is within 1.9%, and peak memory is
+6–7% lower. Cold loading takes 8.43 s against 7.24 s, with the same
+`POSIX_FADV_DONTNEED` method.
+
+### Single user, autoregressive
+
+<!-- bench:single-ar-q4@gorgon-halo -->
+| Qwen27B Q4 AR<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain | Gufo tg (tok/s) | llama.cpp tg (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | TODO | TODO | TODO | TODO | TODO | TODO |
+| 4,096 | 636.25 | TODO | TODO | 11.79 | TODO | TODO |
+| 8,192 | 594.62 | TODO | TODO | 11.64 | TODO | TODO |
+| 12,288 | 575.97 | TODO | TODO | 11.48 | TODO | TODO |
+| 16,384 | 555.25 | TODO | TODO | 11.36 | TODO | TODO |
+| 32,768 | 486.38 | TODO | TODO | 10.82 | TODO | TODO |
+| 65,536 | 397.14 | TODO | TODO | 9.90 | TODO | TODO |
+| 131,072 | 284.75 | TODO | TODO | 8.45 | TODO | TODO |
+| 258,048 | 176.75 | TODO | TODO | 6.48 | TODO | TODO |
+<!-- /bench -->
+
+### Single user, DFlash2
+
+<!-- bench:single-drafter-q4@gorgon-halo -->
+| Qwen27B Q4 DFlash2<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain pp | Gufo tg mixed (tok/s) | llama.cpp tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | llama.cpp tg repetitive (tok/s) | Gain repetitive |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 4,096 | 572.08 | TODO | TODO | 25.51 | TODO | TODO | 88.89 | TODO | TODO |
+| 8,192 | 542.77 | TODO | TODO | 24.20 | TODO | TODO | 88.03 | TODO | TODO |
+| 12,288 | 525.43 | TODO | TODO | 23.96 | TODO | TODO | 86.92 | TODO | TODO |
+| 16,384 | 507.83 | TODO | TODO | 22.94 | TODO | TODO | 85.73 | TODO | TODO |
+| 32,768 | 447.74 | TODO | TODO | 22.89 | TODO | TODO | 82.33 | TODO | TODO |
+| 65,536 | 369.24 | TODO | TODO | 21.03 | TODO | TODO | 70.65 | TODO | TODO |
+| 131,072 | 271.23 | TODO | TODO | 19.14 | TODO | TODO | 64.07 | TODO | TODO |
+| 258,048 | 170.39 | TODO | TODO | 13.78 | TODO | TODO | 41.68 | TODO | TODO |
+<!-- /bench -->
+
+### Multiple users, autoregressive
+
+<!-- bench:multi-ar-q4@gorgon-halo -->
+| Qwen27B Q4 AR<br>Users | Gufo AR (tok/s) | llama.cpp AR (tok/s) | Gain |
+| ---: | ---: | ---: | ---: |
+| 1 | 11.96 | TODO | TODO |
+| 2 | 23.15 | TODO | TODO |
+| 4 | 42.72 | TODO | TODO |
+| 6 | 58.82 | TODO | TODO |
+| 8 | 70.50 | TODO | TODO |
+<!-- /bench -->
+
+### Multiple users, DFlash2
+
+<!-- bench:multi-drafter-q4@gorgon-halo -->
+| Qwen27B Q4 DFlash2<br>Users | Gufo mixed (tok/s) | llama.cpp mixed (tok/s) | Gain | Gufo repetitive (tok/s) | llama.cpp repetitive (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 26.03 | TODO | TODO | 92.87 | TODO | TODO |
+| 2 | 41.60 | TODO | TODO | 105.82 | TODO | TODO |
+| 4 | 50.57 | TODO | TODO | 116.94 | TODO | TODO |
+| 6 | 60.82 | TODO | TODO | 114.12 | TODO | TODO |
+| 8 | 72.32 | TODO | TODO | 115.58 | TODO | TODO |
+<!-- /bench -->
+
+### Loading time
+
+<!-- bench:loading@gorgon-halo -->
+| Qwen27B<br>Target | Gufo ready (s) | llama.cpp ready (s) | Gain |
+| --- | ---: | ---: | ---: |
+| Q4 | 8.43 | TODO | TODO |
+| Q8 | TODO | TODO | TODO |
+<!-- /bench -->
+
+### Memory occupation
+
+<!-- bench:memory-q4@gorgon-halo -->
+| Qwen27B Q4 AR<br>Workload | Gufo GiB | llama.cpp GiB | Gain |
+| --- | ---: | ---: | ---: |
+| pp2048 + tg128 | 32.14 | TODO | TODO |
+| 16K prefix, pp4096 + tg128 | 35.14 | TODO | TODO |
+<!-- /bench -->
+
 ## Strix Point (`gfx1150`) reference
 
-The tables above are Strix Halo (`gfx1151`, 40 CU, LPDDR5X 256-bit). This
-section records one Strix Point run for scale: Ryzen AI 9 HX 470, Radeon 890M
-(`gfx1150`, 16 CU), DDR5-5600 dual channel, 128-bit bus. Same Q4_K_XL target
-and Q4_K_M DFlash2 draft, greedy, thinking off, `-r 1`.
+The tables before the Gorgon Halo section are Strix Halo (`gfx1151`, 40 CU,
+LPDDR5X 256-bit). This section records one Strix Point run for scale: Ryzen AI
+9 HX 470, Radeon 890M (`gfx1150`, 16 CU), DDR5-5600 dual channel, 128-bit bus.
+Same Q4_K_XL target and Q4_K_M DFlash2 draft, greedy, thinking off: direct
+(not HTTP) pp2048 and tg128 at depth 0 with `-r 1`, against llama.cpp `b11069`
+`llama-bench`.
 
-| Qwen27B Q4, depth 0 | Gufo (tok/s) | llama.cpp `b11069` (tok/s) | Gain |
-| --- | ---: | ---: | ---: |
-| pp2048 | 143.17 ± 0.32 | 106.70 ± 1.19 | +34.2% |
-| tg128 AR | 4.41 ± 0.08 | 3.93 ± 0.00 | +12.2% |
-| pp2048 DFlash2 | 133.11 ± 0.17 | — | — |
-| tg128 DFlash2 | 8.23 ± 0.04 | — | — |
+<!-- bench:direct-q4@strix-point -->
+| Decoding mode | Gufo Prefill (tok/s) | llama.cpp Prefill (tok/s) | Gain | Gufo Decode (tok/s) | llama.cpp Decode (tok/s) | Gain |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ar | 143.17 ± 0.32 | 106.70 ± 1.19 | +34.2% | 4.41 ± 0.08 | 3.93 ± 0.00 | +12.2% |
+| dflash2 | 133.11 ± 0.17 | N/A | N/A | 8.23 ± 0.04 | N/A | N/A |
+<!-- /bench -->
 
 DFlash2 gives 1.87× over autoregressive generation on this part (4.41 → 8.23
-tok/s), against +2.6% for AR on Strix Halo. On a memory-bound host the draft
-verifies several tokens per weight read, so speculative decoding is the
-dominant lever; kernel-level tuning is not.
+tok/s), against +2.6% for AR on Strix Halo (October 19 rows). On a
+memory-bound host the draft verifies several tokens per weight read, so
+speculative decoding is the dominant lever; kernel-level tuning is not.
 
 The absolute numbers are a hardware ceiling, not a kernel defect. A HIP
 read-bandwidth probe on the same host measures 87.3 GB/s against a DDR5-5600
@@ -309,8 +427,10 @@ weight per token, so the ceiling is `bandwidth / model_size`:
 | Strix Point `gfx1150` | 87.3 GB/s | 4.97 tok/s | 4.41 | 1.00× |
 | Strix Halo `gfx1151` | ~240 GB/s | 13.67 tok/s | 12.37 | 2.80× |
 
-The 2.80× generation gap tracks the 2.75× bandwidth gap, not the 2.5× CU gap.
-Prefill is compute-bound as well, so its gap is wider (4.43×).
+The Strix Halo tg128 is the October 19 row; the December 18 re-measure
+(12.31 tok/s) gives 2.79×. The 2.80× generation gap tracks the 2.75× bandwidth
+gap, not the 2.5× CU gap. Prefill is compute-bound as well, so its gap is
+wider (4.43×).
 
 llama.cpp `llama-bench` has no speculative mode, so the DFlash2 rows have no
 reference counterpart. `Q4_0` does not load: gufo does not accept Q4_0 for

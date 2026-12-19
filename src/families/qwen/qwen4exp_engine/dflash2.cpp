@@ -15,9 +15,10 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
-#include <variant>
 
+#include "src/families/qwen/qwen4exp_engine/dflash2_metadata.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/dflash2_kernels.hpp"
+#include "src/runtime/logging/logging.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -493,6 +494,7 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     D.mask_id = spec.mask;
     if (target.vocab % 16 != 0)
       throw std::runtime_error("target vocabulary not a multiple of 16");
+
     D.target = target;
     D.head_rows = target.vocab;
     std::size_t total = 0;

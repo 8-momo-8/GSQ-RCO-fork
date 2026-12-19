@@ -47,6 +47,10 @@ class Stages;
 class WeightSource;
 }  // namespace gufo::ext::qwen::qwen4exp
 
+namespace gufo::distributed {
+class TpCommunicator;
+}  // namespace gufo::distributed
+
 namespace gufo::models::qwen4exp {
 
 struct MtpCandidateLogits;
@@ -63,10 +67,6 @@ struct PrefillCheckpoint;
 namespace rocm {
 struct Qwen4expOps;
 }  // namespace rocm
-
-namespace distributed {
-class TpCommunicator;
-}  // namespace distributed
 
 struct ModelOptions {
   std::uint32_t max_context = 4096;
@@ -98,7 +98,7 @@ struct ModelOptions {
   /// TP=2: this rank's connected communicator. Each rank then loads its share
   /// of the split weights and every forward sums the split blocks with the
   /// peer. Null runs the whole model on one host.
-  std::shared_ptr<distributed::TpCommunicator> tp_communicator;
+  std::shared_ptr<gufo::distributed::TpCommunicator> tp_communicator;
 };
 
 class Session;
@@ -128,7 +128,7 @@ public:
     return *options_.traits;
   }
   /// The TP communicator (ModelOptions::tp_communicator); null on one host.
-  [[nodiscard]] const std::shared_ptr<distributed::TpCommunicator>&
+  [[nodiscard]] const std::shared_ptr<gufo::distributed::TpCommunicator>&
   TpCommunicator() const noexcept {
     return options_.tp_communicator;
   }
@@ -232,6 +232,7 @@ public:
   /// Caps wide copy verification (Executor::LimitCopyRows); call before any
   /// session is created.
   void LimitCopyRows(std::uint32_t rows) noexcept;
+  [[nodiscard]] std::uint32_t MaxCopyRows() const noexcept;
   /// Splits the following prefill passes into at most `groups` layer groups
   /// and calls `yield` between them, where other sessions may decode. One
   /// group, or an empty `yield`, restores unsplit passes.
@@ -474,7 +475,7 @@ public:
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept;
 
   /// Compatibility version; bump on payload or inference arithmetic changes.
-  static constexpr std::uint32_t kSnapshotPayloadVersion = 20;
+  static constexpr std::uint32_t kSnapshotPayloadVersion = 21;
   /// Bytes a snapshot of the current context occupies.
   [[nodiscard]] std::uint64_t SnapshotBytes() const;
   [[nodiscard]] std::uint64_t PrefillCheckpointBytes(
@@ -572,6 +573,9 @@ private:
   bool AppendLookup(PendingDecode& pending, bool stop_at_eos,
                     std::size_t minimum = 1, bool require_resume = false,
                     bool long_match = false);
+  /// A copy from view_tokens_ (ExtendLineView) starting at `start`.
+  bool AppendViewLookup(PendingDecode& pending, std::size_t start,
+                        bool stop_at_eos, std::size_t minimum);
   /// A greedy drafterless step: verifies the grammar's forced tokens after
   /// the anchor, at most `cap` rows in all.
   void AppendForcedSpan(PendingDecode& pending,
@@ -619,6 +623,17 @@ private:
   /// per drafter (0 = unmeasured). Sampled requests always use DFlash2.
   double auto_ema_mtp_{0.0};
   double auto_ema_d2_{0.0};
+  /// The prompt's numbered lines (tool output such as `cat -n`) as an answer
+  /// copying them writes them: without their line numbers, retokenized
+  /// (speculative::StripNumberedLines). Greedy copies also look here; a
+  /// negative token separates blocks. Rebuilt from tokens_ when needed, so
+  /// snapshots carry no state for it.
+  speculative::PromptLookup<> view_lookup_;
+  std::vector<std::int32_t> view_tokens_;
+  std::size_t view_scanned_{0};
+  std::int32_t view_last_{-1};
+  void ClearLineView();
+  void ExtendLineView();
   /// Cached position of the first `</think>` committed in the current request
   /// (at or after `lookup_`'s `request_start`), recomputed lazily from
   /// `tokens_` so snapshots need no extra state.

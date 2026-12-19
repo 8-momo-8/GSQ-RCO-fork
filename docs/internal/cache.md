@@ -537,9 +537,9 @@ against what it is charged to, and is the smallest of three terms:
 
 | Term | Value | Applies |
 | --- | --- | --- |
-| `host_term_bytes` | MemAvailable less the larger of free CMA pages and the reserve, less outstanding state | Always, except when /proc/meminfo is the cgroup's own view (LXCFS is mounted over it and MemTotal equals a `memory.max` on the path), GTT is not charged to the cgroup and the GTT term counts the state |
+| `host_term_bytes` | MemAvailable less the larger of CMA pages (`CmaFree` and the page cache in the rest of the CMA area, logged as `cma_area_bytes` and `cma_page_cache_bytes`) and the reserve, less outstanding state | Always, except when /proc/meminfo is the cgroup's own view (LXCFS is mounted over it and MemTotal equals a `memory.max` on the path), GTT is not charged to the cgroup and the GTT term counts the state |
 | `cgroup_term_bytes` | Room under the tightest `memory.max` (`memory.current` less reclaimable inactive file pages) less the reserve; less outstanding state too unless GTT is known not to be charged | Under a limit |
-| `gtt_term_bytes` | `mem_info_gtt_total` less `mem_info_gtt_used` (all processes), less the reserve, and less outstanding state unless VRAM is the larger pool (a carve-out holds the state) | Under a limit, when amdgpu reports GTT |
+| `gtt_term_bytes` | `mem_info_gtt_total` less `mem_info_gtt_used` (all processes), less the reserve, and less outstanding state unless VRAM is the larger pool (a carve-out holds the state) | Under a limit, when amdgpu reports GTT, unless /proc/meminfo is the host's and the device heap (the larger of GTT and VRAM) falls short of MemTotal by more than the background floor (`mem::HeapCoversHost`) |
 
 Session state is GTT, unless a VRAM carve-out larger than GTT holds it. Kernels without memcg accounting for GPU memory do not
 charge it to the cgroup: on kernel 7.3.7 a 10 GiB `hipMalloc` succeeds under
@@ -552,9 +552,19 @@ model starts loading is the baseline, and once the process's own GTT
 by 2 GiB, GTT counts as charged if the cgroup's `memory.current` less
 anonymous and file pages grew by at least half as much. The answer is kept for
 the process (`gtt_charged=yes|no`, `unknown` until then). While it is unknown
-or yes, outstanding state comes off the cgroup room too. The GTT term also guards the other direction: a
-container whose limit exceeds what the host has left still sees the GTT that
-other processes hold.
+or yes, outstanding state comes off the cgroup room too. The GTT term also guards the other direction: an
+LXCFS container whose limit exceeds what the host has left still sees the GTT
+that other processes hold. Where the heap covers host memory, the expert cache
+and lent state pages are device pages (`hipMemCreate`), which GTT counts, so
+free GTT bounds them. On a smaller heap they are managed memory and the RAM
+cache is pinned host memory (`hipHostRegister`, `hipHostMalloc`), which GTT
+does not count: on Strix Halo with ROCm 10.1, 4 GiB of each adds 4,096 MiB
+to `mem_info_gtt_used` for `hipMemCreate` and `hipMalloc`, 187 MiB for
+touched `hipMallocManaged` memory and nothing for pinned memory. There, where
+/proc/meminfo is the host's (a systemd scope or a Kubernetes pod), the host
+term already sees the host, and the GTT term does not apply: a 20 GiB GTT
+with 16 GiB used leaves a 150 GiB pod's expert cache its cgroup room, not
+2.5 GB.
 
 `event=ram_admission` itemizes the sample behind the runner's
 `host_ceiling_bytes`: `host_available_bytes`, `cma_free_bytes`, under a limit
@@ -1133,7 +1143,7 @@ recency. Decoded images are cached as usual. `null` keeps the default, `true`.
 | `schema=component-cache-v1 event=disk_restore` | A checkpoint was restored from disk: `tokens`, `bytes`, `pieces` and timings. `filesystem_ms` and `checksum_ms` add up the parallel readers' time, so they can exceed the restore's wall time; `stream_wait_ms` is the restoring thread's wait for copies |
 | `schema=component-cache-v1 event=disk_warm` | A request admitted while another prompt prefilled, or while others ran, found its checkpoint only on disk; a worker read its `bytes` into the page cache in `ms`. `skipped=floor` when free pages would drop below the host floor; `skipped=beside` when nothing else waited and the restore copies beside the running requests instead |
 | `event=disk_warm_wait` | The request waited `wait_ms` for that read (`read=1`) or for the scheduler to go idle (`read=0`) before restoring |
-| `schema=component-cache-v1 event=persistence_refused reason=min_step` | A captured checkpoint is too close to an existing publication; includes `checkpoint_id` and `tokens` |
+| `schema=component-cache-v1 event=persistence_refused reason=min_step` | Debug level: a captured checkpoint is too close to an existing publication, as intended by the disk step; includes `checkpoint_id` and `tokens` |
 | `schema=component-cache-v1 event=persistence_skipped` | A checkpoint was not queued for writing to disk. `source`: `capture` (a disk capture), `checkpoint` (a RAM checkpoint written through) or `demotion` (a RAM checkpoint demoted under pressure, which is then dropped). `reason`: `disk_step` (captures only: another checkpoint landed within its disk step first), `pending_full` (every pending-write slot is taken) or `queue_refused` (the persistence queue declined it: stopped, a duplicate of a queued write, or no room); with `tokens` |
 | `schema=component-cache-v1 event=disk_write_awaited` | A cold acquire waited for disk writes that read its slot in place: the deepest-saving write's `tokens`, whether it is a prefix of the prompt (`own`), `writes` (in-place component writes, one per append-row component of each checkpoint), `checkpoints` (the checkpoints awaited), `limit_ms`, `waited_ms` and `outcome`: `published` (at least one awaited checkpoint is on disk), `failed` (none is; also a write that published and was evicted at once), `timeout` (none published within the limit), `cancelled`, `backoff` (skipped after a timeout) or `error` (the wait could not run; a warning with `error`) |
 | `schema=component-cache-v1 event=persistence_incomplete` | A queued disk write did not complete: it was superseded, its sources were retired, the write failed, or the queue stopped at shutdown. Reports `checkpoint_id` and `tokens` (0 when the cache no longer tracks the job), plus `reason=retired` when a cold acquire or a state reclaim discarded it before it started because it read the slot's retired rows in place |

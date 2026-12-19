@@ -1,11 +1,34 @@
 # Inkling 2 Mini benchmarks
 
 AMD Strix Halo `gfx1151`, 128 GB unified memory, ROCm 10.1. Unsloth
-`UD-Q4_K_XL` (revision `8078d149`) with its Q8_0 DSpark drafter. HTTP, greedy,
-thinking off (Inkling may still think briefly). Gufo `1d61903a` (November 26, 2026); llama.cpp
-`4c92c5bfb` ROCm (November 24, 2026). Positive gain favors Gufo. **TODO**
-means unmeasured.
+`UD-Q4_K_XL` (revision `8078d149`); the retired DSpark tables used its Q8_0
+DSpark drafter. HTTP, greedy,
+thinking off (Inkling may still think briefly). Gufo `1d61903a` (November 26,
+2026); llama.cpp `4c92c5bfb` ROCm (November 24, 2026). Positive gain favors
+Gufo. **TODO** means unmeasured.
 [Quality and measurement details](QUALITY.md#benchmark-method)
+
+The Gufo single-user AR, multi-user AR and memory rows were re-measured
+December 18, 2026 on `04e41f8a` (Nix build; the host exposes no ACPI
+platform profile, and the CPU governor and EPP were `performance`). Against
+the November 26 rows they replace, AR prefill is 5.6–24.8% faster (least at
+131,072 tokens), single-user AR decode is 3.8–5.0% faster, multi-user AR is
+within -0.6% to +4.7%, and peak memory is 12–13% higher (see the memory
+note). The December 18 rows ran with GCC 16.2, ROCm 10.1 and Linux 7.3.7; the
+November 26 Gufo rows and the llama.cpp rows ran with GCC 15.3, ROCm 10.1 and
+Linux 7.3.3. These changes and the AR gains over llama.cpp therefore include
+the compiler and Linux change as well as Gufo's code. The DSpark and loading
+rows keep their November 26 measurement on `1d61903a`: Gufo removed the DSpark
+drafter on December 2, 2026 (`f7bd605e`; DFlash2 is the only drafter), and the
+loading row launches it. All llama.cpp measurements are unchanged. On December 19, 2026, `f87cc9d2` (`tools/bench/bench-model.py`, same
+toolchain) re-measured single-user AR from 4,096 to 524,288 tokens and
+measured single-user DFlash2 for the first time. The AR rows up to 131,072
+tokens are within -0.6% to +0.5% of the December 18 rows; 262,144 and
+524,288 tokens are new. Depth 0 is no longer measured and keeps its December
+18 row. The 1,000,000-token rows stay `TODO`: the server keeps at most
+749,568 cached prefix tokens, so the prefix never reaches that depth. The
+multi-user DFlash2 table is not measured yet. A Gorgon Halo host's results are
+in [their own section](#gorgon-halo-gfx1151-radeon-8065s).
 
 ## Single user, autoregressive
 
@@ -14,20 +37,66 @@ pp2048 / tg128; depth is the cached prefix in tokens.
 <!-- bench:single-ar -->
 | Inkling 2 Mini UD-Q4_K_XL AR<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain | Gufo tg (tok/s) | llama.cpp tg (tok/s) | Gain |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 2295.93 | 346.56 | +562.5% | 47.42 | 21.95 | +116.0% |
-| 4,096 | 2170.23 | 275.54 | +687.6% | 45.95 | 21.11 | +117.7% |
-| 8,192 | 2104.73 | 236.43 | +790.2% | 44.49 | 20.26 | +119.6% |
-| 12,288 | 2053.84 | 207.41 | +890.2% | 43.17 | 19.61 | +120.1% |
-| 16,384 | 1996.69 | 185.51 | +976.3% | 42.00 | 18.76 | +123.9% |
-| 32,768 | 1818.12 | 129.53 | +1303.6% | 37.95 | 15.88 | +139.0% |
-| 65,536 | 1550.29 | 78.20 | +1882.5% | 31.91 | 12.11 | +163.5% |
-| 131,072 | 1189.05 | 42.46 | +2700.4% | 24.32 | 7.74 | +214.2% |
+| 0 | 2864.53 | 346.56 | +726.6% | 49.62 | 21.95 | +126.1% |
+| 4,096 | 2704.49 | 275.54 | +881.5% | 48.09 | 21.11 | +127.8% |
+| 8,192 | 2610.96 | 236.43 | +1004.3% | 46.62 | 20.26 | +130.1% |
+| 12,288 | 2521.90 | 207.41 | +1115.9% | 45.35 | 19.61 | +131.3% |
+| 16,384 | 2448.02 | 185.51 | +1219.6% | 44.02 | 18.76 | +134.6% |
+| 32,768 | 2183.38 | 129.53 | +1585.6% | 39.78 | 15.88 | +150.5% |
+| 65,536 | 1770.78 | 78.20 | +2164.4% | 33.36 | 12.11 | +175.5% |
+| 131,072 | 1257.08 | 42.46 | +2860.6% | 25.24 | 7.74 | +226.1% |
+| 262,144 | 810.41 | TODO | TODO | 16.99 | TODO | TODO |
+| 524,288 | 488.79 | TODO | TODO | 10.31 | TODO | TODO |
+| 1,000,000 | TODO | TODO | TODO | TODO | TODO | TODO |
 <!-- /bench -->
 
 ![Single user, autoregressive](artifacts/charts/single-ar.svg)
 
-## Single user, DSpark
+## Single user, DFlash2
 
+DFlash2 is the drafter `gufo model install` fetches
+(`Inkling-2-Mini-DFlash2-Q4_K_M.gguf`). Measured December 19, 2026 on
+`f87cc9d2`, from 4,096 to 524,288 tokens. Decode is 1.40–2.50x the AR rows at
+the same depth (more at depth), and prefill is 1.2–4.7% slower than AR.
+bench.json names no llama.cpp DFlash2 setup for Inkling, so its column is AR.
+
+<!-- bench:single-drafter -->
+| Inkling 2 Mini UD-Q4_K_XL DFlash2<br>Depth (tokens) | Gufo pp (tok/s) | Gufo tg mixed (tok/s) | llama.cpp AR tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | llama.cpp AR tg repetitive (tok/s) | Gain repetitive |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | TODO | TODO | 21.95 | TODO | TODO | 21.95 | TODO |
+| 4,096 | 2665.61 | 70.03 | 21.11 | +231.7% | 75.66 | 21.11 | +258.4% |
+| 8,192 | 2573.72 | 71.38 | 20.26 | +252.3% | 65.49 | 20.26 | +223.2% |
+| 12,288 | 2482.11 | 77.22 | 19.61 | +293.8% | 76.74 | 19.61 | +291.3% |
+| 16,384 | 2385.67 | 68.91 | 18.76 | +267.3% | 64.91 | 18.76 | +246.0% |
+| 32,768 | 2111.61 | 64.66 | 15.88 | +307.2% | 60.82 | 15.88 | +283.0% |
+| 65,536 | 1705.25 | 60.11 | 12.11 | +396.4% | 59.76 | 12.11 | +393.5% |
+| 131,072 | 1230.43 | 55.05 | 7.74 | +611.2% | 51.92 | 7.74 | +570.8% |
+| 262,144 | 800.75 | 36.78 | TODO | TODO | 38.13 | TODO | TODO |
+| 524,288 | 481.67 | 22.30 | TODO | TODO | 25.78 | TODO | TODO |
+| 1,000,000 | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+<!-- /bench -->
+
+![Single user, DFlash2](artifacts/charts/single-drafter.svg)
+
+## Multiple users, DFlash2
+
+Same pp2048 mixed/repetitive prompts as single-user d0, tg128; not measured
+yet.
+
+<!-- bench:multi-drafter -->
+| Inkling 2 Mini UD-Q4_K_XL DFlash2<br>Users | Gufo mixed (tok/s) | llama.cpp mixed (tok/s) | Gain | Gufo repetitive (tok/s) | llama.cpp repetitive (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | TODO | TODO | TODO | TODO | TODO | TODO |
+| 2 | TODO | TODO | TODO | TODO | TODO | TODO |
+| 4 | TODO | TODO | TODO | TODO | TODO | TODO |
+| 6 | TODO | TODO | TODO | TODO | TODO | TODO |
+| 8 | TODO | TODO | TODO | TODO | TODO | TODO |
+<!-- /bench -->
+
+## Single user, DSpark (retired)
+
+Retired: Gufo removed the DSpark drafter for Inkling on December 2, 2026
+(#1573), so these November 26 rows are history, outside the comparison.
 Shared pp, separate mixed/repetitive tg and gains. pp is the highest measured
 rate per engine and depth across both text types. With thinking off Inkling
 still thinks first, so the 128 timed tokens are its thought and the repetitive
@@ -35,16 +104,26 @@ task does not reach the copy. Output equals AR at every depth (reasoning
 included). llama.cpp cannot load the DSpark drafter: N/A.
 
 <!-- bench:single-dspark -->
-| Inkling 2 Mini UD-Q4_K_XL DSpark<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain pp | Gufo tg mixed (tok/s) | llama.cpp tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | llama.cpp tg repetitive (tok/s) | Gain repetitive |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 2298.49 | N/A | N/A | 59.35 | N/A | N/A | 63.63 | N/A | N/A |
-| 4,096 | 2158.32 | N/A | N/A | 57.55 | N/A | N/A | 56.05 | N/A | N/A |
-| 8,192 | 2101.51 | N/A | N/A | 59.46 | N/A | N/A | 59.03 | N/A | N/A |
-| 12,288 | 2045.97 | N/A | N/A | 63.26 | N/A | N/A | 57.14 | N/A | N/A |
-| 16,384 | 1985.45 | N/A | N/A | 52.87 | N/A | N/A | 57.94 | N/A | N/A |
-| 32,768 | 1812.56 | N/A | N/A | 54.10 | N/A | N/A | 50.10 | N/A | N/A |
-| 65,536 | 1541.95 | N/A | N/A | 44.71 | N/A | N/A | 40.98 | N/A | N/A |
-| 131,072 | 1181.88 | N/A | N/A | 35.96 | N/A | N/A | 31.51 | N/A | N/A |
+_Retired: Gufo removed the DSpark drafter for Inkling 2 Mini on 2026-12-02 (#1573); DFlash2 is its only drafter. Kept as history, outside the comparison._
+
+| Depth (tokens) | Workload | Gufo Prefill (tok/s) | llama.cpp Prefill (tok/s) | Gain | Gufo Decode (tok/s) | llama.cpp Decode (tok/s) | Gain |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | mixed | 2,297.69 | N/A | N/A | 59.35 | N/A | N/A |
+| 0 | repetitive | 2,298.49 | N/A | N/A | 63.63 | N/A | N/A |
+| 4,096 | mixed | 2,144.82 | N/A | N/A | 57.55 | N/A | N/A |
+| 4,096 | repetitive | 2,158.32 | N/A | N/A | 56.05 | N/A | N/A |
+| 8,192 | mixed | 2,092.95 | N/A | N/A | 59.46 | N/A | N/A |
+| 8,192 | repetitive | 2,101.51 | N/A | N/A | 59.03 | N/A | N/A |
+| 12,288 | mixed | 2,039.25 | N/A | N/A | 63.26 | N/A | N/A |
+| 12,288 | repetitive | 2,045.97 | N/A | N/A | 57.14 | N/A | N/A |
+| 16,384 | mixed | 1,985.45 | N/A | N/A | 52.87 | N/A | N/A |
+| 16,384 | repetitive | 1,975.67 | N/A | N/A | 57.94 | N/A | N/A |
+| 32,768 | mixed | 1,812.56 | N/A | N/A | 54.10 | N/A | N/A |
+| 32,768 | repetitive | 1,747.51 | N/A | N/A | 50.10 | N/A | N/A |
+| 65,536 | mixed | 1,541.95 | N/A | N/A | 44.71 | N/A | N/A |
+| 65,536 | repetitive | 1,478.01 | N/A | N/A | 40.98 | N/A | N/A |
+| 131,072 | mixed | 1,181.88 | N/A | N/A | 35.96 | N/A | N/A |
+| 131,072 | repetitive | 1,128.95 | N/A | N/A | 31.51 | N/A | N/A |
 <!-- /bench -->
 
 ![Single user, DSpark](artifacts/charts/single-dspark.svg)
@@ -57,30 +136,39 @@ Prefill every session before timed decoding; sum individual request decode rates
 <!-- bench:multi-ar -->
 | Inkling 2 Mini UD-Q4_K_XL AR<br>Users | Gufo AR (tok/s) | llama.cpp AR (tok/s) | Gain |
 | ---: | ---: | ---: | ---: |
-| 1 | 47.52 | 22.89 | +107.6% |
-| 2 | 83.32 | 34.78 | +139.6% |
-| 4 | 117.68 | 51.70 | +127.6% |
-| 6 | 134.26 | 62.26 | +115.6% |
-| 8 | 189.74 | 68.33 | +177.7% |
+| 1 | 49.73 | 22.89 | +117.3% |
+| 2 | 85.78 | 34.78 | +146.6% |
+| 4 | 119.30 | 51.70 | +130.8% |
+| 6 | 133.49 | 62.26 | +114.4% |
+| 8 | 191.27 | 68.33 | +179.9% |
 <!-- /bench -->
 
 ![Multiple users, autoregressive](artifacts/charts/multi-ar.svg)
 
-## Multiple users, DSpark
+## Multiple users, DSpark (retired)
 
-Same pp2048 mixed/repetitive prompts as single-user d0, tg128. C1 directly
+Retired with the single-user DSpark table. Same pp2048 mixed/repetitive prompts as single-user d0, tg128. C1 directly
 cross-checks that row. Prefill every session before timed decoding. Output
 equals the isolated AR reference at every concurrency. llama.cpp: N/A, as
 above.
 
 <!-- bench:multi-dspark -->
-| Inkling 2 Mini UD-Q4_K_XL DSpark<br>Users | Gufo mixed (tok/s) | llama.cpp mixed (tok/s) | Gain | Gufo repetitive (tok/s) | llama.cpp repetitive (tok/s) | Gain |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 57.80 | N/A | N/A | 63.13 | N/A | N/A |
-| 2 | 103.04 | N/A | N/A | 100.40 | N/A | N/A |
-| 4 | 144.92 | N/A | N/A | 154.28 | N/A | N/A |
-| 6 | 157.05 | N/A | N/A | 167.81 | N/A | N/A |
-| 8 | 196.54 | N/A | N/A | 194.71 | N/A | N/A |
+_Retired: Gufo removed the DSpark drafter for Inkling 2 Mini on 2026-12-02 (#1573); DFlash2 is its only drafter. Kept as history, outside the comparison._
+
+| Concurrent requests | Workload | Decoding mode | Gufo Aggregate decode (tok/s) | llama.cpp Aggregate decode (tok/s) | Gain |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 1 | mixed | ar | 47.43 | TODO | TODO |
+| 1 | mixed | dspark | 57.80 | N/A | N/A |
+| 1 | repetitive | ar | 47.45 | TODO | TODO |
+| 1 | repetitive | dspark | 63.13 | N/A | N/A |
+| 2 | mixed | dspark | 103.04 | N/A | N/A |
+| 2 | repetitive | dspark | 100.40 | N/A | N/A |
+| 4 | mixed | dspark | 144.92 | N/A | N/A |
+| 4 | repetitive | dspark | 154.28 | N/A | N/A |
+| 6 | mixed | dspark | 157.05 | N/A | N/A |
+| 6 | repetitive | dspark | 167.81 | N/A | N/A |
+| 8 | mixed | dspark | 196.54 | N/A | N/A |
+| 8 | repetitive | dspark | 194.71 | N/A | N/A |
 <!-- /bench -->
 
 ![Multiple users, DSpark](artifacts/charts/multi-dspark.svg)
@@ -264,16 +352,112 @@ readiness. llama.cpp: N/A (it cannot load the drafter).
 ## Memory occupation
 
 C1, capacity 133,121, AR, no projector. llama-server preallocates its KV
-cache, so its footprint does not grow with the prefix.
+cache, so its footprint does not grow with the prefix. The peak is the
+device-global HIP counter, so it includes what was in use before the server
+started: 3.97 GiB for the December 18 Gufo rows against 2.38 GiB for the
+November 26 Gufo and llama.cpp rows. Without it, Gufo's peaks grow by 2.2 GiB
+(pp2048 + tg128) and 2.1 GiB (16K prefix) over the November 26 rows, and
+1.59 GiB of the narrower gain over llama.cpp is that idle difference. Most of
+the growth comes from the longer prefill passes of `223dd019` (December 3,
+2026): with up to 6,144 tokens a pass instead of 4,096, the window rings grow
+by about 0.34 GiB and the pass scratch, with its new F16 block copies, by
+about 1.24 GiB. These are estimates from the allocation sizes, not
+measurements; the remaining 0.6 GiB is not attributed.
 
 <!-- bench:memory -->
 | Inkling 2 Mini UD-Q4_K_XL AR<br>Workload | Gufo GiB | llama.cpp GiB | Gain |
 | --- | ---: | ---: | ---: |
-| pp2048 + tg128 | 28.57 | 36.97 | +29.4% |
-| 16K prefix, pp4096 + tg128 | 30.35 | 37.49 | +23.5% |
+| pp2048 + tg128 | 32.36 | 36.97 | +14.2% |
+| 16K prefix, pp4096 + tg128 | 34.01 | 37.49 | +10.2% |
 <!-- /bench -->
 
 ![Memory occupation](artifacts/charts/memory.svg)
+
+## Gorgon Halo (`gfx1151`, Radeon 8065S)
+
+These tables come from a Gorgon Halo host: Ryzen AI Max+ PRO 495, Radeon
+8065S, about 187 GiB of unified memory. They repeat the single-user AR,
+multi-user AR and memory workloads above with the same Gufo build
+(`04e41f8a`, December 18, 2026), Performance power profile, HTTP, greedy,
+thinking off. DSpark and loading are not measured: `04e41f8a` no longer has
+the DSpark drafter, and the loading row launches it. llama.cpp was not run
+on this platform, and no run is planned until its pinned reference build is
+updated. Its cells and the gain cells read `TODO` because a reference result
+can only be recorded from a run on this platform. The Strix Halo llama.cpp
+numbers do not apply to this host.
+
+Against the December 18 Strix Halo rows, single-user AR decode is 3.0–3.6%
+faster at every depth and multi-user AR is 1.3–2.9% faster. AR prefill is
+within 2.2% up to 65,536 tokens and 6.9% faster at 131,072 tokens, so the
+prefill gain over the November 26 rows reproduces on a second host. Peak
+memory is 12% lower, but this host's counter read 0.00 GiB before the server
+started against 3.97 GiB on the Strix Halo host; without that, the peaks
+agree within 0.1 GiB.
+
+The single-user AR rows from 4,096 tokens and the single-user DFlash2 rows
+were measured on December 19, 2026 on `f87cc9d2`, as on the Strix Halo host.
+AR rows up to 131,072 tokens are within -0.6% to +2.7% of the December 18
+rows. Against the December 19 Strix Halo rows, AR decode is 3.0–3.8% faster
+and AR prefill 1.7–8.2% faster (most from 131,072 tokens up); DFlash2 decode
+is 0.1–7.4% faster and DFlash2 prefill
+within -0.2% to +9.4%.
+
+### Single user, autoregressive
+
+<!-- bench:single-ar@gorgon-halo -->
+| Inkling 2 Mini UD-Q4_K_XL AR<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain | Gufo tg (tok/s) | llama.cpp tg (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 2911.07 | TODO | TODO | 51.15 | TODO | TODO |
+| 4,096 | 2751.74 | TODO | TODO | 49.55 | TODO | TODO |
+| 8,192 | 2654.62 | TODO | TODO | 48.09 | TODO | TODO |
+| 12,288 | 2582.72 | TODO | TODO | 46.75 | TODO | TODO |
+| 16,384 | 2504.32 | TODO | TODO | 45.37 | TODO | TODO |
+| 32,768 | 2239.47 | TODO | TODO | 41.02 | TODO | TODO |
+| 65,536 | 1810.36 | TODO | TODO | 34.46 | TODO | TODO |
+| 131,072 | 1335.31 | TODO | TODO | 26.12 | TODO | TODO |
+| 262,144 | 876.84 | TODO | TODO | 17.60 | TODO | TODO |
+| 524,288 | 517.96 | TODO | TODO | 10.70 | TODO | TODO |
+| 1,000,000 | TODO | TODO | TODO | TODO | TODO | TODO |
+<!-- /bench -->
+
+### Single user, DFlash2
+
+<!-- bench:single-drafter@gorgon-halo -->
+| Inkling 2 Mini UD-Q4_K_XL DFlash2<br>Depth (tokens) | Gufo pp (tok/s) | Gufo tg mixed (tok/s) | llama.cpp AR tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | llama.cpp AR tg repetitive (tok/s) | Gain repetitive |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 4,096 | 2725.36 | 73.41 | TODO | TODO | 77.01 | TODO | TODO |
+| 8,192 | 2606.69 | 72.63 | TODO | TODO | 67.74 | TODO | TODO |
+| 12,288 | 2525.70 | 78.14 | TODO | TODO | 78.32 | TODO | TODO |
+| 16,384 | 2411.58 | 69.86 | TODO | TODO | 66.04 | TODO | TODO |
+| 32,768 | 2186.75 | 66.82 | TODO | TODO | 65.31 | TODO | TODO |
+| 65,536 | 1814.09 | 61.50 | TODO | TODO | 61.38 | TODO | TODO |
+| 131,072 | 1341.81 | 56.50 | TODO | TODO | 52.90 | TODO | TODO |
+| 262,144 | 875.33 | 37.63 | TODO | TODO | 39.01 | TODO | TODO |
+| 524,288 | 526.83 | 22.85 | TODO | TODO | 25.81 | TODO | TODO |
+| 1,000,000 | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+<!-- /bench -->
+
+### Multiple users, autoregressive
+
+<!-- bench:multi-ar@gorgon-halo -->
+| Inkling 2 Mini UD-Q4_K_XL AR<br>Users | Gufo AR (tok/s) | llama.cpp AR (tok/s) | Gain |
+| ---: | ---: | ---: | ---: |
+| 1 | 51.18 | TODO | TODO |
+| 2 | 87.33 | TODO | TODO |
+| 4 | 121.36 | TODO | TODO |
+| 6 | 136.30 | TODO | TODO |
+| 8 | 193.74 | TODO | TODO |
+<!-- /bench -->
+
+### Memory occupation
+
+<!-- bench:memory@gorgon-halo -->
+| Inkling 2 Mini UD-Q4_K_XL AR<br>Workload | Gufo GiB | llama.cpp GiB | Gain |
+| --- | ---: | ---: | ---: |
+| pp2048 + tg128 | 28.34 | TODO | TODO |
+| 16K prefix, pp4096 + tg128 | 29.98 | TODO | TODO |
+<!-- /bench -->
 
 ## DSpark after a cache restore
 

@@ -445,13 +445,12 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   view.mtp_enabled_ = source.mtp_enabled_;
   view.attention_ = source.attention_;
   view.linear_.resize(source.linear_.size());
-  view.blocks_ = c.compress_ratio > 0 && view.position_ > c.indexer_top_k
-                     ? view.position_ / c.compress_ratio
-                     : source.blocks_;
+  view.blocks_ =
+      c.compress_ratio > 0 ? view.position_ / c.compress_ratio : source.blocks_;
   view.mtp_ = source.mtp_;
   if (source.mtp_enabled_) {
     view.mtp_.position = view.position_ - 1;
-    view.mtp_.blocks = view.mtp_.position > c.indexer_top_k
+    view.mtp_.blocks = c.compress_ratio > 0
                            ? view.mtp_.position / c.compress_ratio
                            : source.mtp_.blocks;
     if (prefix > 1)
@@ -644,7 +643,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   }
   if (model.tp_world_size() > 1 &&
-      (!options.all_reduce || !options.reduce_status)) {
+      (!options.all_reduce || !options.start_reduce || !options.finish_reduce ||
+       !options.reduce_status)) {
     AssignError(error_msg, "a split model needs a TP all-reduce");
     return nullptr;
   }
@@ -661,7 +661,10 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       options.narrow_batch == 0
           ? e->options_.max_batch
           : std::min(options.narrow_batch, e->options_.max_batch);
-  if (e->narrow_batch_ < e->options_.max_batch) {
+  if (model.tp_world_size() > 1) {
+    e->options_.max_batch =
+        std::min(e->options_.max_batch, 2 * e->narrow_batch_);
+  } else if (e->narrow_batch_ < e->options_.max_batch) {
     // Wide passes run on their own scratch, mapped only while they run
     // (#952), at the narrowest of several widths that fits. Without demand
     // mapping, every pass is narrow.
@@ -891,6 +894,23 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         return Alloc<std::uint8_t>(a, bytes, error_msg);
       }))
     return nullptr;
+  // Hooks and DFlash2 captures read every layer of one batch: such a model
+  // keeps passes of one narrow batch.
+  namespace qwen4exp_ext = ext::qwen::qwen4exp;
+  const bool whole_passes =
+      e->dflash2() ||
+      (options.stage_hooks &
+       (qwen4exp_ext::kPromptLayers | qwen4exp_ext::kReduceOutputs)) != 0;
+  if (model.tp_world_size() > 1 && !whole_passes) {
+    Scratch& pair = e->pair_.scratch;
+    pair.tokens = Alloc<std::int32_t>(a, Tn, error_msg);
+    pair.res = f32(Tn * hc_dim);
+    if (s.res16 != nullptr)
+      pair.res16 = Alloc<std::uint16_t>(a, Tn * hc_dim, error_msg);
+    pair.inject = f32(Tn * c.hc_count * HcInjectParts(hidden));
+    pair.block_out = f32(Tn * hidden);
+    e->pair_.control = Alloc<Session::Control>(a, 1, error_msg);
+  }
   // A prefill pass's head also takes its checkpoints' last rows.
   s.logits = f32(static_cast<std::size_t>(e->HeadRowCapacity()) * c.vocab_size);
   {
@@ -898,7 +918,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     void* tokens = nullptr;
     void* logits = nullptr;
     if (!Check(
-            e->host_allocations_.Allocate(&control, sizeof(Session::Control)),
+            // The second one is for the second batch of ForwardPair.
+            e->host_allocations_.Allocate(&control,
+                                          2 * sizeof(Session::Control)),
             "pinned control buffer", error_msg) ||
         !Check(e->host_allocations_.Allocate(&tokens, T * sizeof(std::int32_t)),
                "pinned token buffer", error_msg) ||
@@ -1285,7 +1307,7 @@ bool Executor::CarveRowScratch(
 
 bool Executor::AcquireWidePasses(std::size_t rows) const {
   if (!scratch_arena_)
-    return false;
+    return pair_.scratch.res != nullptr;
   const auto fits =
       std::lower_bound(wide_set_rows_.begin(), wide_set_rows_.end(),
                        std::min<std::size_t>(rows, options_.max_batch));
@@ -1461,8 +1483,9 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
     return nullptr;
   }
   s->max_context_ = max_context;
-  // Before sparse attention starts, pooling can lag by indexer_top_k
-  // rows. Afterwards only an incomplete block precedes the current batch.
+  // Every pass pools the blocks it completes, so only an incomplete block
+  // precedes the current batch. The ring keeps room for the pre-budget
+  // backlog of snapshots written before that, which restoring pools at once.
   // Completed block keys remain in block_k; their raw rows are dead.
   s->index_capacity_ = IndexerCapacity(c, options_.max_batch, max_context);
   s->linear_.resize(c.num_layers);
@@ -1974,10 +1997,10 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const std::size_t index_bytes =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
       c.indexer_head_dim * sizeof(float);
-  // Before sparse attention starts, pooling can lag by indexer_top_k rows
-  // (the raw ring, index_k). Afterwards only an incomplete block precedes
-  // the current batch; completed block keys stay in block_k, one row per
-  // compressed block.
+  // Every pass pools the blocks it completes, so only an incomplete block
+  // precedes the current batch in the raw ring (index_k); completed block
+  // keys stay in block_k, one row per compressed block. The ring keeps room
+  // for an older snapshot's pre-budget backlog (Executor::PoolBacklog).
   const gufo::mem::RegionShape pooled{
       .row_bytes = c.indexer_head_dim * sizeof(__half),
       .rows = std::size_t{max_context} / c.compress_ratio + 1};

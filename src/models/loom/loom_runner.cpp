@@ -16,6 +16,8 @@
 //   it, and streamed to Gufo in one canonical markup: reasoning inside
 //   <think>...</think>, answers as text, tool calls as <tool_call> JSON
 //   blocks. Gufo's parsers then serve every endpoint for every architecture.
+//   Calls in a syntax Gufo reads itself (Qwen XML, Hermes, and the formats
+//   loom_tool_scan.hpp registers) stream raw, in the model's own spelling.
 //
 // Sampling runs on device with the package's sampler (temperature, top-k,
 // top-p, seed). Gufo's grammar constraints, logprobs, min-p and penalties need
@@ -33,6 +35,7 @@
 #include "loom_chat.hpp"
 #include "loom_dialect.hpp"
 #include "loom_source.hpp"
+#include "loom_tool_scan.hpp"
 
 namespace gufo::loom {
 namespace {
@@ -65,6 +68,9 @@ public:
   bool produced{false};
   bool unconstrained{false};
   bool flushed{false};
+  // A drafted step consumed one of the package's extra stop tokens: the
+  // response has ended, though the row went on.
+  bool ended{false};
   // Whether the streamed output is inside reasoning, and its token count.
   bool reasoning{false};
   std::size_t reasoning_tokens{0};
@@ -198,6 +204,66 @@ private:
   std::vector<Width> widths_;
 };
 
+// ------------------------------------------------------------ dialects ---
+
+// Package call formats Gufo's host parses through a dialect registered here
+// (loom_register), by call_format: their calls stream as the model writes
+// them. The marker opening a call is the syntax's own. Where that opener also
+// starts other output (every Inkling 2 message starts with
+// <|message_model|>), `trigger` is the later part of the call header that
+// only a call writes; the raw text still starts at the call's opener.
+struct ScannedFormat {
+  std::string_view call_format;
+  std::string_view id;
+  std::string_view trigger;
+};
+inline constexpr std::array<ScannedFormat, 2> kScannedFormats{{
+    {"gemma4", "loom-gemma4", ""},
+    {"inkling2", "loom-inkling2", "<|content_invoke_tool_json|>"},
+}};
+
+const ScannedFormat* FindScannedFormat(std::string_view call_format) {
+  for (const auto& format : kScannedFormats)
+    if (format.call_format == call_format)
+      return &format;
+  return nullptr;
+}
+
+// The syntax of a scanned format; its spelling does not depend on the rest
+// of the package's chat configuration.
+const Syntax& ScannedSyntax(std::size_t index) {
+  static const auto syntaxes = [] {
+    std::vector<Syntax> all;
+    for (const auto& format : kScannedFormats) {
+      json::Value chat = json::Value::object();
+      chat["call_format"] = std::string(format.call_format);
+      all.push_back(*NativeDialectOf(chat).tools);
+    }
+    return all;
+  }();
+  return syntaxes.at(index);
+}
+
+template<std::size_t Index>
+void ScanFormat(std::string_view text,
+                std::span<const std::string_view> markers,
+                std::vector<ext::ScannedToolCall>* calls,
+                std::vector<std::pair<std::size_t, std::size_t>>* spans,
+                bool partial) {
+  ScanCalls(ScannedSyntax(Index), text, markers, calls, spans, partial);
+}
+
+template<std::size_t... Index>
+void RegisterScannedFormats(std::index_sequence<Index...>) {
+  (ext::RegisterToolDialect({
+       .markers = {std::string_view(ScannedSyntax(Index).open)},
+       .scan_tool_calls = &ScanFormat<Index>,
+       .id = std::string(kScannedFormats[Index].id),
+       .syntax = ScannedSyntax(Index),
+   }),
+   ...);
+}
+
 // --------------------------------------------------------------- runner ---
 
 class LoomRunner final : public ext::TextModelRunner {
@@ -237,11 +303,22 @@ public:
       // reader returns them.
       const auto& chat = *model_->chat_config();
       const auto format = chat.member_str("call_format");
-      if (format == "qwen_xml" || format == "hermes") {
+      const auto* scanned = FindScannedFormat(format);
+      if (format == "qwen_xml" || format == "hermes" || scanned) {
         qwen_calls_ = format == "qwen_xml";
         raw_calls_ = chat.member_str("call_marker", "<tool_call>");
         think_open_ = Trimmed(chat.member_str("think_open"));
         think_end_ = Trimmed(chat.member_str("think_end"));
+      }
+      if (scanned) {
+        const auto index =
+            static_cast<std::size_t>(scanned - kScannedFormats.data());
+        dialect_id_ = std::string(scanned->id);
+        scanned_syntax_ = ScannedSyntax(index);
+        // The host finds calls by the syntax's opener: the raw text Gufo
+        // hands it starts there.
+        raw_calls_ = scanned_syntax_->open;
+        raw_trigger_ = std::string(scanned->trigger);
       }
     }
     close_tokens_ = DiscoverReasoningClose();
@@ -299,6 +376,13 @@ public:
       const override {
     return qwen_calls_ ? sampling::JsonConstraint::ToolFormat::kQwen
                        : sampling::JsonConstraint::ToolFormat::kJson;
+  }
+
+  // The registered dialect of a scanned format (kScannedFormats), else the
+  // built-in one ToolFormat names.
+  [[nodiscard]] std::string ToolDialectId() const override {
+    return dialect_id_.empty() ? ext::TextModelRunner::ToolDialectId()
+                               : dialect_id_;
   }
 
   // The grammar's view of the model's own tokens (see loom_dialect.hpp):
@@ -389,10 +473,12 @@ public:
     return native_.tools.has_value();
   }
 
+  // The package's stop token or one of its extra ones (LoomModel::ExtraStop).
   [[nodiscard]] bool IsStopToken(std::uint32_t id) const {
     std::lock_guard lock(model_->mutex());
-    return loom_text_embed_is_stop_token(model_->embed(),
-                                         static_cast<std::int32_t>(id)) != 0;
+    const auto token = static_cast<std::int32_t>(id);
+    return loom_text_embed_is_stop_token(model_->embed(), token) != 0 ||
+           model_->ExtraStop(token);
   }
 
   [[nodiscard]] std::uint32_t VocabularySize() const override {
@@ -646,6 +732,7 @@ public:
     loom.produced = false;
     loom.unconstrained = false;
     loom.flushed = false;
+    loom.ended = false;
     loom.reasoning = loom.context != nullptr && loom.context->opens_reasoning;
     loom.reasoning_tokens = 0;
     loom.budget_closed = false;
@@ -907,15 +994,15 @@ public:
   }
 
   // Runs a row reservation (0: reserved, 1: no capacity). When the device
-  // pool cannot back it, retained checkpoints are released oldest first (their
-  // cache entries then miss and re-prefill) and it is tried again, as
-  // loom-serve's prefix cache gives way under pressure.
+  // pool cannot back it, retained checkpoints are released least recently
+  // used first (their cache entries then miss and re-prefill) and it is tried
+  // again, as loom-serve's prefix cache gives way under pressure.
   template<class Reserve>
   bool ReserveLocked(Reserve&& reserve) const {
     for (;;) {
       if (model_->Run(reserve(), "reserve", 1) == 0)
         return true;
-      if (!model_->ReleaseOldest())
+      if (!model_->ReleaseLeastRecent())
         return false;
     }
   }
@@ -1307,10 +1394,19 @@ public:
         auto& loom = Require(decodes[active[k]].state.get());
         CommitLocked(loom);
         // Every output but the last entered state; the last stays pending.
+        // An extra stop among them (LoomModel::ExtraStop: Loom accepts past
+        // it) ends the response there; the row cannot rewind, so the tokens
+        // it consumed after the stop are reported too, without text, and the
+        // response's history matches the row.
         for (std::uint32_t j = 0; j + 1 < counts[k]; ++j) {
           const auto token = static_cast<TextRunnerToken>(tokens[16 * k + j]);
+          std::string piece = PieceLocked(loom, token);
+          if (loom.stop_at_eos() && model_->ExtraStop(tokens[16 * k + j]))
+            loom.ended = true;
+          if (loom.ended)
+            piece.clear();
           step.selections.push_back(
-              {.token = token, .piece = PieceLocked(loom, token)});
+              {.token = token, .piece = std::move(piece)});
           CommitLocked(loom);
           if (loom.history_ok)
             loom.history.push_back(static_cast<std::int32_t>(token));
@@ -1494,9 +1590,7 @@ private:
     const auto token = state.Sample(row);
     LoomState::HostNext next;
     next.token = token;
-    next.stop = loom.stop_at_eos() &&
-                loom_text_embed_is_stop_token(model_->embed(),
-                                              static_cast<std::int32_t>(token));
+    next.stop = loom.stop_at_eos() && IsStopToken(token);
     next.rng = state.rng_state();
     next.logprobs =
         sampling::CollectLogprobs(row, token, state.config().logprobs);
@@ -1581,7 +1675,9 @@ private:
     }
     const auto token = static_cast<TextRunnerToken>(
         loom_text_embed_row_token(embed, loom.row()));
-    if (loom.stop_at_eos() && loom_text_embed_row_is_eos(embed, loom.row()))
+    if (loom.stop_at_eos() &&
+        (loom.ended || loom_text_embed_row_is_eos(embed, loom.row()) ||
+         model_->ExtraStop(static_cast<std::int32_t>(token))))
       return {.stop = true, .token = token};
     return {.token = token, .piece = PieceLocked(loom, token)};
   }
@@ -1719,16 +1815,28 @@ private:
   // outside reasoning: the marker and everything after it stream raw. The
   // package's reader withholds call syntax, including a marker's first
   // tokens before it is complete, so nothing of it was streamed yet; a
-  // reasoning block the reader left open is closed first.
+  // reasoning block the reader left open is closed first. With a trigger
+  // (ScannedFormat), the call is known once the trigger completes, and the
+  // raw text starts at the opener before it, past only the function name; a
+  // header longer than the tail keeps the package's parser.
   void RawCallsLocked(LoomState& loom, std::size_t size) const {
     const auto opened = Completed(loom, think_open_, size);
     const auto closed = Completed(loom, think_end_, size);
     if (opened != std::string::npos || closed != std::string::npos)
       loom.raw_reasoning = opened != std::string::npos &&
                            (closed == std::string::npos || opened > closed);
-    const auto at = Completed(loom, raw_calls_, size);
+    auto at =
+        Completed(loom, raw_trigger_.empty() ? raw_calls_ : raw_trigger_, size);
     if (loom.raw_reasoning || at == std::string::npos)
       return;
+    if (!raw_trigger_.empty()) {
+      const auto trigger = at;
+      at = trigger == 0 ? std::string::npos
+                        : loom.tail.rfind(raw_calls_, trigger - 1);
+      if (at == std::string::npos ||
+          loom.tail.find('<', at + raw_calls_.size()) < trigger)
+        return;
+    }
     if (loom.reasoning) {
       loom.piece += "</think>";
       loom.reasoning = false;
@@ -1806,7 +1914,10 @@ private:
     const bool eos = loom.next
                          ? loom.next->stop
                          : loom.stop_at_eos() &&
-                               loom_text_embed_row_is_eos(embed, loom.row());
+                               (loom.ended ||
+                                loom_text_embed_row_is_eos(embed, loom.row()) ||
+                                model_->ExtraStop(loom_text_embed_row_token(
+                                    embed, loom.row())));
     const bool spent = step.selections.size() >= remaining;
     if (!eos && !spent)
       return;
@@ -1821,7 +1932,8 @@ private:
     if (loom_text_embed_output_tools(loom.context->request, eos ? 0 : 1,
                                      json.data(), json.size(), &size) == 0) {
       json.resize(size);
-      tail += ToolMarkup(json, qwen_calls_);
+      tail += scanned_syntax_ ? WriteCalls(*scanned_syntax_, json)
+                              : ToolMarkup(json, qwen_calls_);
     }
     loom.flushed = true;
     step.selections.back().piece += tail;
@@ -2052,6 +2164,12 @@ private:
   // markers around them.
   std::string raw_calls_;
   bool qwen_calls_{false};
+  // A scanned format (kScannedFormats): the dialect the host parses calls
+  // with, their syntax, and the header part that tells a call (empty: the
+  // opener does).
+  std::string dialect_id_;
+  std::string raw_trigger_;
+  std::optional<Syntax> scanned_syntax_;
   std::string think_open_;
   std::string think_end_;
   // Whether the log already said what this load does not enforce (WarnOnce).
@@ -2123,4 +2241,7 @@ void loom_text_provider_register(gufo::ext::Registry& registry) {
 
 void loom_register(gufo::ext::Registry& registry) {
   (void)registry;
+  // Host-side, before any runner exists (ToolDialect's lifetime rule).
+  gufo::loom::RegisterScannedFormats(
+      std::make_index_sequence<gufo::loom::kScannedFormats.size()>());
 }

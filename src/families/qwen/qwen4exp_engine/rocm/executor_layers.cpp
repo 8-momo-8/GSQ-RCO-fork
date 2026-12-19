@@ -1686,8 +1686,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
   // The existing F32 scratch has room for these slightly padded F16 rows.
-  // Only the shapes the padded GEMM takes (DenseF16PaddedStride): a TP=2
-  // rank's half-width projection keeps contiguous rows.
+  // Only the shapes the padded GEMM takes (DenseF16PaddedStride).
   const auto half_stride =
       half_output && !lora ? static_cast<std::uint32_t>(DenseF16PaddedStride(
                                  n_tokens, l.ssm_out.rows, l.ssm_out.cols))
@@ -1908,10 +1907,10 @@ bool Executor::DefaultAttention(
     const bool fused_projection =
         !projections_ready && WideProjections(n_tokens) &&
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
-        l.attn_qkv.rows == (2 * heads.attn + 4) * 256 &&
+        l.attn_qkv.rows == 2 * (heads.attn + heads.attn_kv) * 256 &&
         l.attn_qkv.cols == c.hidden_size && c.MatchGeometry().has_value() &&
-        heads.attn_kv == 2 && heads.attn_dim == 256 && c.rotary_dim == 64 &&
-        !HasMixerInputLora(l);
+        (heads.attn_kv == 2 || heads.attn_kv == 1) && heads.attn_dim == 256 &&
+        c.rotary_dim == 64 && !HasMixerInputLora(l);
     // NPU whole-attention-projection offload (GUFO_NPU_WHOLE=1, ported
     // from gufo-npu-ref): like the whole ssm_in path, odd token groups run
     // whole on the NPU while the GPU computes the even groups; the result
@@ -2025,7 +2024,7 @@ bool Executor::DefaultAttention(
           static_cast<const __half*>(s_.x_half), l.attn_q_norm.f32(),
           l.attn_k_norm.f32(), s_.q, s_.attn_gate, s.k_cache, s.v_cache,
           n_tokens, pos, c.rope_theta, c.rms_eps, heads.attn, c.hidden_size,
-          stream_, s.rope, yarn_);
+          stream_, s.rope, yarn_, heads.attn_kv);
       if (!prepared) {
         AssignError(error_msg, "fused attention projection failed");
         return false;
@@ -2097,8 +2096,9 @@ bool Executor::DefaultAttention(
       (void)hipStreamSynchronize(side_stream_);
     return false;
   }
-  // Raw keys survive only until pooling. The ring holds the initial
-  // pre-budget backlog and a batch, independently for trunk and predictor.
+  // Raw keys survive only until pooling: every pass pools the blocks it
+  // completes, so between passes the ring holds at most one incomplete block
+  // (and, after a snapshot written before eager pooling, its backlog).
   if (s.index_k != nullptr && !indexed) {
     if (!(projections_ready
               ? DenseBatch(l.indexer_k, x, s_.ik, n_tokens, error_msg)
@@ -2107,6 +2107,13 @@ bool Executor::DefaultAttention(
     }
     StoreRows(s_.ik, s.index_k, n_tokens, c.indexer_head_dim, pos,
               index_capacity, stream_);
+    // Before the budget nothing reads the pooled keys yet; pooling them now
+    // gives the arithmetic of the deferred pool (same rows, same kernel).
+    if (!sparse)
+      PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k,
+                        first_block, pos, n_tokens, pool_grid, c.compress_ratio,
+                        c.indexer_head_dim, c.rotary_dim, c.rope_theta,
+                        c.rms_eps, index_capacity, stream_, s.rope, yarn_);
   }
   const std::uint32_t* mask = nullptr;
   if (sparse) {
@@ -2376,9 +2383,12 @@ void Executor::BatchAttention(const DeviceLayer& l, std::uint32_t il,
                            base.mixed, base.ik, rows, l.indexer_k.rows,
                            l.indexer_k.cols, stream_);
   StoreRowsBatch(base.ik, rows, c.indexer_head_dim, capacity, table, stream_);
-  // Before the token budget DefaultAttention keeps the raw keys only: no
-  // indexer query, pooling or selection, and a dense sweep.
+  // Before the token budget DefaultAttention pools the completed blocks but
+  // runs no indexer query or selection, and sweeps densely.
   if (!sparse) {
+    PoolIndexerBlocksBatch(l.indexer_k_norm.f32(), sessions, pool_grid,
+                           c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
+                           c.rope_theta, c.rms_eps, capacity, table, stream_);
     AttentionBatch(base.q, nullptr, mask_words_, base.ctx, attn_batch_partials_,
                    kAttnSplits, rows, heads.attn, heads.attn_kv, heads.attn_dim,
                    c.compress_ratio, nullptr, nullptr, 0, c.indexer_top_k,
@@ -2597,7 +2607,8 @@ bool Executor::AllReduce(float* data, std::uint32_t rows,
     return true;
   const std::size_t bytes =
       std::size_t{rows} * config().hidden_size * sizeof(float);
-  if (!options_.all_reduce(data, bytes, stream_, error_msg)) {
+  const auto& sum = pair_sums_ ? options_.start_reduce : options_.all_reduce;
+  if (!sum(data, bytes, stream_, error_msg)) {
     if (error_msg != nullptr && error_msg->empty())
       *error_msg = "TP all-reduce failed";
     return false;

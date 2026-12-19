@@ -1377,7 +1377,6 @@ struct Q5MoeFragment {
     LoadX(x, iqs, u, d8);
     return DotLoaded(u, d8);
   }
-
 };
 
 struct Q4MoeFragment {

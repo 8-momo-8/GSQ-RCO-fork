@@ -234,11 +234,12 @@ public:
                    "drafter\n");
     loom_text_embed_logits_info(embed_, &logits_);
     chat_config_ = LoadChatConfig(path);
-    fingerprint_ = package::Fingerprint(path, preset);
+    extra_stops_ = LoadExtraStops(path);
+    fingerprint_ = PackageFingerprint(path, preset);
   }
   ~LoomModel() {
-    for (auto& [id, checkpoint] : checkpoints_)
-      loom_text_embed_checkpoint_release(embed_, checkpoint);
+    for (auto& [id, retained] : checkpoints_)
+      loom_text_embed_checkpoint_release(embed_, retained.checkpoint);
     loom_text_embed_close(embed_);
   }
   LoomModel(const LoomModel&) = delete;
@@ -252,6 +253,14 @@ public:
   // when it has one.
   [[nodiscard]] const std::optional<json::Value>& chat_config() const {
     return chat_config_;
+  }
+  // Tokens beside the package's stop token that end a response
+  // (llm_config.json "extra_eos_ids", as llama.cpp's end-of-generation
+  // tokens): Loom's sampler stops only at the stop token, so Gufo ends the
+  // response at these itself. Gemma 4 writes <|tool_response> after its
+  // calls, then <eos>.
+  [[nodiscard]] bool ExtraStop(std::int32_t id) const {
+    return std::ranges::find(extra_stops_, id) != extra_stops_.end();
   }
   // The logits capability of this load (enabled: rows can be read).
   [[nodiscard]] const loom_text_embed_logits_info_t& logits() const {
@@ -300,25 +309,32 @@ public:
   // Checkpoint handles named by cache payloads.
   std::uint64_t Keep(loom_text_embed_checkpoint_t* checkpoint) {
     const auto id = next_checkpoint_++;
-    checkpoints_.emplace(id, checkpoint);
+    checkpoints_.emplace(id, Retained{checkpoint, ++use_clock_});
     return id;
   }
-  loom_text_embed_checkpoint_t* Find(std::uint64_t id) const {
+  // A checkpoint a restore is about to use: it becomes the most recently
+  // used.
+  loom_text_embed_checkpoint_t* Use(std::uint64_t id) {
     const auto found = checkpoints_.find(id);
-    return found == checkpoints_.end() ? nullptr : found->second;
+    if (found == checkpoints_.end())
+      return nullptr;
+    found->second.used = ++use_clock_;
+    return found->second.checkpoint;
   }
-  // Releases the oldest retained checkpoint (its cache entry then misses);
-  // false when none is left. Used when the device pool cannot back a row.
-  bool ReleaseOldest() {
+  // Releases the least recently used retained checkpoint, captured or
+  // restored last longest ago (its cache entry then misses); false when none
+  // is left. Used when the device pool cannot back a row. A prefix every
+  // request restores, such as a shared system prompt, stays.
+  bool ReleaseLeastRecent() {
     std::lock_guard lock(mutex_);
     if (checkpoints_.empty())
       return false;
-    auto oldest = checkpoints_.begin();
+    auto least = checkpoints_.begin();
     for (auto it = checkpoints_.begin(); it != checkpoints_.end(); ++it)
-      if (it->first < oldest->first)
-        oldest = it;
-    loom_text_embed_checkpoint_release(embed_, oldest->second);
-    checkpoints_.erase(oldest);
+      if (it->second.used < least->second.used)
+        least = it;
+    loom_text_embed_checkpoint_release(embed_, least->second.checkpoint);
+    checkpoints_.erase(least);
     return true;
   }
   void Release(std::uint64_t id) {
@@ -326,7 +342,7 @@ public:
     const auto found = checkpoints_.find(id);
     if (found == checkpoints_.end())
       return;
-    loom_text_embed_checkpoint_release(embed_, found->second);
+    loom_text_embed_checkpoint_release(embed_, found->second.checkpoint);
     checkpoints_.erase(found);
   }
 
@@ -337,9 +353,16 @@ private:
   std::uint32_t draft_depth_{0};
   loom_text_embed_logits_info_t logits_{};
   std::optional<json::Value> chat_config_;
+  std::vector<std::int32_t> extra_stops_;
   mutable std::recursive_mutex mutex_;
-  std::unordered_map<std::uint64_t, loom_text_embed_checkpoint_t*> checkpoints_;
+  struct Retained {
+    loom_text_embed_checkpoint_t* checkpoint;
+    // use_clock_ when it was captured or last restored.
+    std::uint64_t used;
+  };
+  std::unordered_map<std::uint64_t, Retained> checkpoints_;
   std::uint64_t next_checkpoint_{1};
+  std::uint64_t use_clock_{0};
   std::string fingerprint_;
   mutable std::atomic<bool> failed_{false};
 
@@ -375,6 +398,29 @@ private:
     return std::nullopt;
   }
 
+  // llm_config.json's "extra_eos_ids"; none without the file.
+  static std::vector<std::int32_t> LoadExtraStops(const std::string& path) {
+    std::vector<std::int32_t> ids;
+    const auto manifest = ManifestPath(path);
+    if (!manifest)
+      return ids;
+    std::ifstream in(manifest->parent_path() / "llm_config.json",
+                     std::ios::binary);
+    if (!in)
+      return ids;
+    const std::string text((std::istreambuf_iterator<char>(in)), {});
+    try {
+      const auto config = json::parse(text);
+      if (const auto* extra = config.find("extra_eos_ids");
+          extra != nullptr && extra->is_array())
+        for (const auto& id : extra->items())
+          if (id.is_number())
+            ids.push_back(static_cast<std::int32_t>(id.as_size(0)));
+    } catch (const std::exception&) {
+    }
+    return ids;
+  }
+
   // The card declares "llm.logits" (the package carries the readback).
   static void Warn(const std::string& message) {
     ext::Host{}.Log(ext::LogLevel::kWarn, "loom", message);
@@ -387,6 +433,36 @@ private:
     std::ifstream in(*manifest, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)), {});
     return text.find("\"llm.logits\"") != std::string::npos;
+  }
+
+  static std::string PackageFingerprint(const std::string& path,
+                                        const std::string& preset) {
+    namespace fs = std::filesystem;
+    const fs::path root =
+        fs::is_directory(path) ? fs::path(path) : fs::path(path).parent_path();
+    std::vector<fs::path> files{root / "model.json"};
+    std::error_code error;
+    for (const auto& entry : fs::directory_iterator(root / "program", error))
+      if (entry.is_regular_file())
+        files.push_back(entry.path());
+    std::sort(files.begin() + 1, files.end());
+    crypto::Sha256Hasher hasher;
+    hasher.Update(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(preset.data()), preset.size()));
+    for (const auto& file : files) {
+      std::ifstream in(file, std::ios::binary);
+      const std::string bytes((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+      hasher.Update(std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    for (const auto byte : hasher.Finish()) {
+      hex += kHex[byte >> 4];
+      hex += kHex[byte & 15];
+    }
+    return hex;
   }
 
   // GUFO_LOOM_PRESET names the package preset to serve, for a device whose

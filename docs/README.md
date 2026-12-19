@@ -6,8 +6,8 @@ pages explain how to install it, run models, and extend it with your own.
 
 ## Get started
 
-1. [Install](install.md): container, Debian or Arch Linux package, Nix, source
-   or Windows.
+1. [Install](install/README.md): prepare the host, then use the container,
+   the Debian or Arch Linux package, Nix, a build from source or Windows.
 2. [Models](models/README.md): what each official model does, the files to
    download and the speed to expect.
 3. [Command line](cli.md): the `gufo` commands and their main options.
@@ -16,6 +16,8 @@ pages explain how to install it, run models, and extend it with your own.
 ## Run it well
 
 - [Cache](cache.md): how Gufo reuses work across requests, and how to size it.
+- [Two machines](two-machines.md): serve one model from two Strix Halo machines
+  joined by USB4.
 - [Troubleshooting](troubleshooting.md): diagnostics, logs and common failures.
 - [Benchmarks](benchmarks.md): how the published speeds are measured.
 - [Chameleon speed results](chameleon-speed-results.md): measured Chameleon GSQ/UD speeds vs stock on Strix Halo.
