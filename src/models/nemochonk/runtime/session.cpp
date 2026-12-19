@@ -153,10 +153,17 @@ bool NemoSession::MatmulDensePrepared(const DenseWeight& w, const float* x,
     // Convert the activation panel to F16 once instead of re-reading and
     // converting F32 in every row-tile block (Crucible's half-panel reuse).
     auto* xh = reinterpret_cast<std::uint16_t*>(model_->workspace_->moe_up16);
-    if (!CheckKernel(nemo_f32_to_f16_rows(
-                         x, xh, static_cast<std::uint64_t>(n) * w.cols),
-                     what, error))
-      return false;
+    if (!(prepared_half_valid_ && prepared_half_x_ == x &&
+          prepared_half_n_ == n && prepared_half_cols_ == w.cols)) {
+      if (!CheckKernel(nemo_f32_to_f16_rows(
+                           x, xh, static_cast<std::uint64_t>(n) * w.cols),
+                       what, error))
+        return false;
+      prepared_half_x_ = x;
+      prepared_half_n_ = n;
+      prepared_half_cols_ = w.cols;
+      prepared_half_valid_ = true;
+    }
     return CheckKernel(
         nemo_matmul_q8_0_gguf_packed_f16_stream(w.q8_qs, w.q8_d, w.q8_ldq, xh,
                                                 out, w.rows, w.cols, n, nullptr),
@@ -507,6 +514,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
 
   for (uint32_t il = 0; il < kNLayer; ++il) {
     const auto& l = m.layers_[il];
+    prepared_half_valid_ = false;
     if (m.npu_)
       m.npu_->InvalidateInput();
     auto t_hc = prof_begin();
@@ -803,6 +811,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
 
     auto t_ffn = prof_begin();
     // Read FFN input from the streams after the mixer write.
+    prepared_half_valid_ = false;
     if (!CheckKernel(nemo_hc_read_norm(ws.s0, ws.s1, ws.s2, l.hc_ffn_read.data,
                                        l.ffn_norm.data, ws.normed, n, kNEmbd,
                                        m.rms_eps_),

@@ -235,6 +235,10 @@ private:
   bool use_mtp_{false};
   uint32_t last_rows_{0};
   bool capture_snapshots_{false};
+  const float* prepared_half_x_{nullptr};
+  uint32_t prepared_half_n_{0};
+  uint32_t prepared_half_cols_{0};
+  bool prepared_half_valid_{false};
   uint32_t capture_tokens_{0};
   uint32_t gdp_snapshot_stride_{0};
   uint32_t verified_tokens_{0};
