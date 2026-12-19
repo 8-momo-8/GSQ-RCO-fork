@@ -14,7 +14,6 @@
       "id": "nemochonk",
       "capability": "text_generation",
       "keys": [
-        "gguf:nemochonk",
         "safetensors:nemochonk"
       ],
       "model_ids": [

@@ -41,7 +41,7 @@ bool ProbeMistralSafetensorsDirectory(const std::filesystem::path& root) {
 
 }  // namespace
 
-bool ProbeNemoChonkGguf(const core::GgufReader& reader) {
+bool ProbeNemoChonkNativeGguf(const core::GgufReader& reader) {
   return reader.GetMetadataString("general.architecture").value_or("") ==
          "nemochonk";
 }
@@ -64,7 +64,7 @@ std::optional<sampling::TextSamplingDefaults> NemoChonkSamplingDefaults(
   return NemoChonkSamplingDefaults();
 }
 
-bool ProbeNemoChonk(std::string_view model_root) {
+bool ProbeNemoChonkNative(std::string_view model_root) {
   try {
     std::filesystem::path p(model_root);
     if (!std::filesystem::exists(p)) {
@@ -74,7 +74,7 @@ bool ProbeNemoChonk(std::string_view model_root) {
       std::string err;
       auto reader = core::GgufReader::OpenFile(p.string(), &err,
                                                {.allow_unsized_tensors = true});
-      return reader && ProbeNemoChonkGguf(*reader);
+      return reader && ProbeNemoChonkNativeGguf(*reader);
     }
     if (std::filesystem::is_directory(p)) {
       if (ProbeMistralSafetensorsDirectory(p))
@@ -86,7 +86,7 @@ bool ProbeNemoChonk(std::string_view model_root) {
         std::string err;
         auto reader = core::GgufReader::OpenFile(
             entry.path().string(), &err, {.allow_unsized_tensors = true});
-        if (reader && ProbeNemoChonkGguf(*reader)) {
+        if (reader && ProbeNemoChonkNativeGguf(*reader)) {
           return true;
         }
       }

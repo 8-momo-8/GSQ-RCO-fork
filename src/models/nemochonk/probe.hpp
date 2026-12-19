@@ -9,8 +9,8 @@
 
 namespace gufo::models::nemochonk {
 
-[[nodiscard]] bool ProbeNemoChonk(std::string_view model_root);
-[[nodiscard]] bool ProbeNemoChonkGguf(const core::GgufReader& reader);
+[[nodiscard]] bool ProbeNemoChonkNative(std::string_view model_root);
+[[nodiscard]] bool ProbeNemoChonkNativeGguf(const core::GgufReader& reader);
 [[nodiscard]] std::optional<sampling::TextSamplingDefaults>
 NemoChonkSamplingDefaults();
 [[nodiscard]] std::optional<sampling::TextSamplingDefaults>

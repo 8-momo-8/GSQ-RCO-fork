@@ -14,8 +14,8 @@ void nemochonk_provider_register(gufo::ext::Registry& registry) {
 #if defined(ENGINE_ENABLE_HIP)
   registry.AddTextProvider({
       .id = "nemochonk",
-      .probe = &gufo::models::nemochonk::ProbeNemoChonk,
-      .probe_gguf = &gufo::models::nemochonk::ProbeNemoChonkGguf,
+      .probe = &gufo::models::nemochonk::ProbeNemoChonkNative,
+      .probe_gguf = &gufo::models::nemochonk::ProbeNemoChonkNativeGguf,
       .create = &gufo::models::nemochonk::CreateNemoChonkRunner,
       .sampling_defaults = &gufo::models::nemochonk::NemoChonkSamplingDefaults,
       // MXFP4 (GGML type 39) is sized by core now, but keep the provider
