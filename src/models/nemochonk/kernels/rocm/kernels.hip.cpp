@@ -15,6 +15,7 @@
 #include <cstring>
 #include <type_traits>
 #include "src/families/qwen/qwen4exp_mmq/ggml-common.h"
+#include "src/models/nemochonk/kernels/rocm/nemo_routed_iq.hip.hpp"
 
 namespace {
 
@@ -661,6 +662,62 @@ __global__ void conv1d_silu_state_kernel(const float* qkv, const float* weight,
   state[2 * channels + c] = h2;
 }
 
+__device__ __forceinline__ float gdp_raw_at(
+    const float* q, const float* k, const float* v, const float* state,
+    int row, uint32_t c, uint32_t channels) {
+  if (row < 0)
+    return state[(uint64_t)(3 + row) * channels + c];
+  if (c < kModelDim)
+    return q[(uint64_t)row * kModelDim + c];
+  if (c < kModelDim + kGdpKDim)
+    return k[(uint64_t)row * kGdpKDim + (c - kModelDim)];
+  return v[(uint64_t)row * kGdpVDim + (c - kModelDim - kGdpKDim)];
+}
+__global__ __launch_bounds__(256) void gdp_conv_direct_kernel(
+    const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ v, const float* __restrict__ weight,
+    const float* __restrict__ state, float* __restrict__ out, uint32_t n,
+    uint32_t channels, float* __restrict__ snapshots,
+    uint64_t snapshot_stride, uint32_t capture_tokens) {
+  const uint32_t t = blockIdx.x;
+  if (t >= n)
+    return;
+  for (uint32_t c = threadIdx.x; c < channels; c += blockDim.x) {
+    const float w0 = weight[c * 4 + 0];
+    const float w1 = weight[c * 4 + 1];
+    const float w2 = weight[c * 4 + 2];
+    const float w3 = weight[c * 4 + 3];
+    const int tr = (int)t;
+    const float h0 = gdp_raw_at(q, k, v, state, tr - 3, c, channels);
+    const float h1 = gdp_raw_at(q, k, v, state, tr - 2, c, channels);
+    const float h2 = gdp_raw_at(q, k, v, state, tr - 1, c, channels);
+    const float h3 = gdp_raw_at(q, k, v, state, tr, c, channels);
+    const float acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * h3;
+    out[(uint64_t)t * channels + c] = silu_f(acc);
+    if (snapshots != nullptr && t < capture_tokens) {
+      float* slot = snapshots + (uint64_t)t * snapshot_stride;
+      slot[0 * channels + c] = h1;
+      slot[1 * channels + c] = h2;
+      slot[2 * channels + c] = h3;
+    }
+  }
+}
+__global__ __launch_bounds__(256) void gdp_conv_state_kernel(
+    const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ v, const float* __restrict__ state,
+    float* __restrict__ new_state, uint32_t n, uint32_t channels) {
+  for (uint32_t c = blockIdx.x * blockDim.x + threadIdx.x; c < channels;
+       c += gridDim.x * blockDim.x) {
+    const int tn = (int)n;
+    const float r0 = gdp_raw_at(q, k, v, state, tn - 3, c, channels);
+    const float r1 = gdp_raw_at(q, k, v, state, tn - 2, c, channels);
+    const float r2 = gdp_raw_at(q, k, v, state, tn - 1, c, channels);
+    new_state[0 * channels + c] = r0;
+    new_state[1 * channels + c] = r1;
+    new_state[2 * channels + c] = r2;
+  }
+}
+
 __global__ void gdp_prep_kernel(const float* mixed, const float* alpha,
                                 const float* beta_logits, const float* dt_bias,
                                 const float* ssm_a, float* q_buf, float* k_buf,
@@ -739,7 +796,7 @@ __global__ void gdp_prep_kernel(const float* mixed, const float* alpha,
     if (has_decay_min) {
       g = fminf(fmaxf(g, decay_min), 0.0f);
     }
-    g_buf[(uint64_t)t * kGdpHeads + head] = g;
+    g_buf[(uint64_t)t * kGdpHeads + head] = expf(g);
     for (uint32_t s = 0; s < kGdpR; s++) {
       const float raw =
           beta_logits[(uint64_t)t * (kGdpHeads * kGdpR) + s * kGdpHeads + head];
@@ -749,78 +806,105 @@ __global__ void gdp_prep_kernel(const float* mixed, const float* alpha,
 }
 
 __global__ __launch_bounds__(512) void gdp_recurrence_kernel(
-    const float* q_buf, const float* k_buf, const float* v_buf,
-    const float* g_buf, const float* beta_buf, float* state, float* out_raw,
-    uint32_t n, float* snapshots, uint64_t snapshot_stride,
-    uint32_t capture_tokens) {
+    const float* __restrict__ q_buf, const float* __restrict__ k_buf,
+    const float* __restrict__ v_buf, const float* __restrict__ g_buf,
+    const float* __restrict__ beta_buf, float* __restrict__ state,
+    float* __restrict__ out_raw, uint32_t n, float* __restrict__ snapshots,
+    uint64_t snapshot_stride, uint32_t capture_tokens) {
   constexpr uint32_t kWarps = 16;
   const uint32_t warp = threadIdx.x / warpSize;
   const uint32_t lane = threadIdx.x % warpSize;
-  const uint32_t j = blockIdx.x * kWarps + warp;  // 0..63
+  const uint32_t j = blockIdx.x * kWarps + warp;
   if (j >= kGdpV)
     return;
   const uint32_t head = blockIdx.y;
-  __shared__ float sk[kGdpR][kGdpD];
-  __shared__ float sq[kGdpD];
-  __shared__ float sbeta[kGdpR];
-  __shared__ float sg;
-
-  // State row j, stored transposed as M[j][i] over i=0..127.
+  __shared__ float sk[2][kGdpR][kGdpD];
+  __shared__ float sq[2][kGdpD];
+  __shared__ float smeta[2][kGdpR + 1];
   float* state_row = state + (((uint64_t)head * kGdpV + j) * kGdpD);
   float st[4];
 #pragma unroll
   for (int k = 0; k < 4; k++)
     st[k] = state_row[lane + 32 * k];
 
+  const uint32_t tid = threadIdx.x;
+  const bool is_sk = tid < kGdpR * kGdpD;
+  const uint32_t s_idx = tid / kGdpD;
+  const uint32_t d_idx = tid % kGdpD;
+  const auto load_scalar = [&](uint32_t t) -> float {
+    if (is_sk) {
+      const uint64_t kb =
+          ((uint64_t)(t * kGdpR + s_idx) * kGdpHeads + head) * kGdpD;
+      return k_buf[kb + d_idx];
+    }
+    const uint32_t d = tid - kGdpR * kGdpD;
+    return q_buf[((uint64_t)t * kGdpHeads + head) * kGdpD + d];
+  };
+  const auto load_meta = [&](uint32_t t) -> float {
+    if (tid < kGdpR)
+      return beta_buf[(uint64_t)(t * kGdpR + tid) * kGdpHeads + head];
+    return g_buf[(uint64_t)t * kGdpHeads + head];
+  };
+  const auto store_scalar = [&](uint32_t buf, float v, float meta) {
+    if (is_sk)
+      sk[buf][s_idx][d_idx] = v;
+    else
+      sq[buf][tid - kGdpR * kGdpD] = v;
+    if (tid < kGdpR + 1)
+      smeta[buf][tid] = meta;
+  };
+  float cur_v[kGdpR];
+  if (lane == 0) {
+#pragma unroll
+    for (uint32_t ss = 0; ss < kGdpR; ss++)
+      cur_v[ss] =
+          v_buf[(((uint64_t)(0 * kGdpR + ss)) * kGdpHeads + head) * kGdpD +
+                j];
+  }
+  store_scalar(0, load_scalar(0), tid < kGdpR + 1 ? load_meta(0) : 0.0f);
+  __syncthreads();
+
   constexpr float scale = 0.08838834764831845f;  // 1/sqrt(128)
   for (uint32_t t = 0; t < n; t++) {
-    for (int idx = threadIdx.x; idx < (int)(kGdpR * kGdpD + kGdpD);
-         idx += (int)blockDim.x) {
-      if (idx < (int)(kGdpR * kGdpD)) {
-        const uint32_t s = idx / kGdpD;
-        const uint32_t d = idx % kGdpD;
-        sk[s][d] =
-            k_buf[(((uint64_t)(t * kGdpR + s)) * kGdpHeads + head) * kGdpD + d];
-      } else {
-        const uint32_t d = idx - kGdpR * kGdpD;
-        sq[d] = q_buf[((uint64_t)t * kGdpHeads + head) * kGdpD + d];
-      }
+    const uint32_t buf = t & 1;
+    float next_scalar = 0.0f;
+    float next_meta = 0.0f;
+    const bool has_next = t + 1 < n;
+    if (has_next) {
+      next_scalar = load_scalar(t + 1);
+      if (tid < kGdpR + 1)
+        next_meta = load_meta(t + 1);
     }
-    if (threadIdx.x < kGdpR) {
-      sbeta[threadIdx.x] =
-          beta_buf[((uint64_t)(t * kGdpR + threadIdx.x)) * kGdpHeads + head];
-    }
-    if (threadIdx.x == 0)
-      sg = g_buf[(uint64_t)t * kGdpHeads + head];
-    __syncthreads();
-
-    for (uint32_t s = 0; s < kGdpR; s++) {
-      if (s == 0) {
-        const float decay = expf(sg);
+    float next_v[kGdpR];
+    if (has_next && lane == 0) {
 #pragma unroll
-        for (int k = 0; k < 4; k++)
-          st[k] *= decay;
-      }
+      for (uint32_t ss = 0; ss < kGdpR; ss++)
+        next_v[ss] = v_buf[(((uint64_t)((t + 1) * kGdpR + ss) * kGdpHeads +
+                             head) *
+                                kGdpD +
+                            j)];
+    }
+    const float decay = smeta[buf][kGdpR];
+#pragma unroll
+    for (int k = 0; k < 4; k++)
+      st[k] *= decay;
+#pragma unroll
+    for (uint32_t ss = 0; ss < kGdpR; ss++) {
       float dot = 0.0f;
 #pragma unroll
       for (int k = 0; k < 4; k++)
-        dot += st[k] * sk[s][lane + 32 * k];
+        dot += st[k] * sk[buf][ss][lane + 32 * k];
       dot = warp_sum(dot);
-      float vj = 0.0f;
-      if (lane == 0) {
-        vj =
-            v_buf[(((uint64_t)(t * kGdpR + s)) * kGdpHeads + head) * kGdpD + j];
-      }
-      vj = __shfl(vj, 0);
-      const float delta = (vj - dot) * sbeta[s];
+      float vj = __shfl(cur_v[ss], 0);
+      const float delta = (vj - dot) * smeta[buf][ss];
 #pragma unroll
       for (int k = 0; k < 4; k++)
-        st[k] += delta * sk[s][lane + 32 * k];
-      if (s == kGdpR - 1) {
+        st[k] += delta * sk[buf][ss][lane + 32 * k];
+      if (ss == kGdpR - 1) {
         float o = 0.0f;
 #pragma unroll
         for (int k = 0; k < 4; k++)
-          o += st[k] * sq[lane + 32 * k];
+          o += st[k] * sq[buf][lane + 32 * k];
         o = warp_sum(o);
         if (lane == 0)
           out_raw[((uint64_t)t * kGdpHeads + head) * kGdpV + j] = o * scale;
@@ -833,7 +917,13 @@ __global__ __launch_bounds__(512) void gdp_recurrence_kernel(
       for (int k = 0; k < 4; k++)
         slot[lane + 32 * k] = st[k];
     }
-    __syncthreads();
+    if (has_next) {
+      store_scalar(1 - buf, next_scalar, next_meta);
+#pragma unroll
+      for (uint32_t ss = 0; ss < kGdpR; ss++)
+        cur_v[ss] = next_v[ss];
+      __syncthreads();
+    }
   }
 #pragma unroll
   for (int k = 0; k < 4; k++)
@@ -3816,27 +3906,31 @@ __global__ __launch_bounds__(256) void gguf_experts_wmma_kernel(
             make_uint2(mid[0] | mid[1] << 16, mid[2] | mid[3] << 16);
       }
     };
-    GgufRawW cur_raw;
-    gguf_load_raw<kType>(rp, 0, half, cur_raw);
-    float4 cur_x[kTokFrags];
-    load_x(0, cur_x);
+    GgufRawW raw0, raw1;
+    float4 x0[kTokFrags], x1[kTokFrags];
+    gguf_load_raw<kType>(rp, 0, half, raw0);
+    load_x(0, x0);
+    if (kGgufMoeK < k) {
+      gguf_load_raw<kType>(rp, kGgufMoeK, half, raw1);
+      load_x(kGgufMoeK, x1);
+    }
     for (uint32_t kb = 0; kb < k; kb += kGgufMoeK) {
       uint32_t outw[16];
-      gguf_decode_raw<kType>(cur_raw, outw, grid_tbl, sign_tbl);
+      gguf_decode_raw<kType>(raw0, outw, grid_tbl, sign_tbl);
       uint16_t* wdst = &w_sh[r * kGgufMoePitch + half * 32];
       uint4* dst = reinterpret_cast<uint4*>(wdst);
       dst[0] = make_uint4(outw[0], outw[1], outw[2], outw[3]);
       dst[1] = make_uint4(outw[4], outw[5], outw[6], outw[7]);
       dst[2] = make_uint4(outw[8], outw[9], outw[10], outw[11]);
       dst[3] = make_uint4(outw[12], outw[13], outw[14], outw[15]);
-      store_x(cur_x);
+      store_x(x0);
       __syncthreads();
-      GgufRawW next_raw;
-      float4 next_x[kTokFrags];
-      const bool more = kb + kGgufMoeK < k;
+      GgufRawW raw2;
+      float4 x2[kTokFrags];
+      const bool more = kb + 2 * kGgufMoeK < k;
       if (more) {
-        gguf_load_raw<kType>(rp, kb + kGgufMoeK, half, next_raw);
-        load_x(kb + kGgufMoeK, next_x);
+        gguf_load_raw<kType>(rp, kb + 2 * kGgufMoeK, half, raw2);
+        load_x(kb + 2 * kGgufMoeK, x2);
       }
       f16_acc c[kTokFrags];
 #pragma unroll
@@ -3862,10 +3956,13 @@ __global__ __launch_bounds__(256) void gguf_experts_wmma_kernel(
         for (int e = 0; e < 8; e++)
           acc[f][e] += c[f][e];
       __syncthreads();
-      cur_raw = next_raw;
+      raw0 = raw1;
+      raw1 = raw2;
 #pragma unroll
-      for (uint32_t p = 0; p < kTokFrags; p++)
-        cur_x[p] = next_x[p];
+      for (uint32_t p = 0; p < kTokFrags; p++) {
+        x0[p] = x1[p];
+        x1[p] = x2[p];
+      }
     }
     const uint32_t lane_tok = lane % 16;
     const uint32_t col_row = wr + lane / 16;
@@ -4489,6 +4586,97 @@ __global__ __launch_bounds__(NW * 32) void matmul_q8_packed_regw_kernel(
   }
 }
 
+
+__global__ void f32_to_f16_rows_kernel(const float* in, uint16_t* out,
+                                       uint64_t count) {
+  const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count)
+    out[i] = f32_to_f16_bits(in[i]);
+}
+__global__ void f16_to_f32_rows_kernel(const uint16_t* in, float* out,
+                                       uint64_t count) {
+  const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count)
+    out[i] = f16_to_f32(in[i]);
+}
+__global__ void relu_sqr_clamp_f16_kernel(uint16_t* x, uint64_t count,
+                                          float limit) {
+  const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  float v = fmaxf(f16_to_f32(x[i]), 0.0f);
+  if (limit > 0.0f)
+    v = limit * tanhf(v / limit);
+  x[i] = f32_to_f16_bits(v * v);
+}
+__global__ void iq_build_tiles_kernel(const int32_t* offsets,
+                                      const int32_t* active,
+                                      const uint32_t* active_count,
+                                      uint32_t* n_tiles, int32_t* tiles) {
+  const uint32_t idx = blockIdx.x;
+  if (idx >= *active_count)
+    return;
+  const int32_t expert = active[idx];
+  const int32_t begin = offsets[expert];
+  const int32_t end = offsets[expert + 1];
+  for (int32_t t = 0; t < end - begin; t += 32) {
+    const uint32_t pos = atomicAdd(n_tiles, 1u);
+    if (pos < 1024)
+      tiles[pos] = expert | ((t / 32) << 16);
+  }
+}
+
+extern "C" int nemo_f32_to_f16_rows(const float* in, uint16_t* out,
+                                    uint64_t count) {
+  if (count == 0)
+    return 0;
+  f32_to_f16_rows_kernel<<<(uint32_t)((count + 255) / 256), 256>>>(in, out,
+                                                                  count);
+  return launch_ok("f32 to f16 rows");
+}
+extern "C" int nemo_f16_to_f32_rows(const uint16_t* in, float* out,
+                                    uint64_t count) {
+  if (count == 0)
+    return 0;
+  f16_to_f32_rows_kernel<<<(uint32_t)((count + 255) / 256), 256>>>(in, out,
+                                                                  count);
+  return launch_ok("f16 to f32 rows");
+}
+extern "C" int nemo_relu_sqr_clamp_f16(uint16_t* x, uint64_t count,
+                                       float limit) {
+  if (count == 0)
+    return 0;
+  relu_sqr_clamp_f16_kernel<<<(uint32_t)((count + 255) / 256), 256>>>(x,
+                                                                      count,
+                                                                      limit);
+  return launch_ok("relu sqr clamp f16");
+}
+extern "C" int nemo_iq_build_tiles(const int32_t* offsets,
+                                   const int32_t* active,
+                                   const uint32_t* active_count,
+                                   uint32_t* n_tiles, int32_t* tiles) {
+  if (hipMemsetAsync(n_tiles, 0, sizeof(uint32_t), nullptr) != hipSuccess)
+    return 1;
+  iq_build_tiles_kernel<<<512, 1>>>(offsets, active, active_count, n_tiles,
+                                    tiles);
+  return launch_ok("iq build tiles");
+}
+extern "C" int nemo_iq_experts_gemm(
+    int type, const uint8_t* w, uint64_t expert_bytes,
+    const int32_t* offsets, const int32_t* sorted_slots,
+    const int32_t* tiles, const uint32_t* n_tiles, const uint16_t* x,
+    uint32_t x_div, uint16_t* y, uint32_t m, uint32_t k) {
+  if (m == 0 || k == 0 || x_div == 0)
+    return 0;
+  (void)expert_bytes;
+  const bool ok = gufo::models::qwen4exp::rocm::NemoRoutedIqGemm(
+      w, type, x, tiles, n_tiles, offsets, sorted_slots, x_div, y, m, k,
+      nullptr);
+  if (!ok)
+    return 1;
+  return launch_ok("nemo routed iq");
+}
+
 extern "C" int nemo_matmul_q8_0_gguf_packed(
     const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
     float* out, uint32_t rows, uint32_t k, uint32_t n) {
@@ -4862,6 +5050,22 @@ extern "C" int nemo_qkv_pack(const float* q, const float* k, const float* v,
   return launch_ok("qkv pack");
 }
 
+extern "C" int nemo_gdp_conv_direct(
+    const float* q, const float* k, const float* v, const float* weight,
+    float* state, float* out, uint32_t n, float* snapshots,
+    uint64_t snapshot_stride, uint32_t capture_tokens) {
+  if (n == 0)
+    return 0;
+  gdp_conv_direct_kernel<<<n, 256>>>(q, k, v, weight, state, out, n,
+                                     kGdpChannels, snapshots,
+                                     snapshot_stride, capture_tokens);
+  if (launch_ok("gdp conv direct") != 0)
+    return 1;
+  gdp_conv_state_kernel<<<((kGdpChannels + 255) / 256), 256>>>(
+      q, k, v, state, state, n, kGdpChannels);
+  return launch_ok("gdp conv state");
+}
+
 extern "C" int nemo_conv1d_silu_state(const float* qkv, const float* weight,
                                       float* state, float* out, uint32_t n,
                                       uint32_t channels, uint32_t kernel,
@@ -4900,9 +5104,8 @@ extern "C" int nemo_gdp_recurrence(const float* q_buf, const float* k_buf,
                                    uint32_t capture_tokens) {
   if (n == 0)
     return 0;
-  constexpr uint32_t kWarps = 16;
-  const dim3 grid(kGdpV / kWarps, kGdpHeads);
-  gdp_recurrence_kernel<<<grid, kWarps * 32>>>(
+  const dim3 grid(kGdpV / 16, kGdpHeads);
+  gdp_recurrence_kernel<<<grid, 512>>>(
       q_buf, k_buf, v_buf, g_buf, beta_buf, state, out_raw, n, snapshots,
       snapshot_stride, capture_tokens);
   return launch_ok("gdp recurrence");

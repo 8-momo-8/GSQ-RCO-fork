@@ -713,46 +713,91 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
     }
   }
 
+  std::shared_ptr<GgufReader> mtp_sidecar;
+  std::vector<RawUpload> sidecar_raw;
   if (options_.load_mtp && b.ok) {
-    const uint32_t i = kNLayer;
-    const std::string p = "blk." + std::to_string(i) + ".";
-    auto& l = layers[i];
-    l.is_attention = true;
-    l.is_gdp = false;
-    attn_layer_index_[i] = 0xffffffffu;
-    b.BindVec(p + "attn_norm.weight", &l.attn_norm, kNEmbd);
-    b.BindDense(p + "attn_q.weight", &l.attn_wq, kNAttnHeads * kNAttnHeadDim,
-                kNEmbd);
-    b.BindDense(p + "attn_k.weight", &l.attn_wk, kNAttnHeadDim, kNEmbd);
-    b.BindDense(p + "attn_v.weight", &l.attn_wv, kNAttnHeadDim, kNEmbd);
-    b.BindDense(p + "attn_output.weight", &l.attn_wo, kNEmbd,
-                kNAttnHeads * kNAttnHeadDim);
-    b.BindDense(p + "nextn.eh_proj.weight", &l.nextn_eh_proj, kNEmbd,
-                2 * kNEmbd);
-    b.BindVec(p + "nextn.enorm.weight", &l.nextn_enorm, kNEmbd);
-    b.BindVec(p + "nextn.hnorm.weight", &l.nextn_hnorm, kNEmbd);
-    b.BindVec(p + "nextn.shared_head_norm.weight", &l.nextn_shared_head_norm,
-              kNEmbd);
-    b.BindVec(p + "ffn_norm.weight", &l.ffn_norm, kNEmbd);
-    l.has_ffn = true;
-    l.is_moe = true;
-    b.BindVec(p + "ffn_pre_exp_norm.weight", &l.moe_pre_exp_norm, kNEmbd);
-    b.BindDense(p + "ffn_gate_inp.weight", &l.moe_gate_inp, kNExperts, kNEmbd);
-    b.BindVec(p + "exp_probs_b.bias", &l.moe_exp_probs_b, kNExperts);
-    b.BindDense(p + "ffn_latent_down.weight", &l.moe_latent_down, kNLatent,
-                kNEmbd);
-    b.BindDense(p + "ffn_latent_up.weight", &l.moe_latent_up, kNEmbd, kNLatent);
-    b.BindVec(p + "ffn_routed_norm.weight", &l.moe_routed_norm, kNLatent);
-    b.BindDense(p + "ffn_up_shexp.weight", &l.moe_shared_up, kExpertFF, kNEmbd);
-    b.BindDense(p + "ffn_down_shexp.weight", &l.moe_shared_down, kNEmbd,
-                kExpertFF);
-    b.BindExperts(p + "ffn_up_exps.weight", &l.experts_up, kNLatent, kExpertFF,
-                  kNExperts, &l.experts_up_type, &l.experts_up_bytes);
-    b.BindExperts(p + "ffn_down_exps.weight", &l.experts_down, kExpertFF,
-                  kNLatent, kNExperts, &l.experts_down_type,
-                  &l.experts_down_bytes);
+    auto bind_mtp = [&](Builder& bb) {
+      const uint32_t i = kNLayer;
+      const std::string p = "blk." + std::to_string(i) + ".";
+      auto& l = layers[i];
+      l.is_attention = true;
+      l.is_gdp = false;
+      attn_layer_index_[i] = 0xffffffffu;
+      bb.BindVec(p + "attn_norm.weight", &l.attn_norm, kNEmbd);
+      bb.BindDense(p + "attn_q.weight", &l.attn_wq,
+                   kNAttnHeads * kNAttnHeadDim, kNEmbd);
+      bb.BindDense(p + "attn_k.weight", &l.attn_wk, kNAttnHeadDim, kNEmbd);
+      bb.BindDense(p + "attn_v.weight", &l.attn_wv, kNAttnHeadDim, kNEmbd);
+      bb.BindDense(p + "attn_output.weight", &l.attn_wo, kNEmbd,
+                   kNAttnHeads * kNAttnHeadDim);
+      bb.BindVec(p + "indexer.q_norm.weight", &l.indexer_q_norm_w, kNEmbd);
+      bb.BindVec(p + "indexer.q_norm.bias", &l.indexer_q_norm_b, kNEmbd);
+      bb.BindVec(p + "indexer.k_norm.weight", &l.indexer_k_norm_w, kNIndexDim);
+      bb.BindVec(p + "indexer.k_norm.bias", &l.indexer_k_norm_b, kNIndexDim);
+      bb.BindDense(p + "indexer.attn_q_b.weight", &l.indexer_q_b,
+                   kNIndexHeads * kNIndexDim, kNEmbd);
+      bb.BindDense(p + "indexer.attn_k.weight", &l.indexer_k, kNIndexDim,
+                   kNEmbd);
+      bb.BindDense(p + "indexer.proj.weight", &l.indexer_proj, kNIndexHeads,
+                   kNEmbd);
+      bb.BindDense(p + "nextn.eh_proj.weight", &l.nextn_eh_proj, kNEmbd,
+                   2 * kNEmbd);
+      bb.BindVec(p + "nextn.enorm.weight", &l.nextn_enorm, kNEmbd);
+      bb.BindVec(p + "nextn.hnorm.weight", &l.nextn_hnorm, kNEmbd);
+      bb.BindVec(p + "nextn.shared_head_norm.weight",
+                 &l.nextn_shared_head_norm, kNEmbd);
+      bb.BindVec(p + "ffn_norm.weight", &l.ffn_norm, kNEmbd);
+      l.has_ffn = true;
+      l.is_moe = true;
+      bb.BindVec(p + "ffn_pre_exp_norm.weight", &l.moe_pre_exp_norm, kNEmbd);
+      bb.BindDense(p + "ffn_gate_inp.weight", &l.moe_gate_inp, kNExperts,
+                   kNEmbd);
+      bb.BindVec(p + "exp_probs_b.bias", &l.moe_exp_probs_b, kNExperts);
+      bb.BindDense(p + "ffn_latent_down.weight", &l.moe_latent_down, kNLatent,
+                   kNEmbd);
+      bb.BindDense(p + "ffn_latent_up.weight", &l.moe_latent_up, kNEmbd,
+                   kNLatent);
+      bb.BindVec(p + "ffn_routed_norm.weight", &l.moe_routed_norm, kNLatent);
+      bb.BindDense(p + "ffn_up_shexp.weight", &l.moe_shared_up, kExpertFF,
+                   kNEmbd);
+      bb.BindDense(p + "ffn_down_shexp.weight", &l.moe_shared_down, kNEmbd,
+                   kExpertFF);
+      bb.BindExperts(p + "ffn_up_exps.weight", &l.experts_up, kNLatent,
+                     kExpertFF, kNExperts, &l.experts_up_type,
+                     &l.experts_up_bytes);
+      bb.BindExperts(p + "ffn_down_exps.weight", &l.experts_down, kExpertFF,
+                     kNLatent, kNExperts, &l.experts_down_type,
+                     &l.experts_down_bytes);
+    };
+    const bool in_main =
+        reader->FindTensor("blk.40.nextn.eh_proj.weight") != nullptr;
+    if (in_main) {
+      bind_mtp(b);
+    } else {
+      if (options_.mtp_path.empty()) {
+        b.Fail("NemoChonk MTP weights are not in the model; pass --mtp-model");
+      } else {
+        std::string why_mtp;
+        mtp_sidecar = GgufReader::OpenFile(options_.mtp_path, &why_mtp);
+        if (!mtp_sidecar) {
+          b.Fail("failed to open NemoChonk MTP sidecar: " + why_mtp);
+        } else {
+          Builder mb{*mtp_sidecar, npu_.get(), error};
+          mb.bytes = Align(b.bytes);
+          bind_mtp(mb);
+          if (mb.ok) {
+            for (auto& r : mb.raw) sidecar_raw.push_back(r);
+            for (auto& c : mb.converted) b.converted.push_back(std::move(c));
+            for (auto& f : mb.fixups) b.fixups.push_back(std::move(f));
+            b.bytes = mb.bytes;
+          } else {
+            b.Fail(error && !error->empty() ? *error : "invalid MTP sidecar");
+            b.ok = false;
+          }
+        }
+      }
+    }
   }
-
   // Global tensors.
   DenseWeight token_embd, output;
   VecF32 output_norm, hc_head_read;
@@ -801,6 +846,30 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
     return false;
   }
   uploader.reset();
+  if (!sidecar_raw.empty() && mtp_sidecar) {
+    std::string sidecar_error;
+    auto sidecar_uploader = gufo::hip::WeightUpload::Create(
+        mtp_sidecar->GetMappedRegions(), &sidecar_error);
+    if (!sidecar_uploader) {
+      if (error)
+        *error = "failed to create MTP sidecar uploader: " + sidecar_error;
+      return false;
+    }
+    for (const auto& item : sidecar_raw) {
+      if (!sidecar_uploader->CopyMapped(
+              item.source, item.bytes, static_cast<char*>(device) + item.offset,
+              &sidecar_error)) {
+        if (error)
+          *error = "failed to upload MTP sidecar tensor: " + sidecar_error;
+        return false;
+      }
+    }
+    if (!sidecar_uploader->Finish(&sidecar_error)) {
+      if (error)
+        *error = "failed to finish MTP sidecar upload: " + sidecar_error;
+      return false;
+    }
+  }
   hipStream_t stream = nullptr;
   for (const auto& item : b.converted) {
     const auto err = hipMemcpyAsync(static_cast<char*>(device) + item.offset,

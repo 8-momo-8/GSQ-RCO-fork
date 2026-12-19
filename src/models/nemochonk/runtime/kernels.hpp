@@ -91,6 +91,11 @@ int nemo_conv1d_silu_state(const float* qkv, const float* weight, float* state,
                            float* out, uint32_t n, uint32_t channels,
                            uint32_t kernel, float* snapshots,
                            uint64_t snapshot_stride, uint32_t capture_tokens);
+/* Fused GDP conv: reads normalized q/k/v directly (no packed qkv buffer). */
+int nemo_gdp_conv_direct(const float* q, const float* k, const float* v,
+                         const float* weight, float* state, float* out,
+                         uint32_t n, float* snapshots,
+                         uint64_t snapshot_stride, uint32_t capture_tokens);
 
 /* Split convolved q/k/v into normalized prep buffers. */
 int nemo_gdp_prep(const float* mixed, const float* alpha,
@@ -167,6 +172,17 @@ int nemo_gguf_experts_wmma(int type, const uint8_t* w, uint64_t expert_bytes,
                            const uint32_t* active_count, uint32_t slots,
                            const float* x, uint32_t x_slot, uint32_t x_div,
                            float* y, uint32_t m, uint32_t k);
+int nemo_f32_to_f16_rows(const float* in, uint16_t* out, uint64_t count);
+int nemo_f16_to_f32_rows(const uint16_t* in, float* out, uint64_t count);
+int nemo_relu_sqr_clamp_f16(uint16_t* x, uint64_t count, float limit);
+int nemo_iq_build_tiles(const int32_t* offsets, const int32_t* active,
+                        const uint32_t* active_count, uint32_t* n_tiles,
+                        int32_t* tiles);
+int nemo_iq_experts_gemm(int type, const uint8_t* w, uint64_t expert_bytes,
+                         const int32_t* offsets, const int32_t* sorted_slots,
+                         const int32_t* tiles, const uint32_t* n_tiles,
+                         const uint16_t* x, uint32_t x_div, uint16_t* y,
+                         uint32_t m, uint32_t k);
 
 int nemo_mxfp4_experts_grouped(
     const uint8_t* packed, const uint8_t* scales, uint64_t packed_expert_bytes,

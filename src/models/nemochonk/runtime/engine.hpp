@@ -131,6 +131,7 @@ struct NemoOptions {
   uint32_t max_context{4096};
   uint32_t prefill_batch{512};
   bool load_mtp{false};
+  std::string mtp_path;
   bool dense_q8{true};
   bool npu{false};
 };

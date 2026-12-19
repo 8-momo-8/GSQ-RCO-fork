@@ -111,6 +111,13 @@ bool NemoWorkspace::Init(uint32_t cap, uint32_t mchunk, uint32_t max_context,
   ok &= alloc_f32(&route_weights, n * kNTopExperts);
   ok &= allocate(reinterpret_cast<void**>(&moe_offsets),
                  (kNExperts + 1) * sizeof(int32_t));
+  ok &= allocate(reinterpret_cast<void**>(&iq_tiles), 1024 * sizeof(int32_t));
+  ok &= allocate(reinterpret_cast<void**>(&iq_ntiles), sizeof(uint32_t));
+  ok &= allocate(reinterpret_cast<void**>(&latent16), n * kNLatent * 2);
+  ok &= allocate(reinterpret_cast<void**>(&moe_up16),
+                 (std::size_t)moe_slots * kExpertFF * 2);
+  ok &= allocate(reinterpret_cast<void**>(&moe_down16),
+                 (std::size_t)moe_slots * kNLatent * 2);
   ok &= allocate(reinterpret_cast<void**>(&moe_sorted),
                  (std::size_t)n * kNTopExperts * sizeof(int32_t));
   ok &= allocate(reinterpret_cast<void**>(&moe_active),

@@ -1197,6 +1197,8 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkRunner(
   model_options.max_context = options.max_context;
   model_options.prefill_batch = 512;
   model_options.load_mtp = use_mtp;
+  if (use_mtp)
+    model_options.mtp_path = options.speculative.draft_model_path;
   model_options.npu = use_npu;
   std::string why;
   auto model = NemoModel::Load(options.model_path, model_options, &why);
@@ -1213,6 +1215,8 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkRunner(
   }
   identity += "|context=" + std::to_string(max_context);
   identity += "|mtp=" + std::to_string(use_mtp ? 1 : 0);
+  if (!model_options.mtp_path.empty())
+    identity += "|mtp_path=" + model_options.mtp_path;
   identity += "|npu=" + std::to_string(use_npu ? 1 : 0);
   const std::uint32_t max_draft_tokens = std::clamp<std::uint32_t>(
       options.speculative.max_draft_tokens, 1, kMaxVerifyTokens - 1);

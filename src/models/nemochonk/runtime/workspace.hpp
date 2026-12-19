@@ -68,6 +68,11 @@ struct NemoWorkspace {
   int32_t* route_ids{nullptr};
   float* route_weights{nullptr};
   int32_t* moe_offsets{nullptr};
+  int32_t* iq_tiles{nullptr};
+  uint32_t* iq_ntiles{nullptr};
+  uint16_t* latent16{nullptr};
+  uint16_t* moe_up16{nullptr};
+  uint16_t* moe_down16{nullptr};
   int32_t* moe_sorted{nullptr};
   int32_t* moe_active{nullptr};
   uint32_t* moe_active_count{nullptr};
