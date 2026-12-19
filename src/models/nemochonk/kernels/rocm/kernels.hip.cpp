@@ -4847,10 +4847,10 @@ __global__ void iq_build_tiles_kernel(const int32_t* offsets,
   const int32_t expert = active[idx];
   const int32_t begin = offsets[expert];
   const int32_t end = offsets[expert + 1];
-  for (int32_t t = 0; t < end - begin; t += 32) {
+  for (int32_t t = 0; t < end - begin; t += 64) {
     const uint32_t pos = atomicAdd(n_tiles, 1u);
     if (pos < 1024)
-      tiles[pos] = expert | ((t / 32) << 16);
+      tiles[pos] = expert | ((t / 64) << 16);
   }
 }
 
@@ -4898,7 +4898,7 @@ extern "C" int nemo_iq_experts_gemm(
   if (m == 0 || k == 0 || x_div == 0)
     return 0;
   (void)expert_bytes;
-  uint32_t max_tiles = std::min<uint32_t>(slots, 512u + slots / 32u);
+  uint32_t max_tiles = std::min<uint32_t>(slots, 512u + slots / 64u);
   if (max_tiles == 0)
     max_tiles = 1;
   const bool ok = gufo::models::qwen4exp::rocm::NemoRoutedIqGemm(

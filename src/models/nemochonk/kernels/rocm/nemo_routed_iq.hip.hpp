@@ -615,8 +615,8 @@ __launch_bounds__(256) __global__
   using F = IqFormat<kType>;
   using Block = IqBlock<F::kWords>;
   constexpr int kTiles = kSlots / 16;         // 16-token product tiles
-  constexpr int kVec = 1;                     // 8-half staging words/thread
-  static_assert(kIqStageK == 8 * 8, "64-value stage, 8 threads per token");
+  constexpr int kVec = kSlots >= 32 ? kSlots / 32 : 1;  // 16-byte words/thread
+  static_assert(kIqStageK == 8 * 8, "64-value stage");
   constexpr bool kSwizzle = !F::kShareActivations;
   __shared__ typename F::Tables tables;
   __shared__ __attribute__((
@@ -667,8 +667,8 @@ __launch_bounds__(256) __global__
   // columns are never stored, and product columns do not mix.
   const int st = tid % kSlots;
   const int stage_part = tid / kSlots;
-  const bool stage_ok = stage_part < 8;
-  const int as = 8 * (stage_part & 7);  // first column
+  const bool stage_ok = stage_part < 8 / kVec;
+  const int as = 8 * kVec * stage_part;  // first column
   const std::int32_t in_slot =
       stage_ok && st < count ? sorted_slots[begin + st] : -1;
   const std::int32_t in_row =
@@ -852,7 +852,7 @@ __launch_bounds__(256) __global__
   }
 }
 
-template<WeightType kType, bool kPair, int kSlots = 32, bool kReluOut = false>
+template<WeightType kType, bool kPair, int kSlots = 64, bool kReluOut = false>
 void LaunchRoutedIq(const void* w0, const void* w1, const __half* x,
                     const std::int32_t* tiles, const std::uint32_t* n_tiles,
                     const std::int32_t* pad_bounds,
@@ -901,7 +901,7 @@ bool NemoRoutedIqGemm(const void* w, int type, const void* x,
   switch (static_cast<WeightType>(type)) {
     case WeightType::kIQ2_XXS:
       if (relu)
-        LaunchRoutedIq<WeightType::kIQ2_XXS, false, 32, true>(
+        LaunchRoutedIq<WeightType::kIQ2_XXS, false, 64, true>(
             w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div,
             oh, m, k, stream, max_tiles);
       else
@@ -911,7 +911,7 @@ bool NemoRoutedIqGemm(const void* w, int type, const void* x,
       return true;
     case WeightType::kIQ2_XS:
       if (relu)
-        LaunchRoutedIq<WeightType::kIQ2_XS, false, 32, true>(
+        LaunchRoutedIq<WeightType::kIQ2_XS, false, 64, true>(
             w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div,
             oh, m, k, stream, max_tiles);
       else
@@ -921,7 +921,7 @@ bool NemoRoutedIqGemm(const void* w, int type, const void* x,
       return true;
     case WeightType::kIQ3_XXS:
       if (relu)
-        LaunchRoutedIq<WeightType::kIQ3_XXS, false, 32, true>(
+        LaunchRoutedIq<WeightType::kIQ3_XXS, false, 64, true>(
             w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div,
             oh, m, k, stream, max_tiles);
       else
@@ -931,7 +931,7 @@ bool NemoRoutedIqGemm(const void* w, int type, const void* x,
       return true;
     case static_cast<WeightType>(39):
       if (relu)
-        LaunchRoutedIq<(WeightType)39, false, 32, true>(
+        LaunchRoutedIq<(WeightType)39, false, 64, true>(
             w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div,
             oh, m, k, stream, max_tiles);
       else
