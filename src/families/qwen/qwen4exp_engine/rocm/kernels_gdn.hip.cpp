@@ -323,8 +323,15 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
                               2 * k_heads * d + h * d + j];
     const float alpha = alpha_beta[t * 2 * v_heads + h];
     const float beta = alpha_beta[t * 2 * v_heads + v_heads + h];
-    const float decay = __expf(a_h * SoftplusF(alpha + dt_h));
-    const float b = SigmoidF(beta);
+    float decay = 0.0f;
+    float b = 0.0f;
+    if (lane == 0) {
+      decay = __expf(a_h * SoftplusF(alpha + dt_h));
+      b = SigmoidF(beta);
+    }
+    const unsigned group = (threadIdx.x & 31u) & ~3u;
+    decay = __shfl(decay, static_cast<int>(group));
+    b = __shfl(b, static_cast<int>(group));
     float kr[slice];
     float u = 0.0f;
     const float last = row[slice - 1];
@@ -1513,8 +1520,15 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
                                 2 * k_heads * d + h * d + j];
       const float alpha = alpha_beta[t * 2 * v_heads + h + ab_lane];
       const float beta = alpha_beta[t * 2 * v_heads + v_heads + h + ab_lane];
-      const float decay = __expf(a_h * SoftplusF(alpha + dt_h));
-      const float b = SigmoidF(beta);
+      float decay = 0.0f;
+      float b = 0.0f;
+      if (lane == 0) {
+        decay = __expf(a_h * SoftplusF(alpha + dt_h));
+        b = SigmoidF(beta);
+      }
+      const unsigned group = (threadIdx.x & 31u) & ~3u;
+      decay = __shfl(decay, static_cast<int>(group));
+      b = __shfl(b, static_cast<int>(group));
       float kr[slice];
       float u = 0.0f;
       const float last = row[slice - 1];
