@@ -32,6 +32,34 @@ struct Q4KBlock {
 };
 static_assert(sizeof(Q4KBlock) == 144, "block_q4_K must be 144 bytes");
 
+struct Q5KBlock {
+  __half d;
+  __half dmin;
+  std::uint8_t scales[12];
+  std::uint8_t qh[32];
+  std::uint8_t qs[128];
+};
+static_assert(sizeof(Q5KBlock) == 176, "block_q5_K must be 176 bytes");
+
+struct Q6KBlock {
+  std::uint8_t ql[128];
+  std::uint8_t qh[64];
+  std::int8_t scales[16];
+  __half d;
+};
+static_assert(sizeof(Q6KBlock) == 210, "block_q6_K must be 210 bytes");
+
+__device__ __forceinline__ void GetQ4ScaleMin(unsigned j, const std::uint8_t* s,
+                                              unsigned& sc, unsigned& m) {
+  if (j < 4) {
+    sc = s[j] & 63;
+    m = s[j + 4] & 63;
+  } else {
+    sc = (s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4);
+    m = (s[j + 4] >> 4) | ((s[j] >> 6) << 4);
+  }
+}
+
 /// The 32 values of Q4_K sub-block `j` of a superblock: a Q8_0 block's
 /// dequantized values.
 struct FromQ8_0 {
@@ -42,6 +70,64 @@ struct FromQ8_0 {
     const float d = __half2float(b.d);
     for (int i = 0; i < 32; ++i)
       x[i] = static_cast<float>(b.qs[i]) * d;
+  }
+};
+
+struct FromQ5_K {
+  const Q5KBlock* q5;
+  __device__ void operator()(std::size_t superblock, unsigned j,
+                             float (&x)[32]) const {
+    const Q5KBlock& b = q5[superblock];
+    unsigned sc = 0, m = 0;
+    GetQ4ScaleMin(j, b.scales, sc, m);
+    const float d = __half2float(b.d) * static_cast<float>(sc);
+    const float dm = __half2float(b.dmin) * static_cast<float>(m);
+    const unsigned gg = j >> 1;
+    const bool lohalf = (j & 1) == 0;
+    const unsigned bit = 2 * gg + (lohalf ? 0 : 1);
+    for (int i = 0; i < 32; ++i) {
+      const std::uint8_t qb = b.qs[gg * 32 + i];
+      const unsigned q4 = lohalf ? (qb & 0xF) : (qb >> 4);
+      const unsigned q = q4 + (((b.qh[i] >> bit) & 1) ? 16 : 0);
+      x[i] = d * static_cast<float>(q) - dm;
+    }
+  }
+};
+
+struct FromQ6_K {
+  const Q6KBlock* q6;
+  __device__ void operator()(std::size_t superblock, unsigned j,
+                             float (&x)[32]) const {
+    const Q6KBlock& b = q6[superblock];
+    const unsigned half = j >> 2;
+    const unsigned segment = j & 3;
+    const unsigned ql_base = half * 64;
+    const float d = __half2float(b.d);
+    for (int i = 0; i < 32; ++i) {
+      const std::uint8_t qh = b.qh[half * 32 + i];
+      unsigned low = 0, high = 0;
+      switch (segment) {
+        case 0:
+          low = b.ql[ql_base + i] & 0xF;
+          high = qh & 3;
+          break;
+        case 1:
+          low = b.ql[ql_base + 32 + i] & 0xF;
+          high = (qh >> 2) & 3;
+          break;
+        case 2:
+          low = b.ql[ql_base + i] >> 4;
+          high = (qh >> 4) & 3;
+          break;
+        default:
+          low = b.ql[ql_base + 32 + i] >> 4;
+          high = (qh >> 6) & 3;
+          break;
+      }
+      const int q = static_cast<int>((high << 4) | low) - 32;
+      const unsigned si = half * 8 + (i / 16) + segment * 2;
+      x[i] = d * static_cast<float>(b.scales[si]) * static_cast<float>(q);
+    }
   }
 };
 __device__ __forceinline__ int NearestInt(float value) {
@@ -337,6 +423,28 @@ void QuantizeQ8_0ToQ4K(const void* q8, void* q4k, std::size_t rows,
       QuantizeQ4KKernel<FromQ8_0>,
       dim3(static_cast<unsigned>((superblocks + kPerBlock - 1) / kPerBlock)),
       dim3(kThreads), 0, stream, FromQ8_0{static_cast<const Q8_0Block*>(q8)},
+      static_cast<Q4KBlock*>(q4k), superblocks);
+}
+
+void QuantizeQ5_KToQ4K(const void* q5k, void* q4k, std::size_t rows,
+                       std::uint32_t cols, hipStream_t stream) {
+  const std::size_t superblocks = rows * (cols / 256);
+  constexpr std::size_t kPerBlock = kThreads / 8;
+  hipLaunchKernelGGL(
+      QuantizeQ4KKernel<FromQ5_K>,
+      dim3(static_cast<unsigned>((superblocks + kPerBlock - 1) / kPerBlock)),
+      dim3(kThreads), 0, stream, FromQ5_K{static_cast<const Q5KBlock*>(q5k)},
+      static_cast<Q4KBlock*>(q4k), superblocks);
+}
+
+void QuantizeQ6_KToQ4K(const void* q6k, void* q4k, std::size_t rows,
+                       std::uint32_t cols, hipStream_t stream) {
+  const std::size_t superblocks = rows * (cols / 256);
+  constexpr std::size_t kPerBlock = kThreads / 8;
+  hipLaunchKernelGGL(
+      QuantizeQ4KKernel<FromQ6_K>,
+      dim3(static_cast<unsigned>((superblocks + kPerBlock - 1) / kPerBlock)),
+      dim3(kThreads), 0, stream, FromQ6_K{static_cast<const Q6KBlock*>(q6k)},
       static_cast<Q4KBlock*>(q4k), superblocks);
 }
 

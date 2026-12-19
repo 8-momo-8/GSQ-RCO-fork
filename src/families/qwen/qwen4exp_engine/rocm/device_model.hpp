@@ -198,7 +198,8 @@ public:
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
       std::string* error_msg = nullptr,
-      const distributed::TpPartition* partition = nullptr);
+      const distributed::TpPartition* partition = nullptr,
+      bool lowbit_dense = false);
   /// Streams tensors from `source`'s regions; tensors with format_state go
   /// through WeightSource::Upload. `q8_token_embd` also keeps a Q8_0 copy of
   /// a BF16 token embedding (q8_token_embd()).
@@ -206,7 +207,8 @@ public:
       const ModelWeights& weights, const MtpWeights* mtp,
       ext::qwen::qwen4exp::WeightSource& source,
       std::string* error_msg = nullptr, bool q8_token_embd = false,
-      const distributed::TpPartition* partition = nullptr);
+      const distributed::TpPartition* partition = nullptr,
+      bool lowbit_dense = false);
 
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
@@ -351,7 +353,8 @@ private:
       const ModelWeights& weights, const MtpWeights* mtp,
       std::vector<core::GgufMappedRegion> shards, std::uint32_t trunk_shards,
       ext::qwen::qwen4exp::WeightSource* source, std::string* error_msg,
-      bool q8_token_embd, const distributed::TpPartition* partition);
+      bool q8_token_embd, const distributed::TpPartition* partition,
+      bool lowbit_dense = false);
 
   Config config_;
   DeviceTensor token_embd_;

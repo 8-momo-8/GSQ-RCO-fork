@@ -24,6 +24,7 @@
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host.hpp"
 #include "gufo/ext/host_budget.hpp"
+#include "gufo/ext/options.hpp"
 #include "gufo/ext/sha256.hpp"
 #include "src/ext/text_tp.hpp"
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
@@ -1153,6 +1154,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           " MTP decoding requires --mtp-model or a GGUF with its MTP block";
     return nullptr;
   }
+  const bool* lowbit =
+      FindOption<bool>(options.provider_options, "--qwen4-lowbit-dense");
+  const bool lowbit_dense = lowbit != nullptr && *lowbit;
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
@@ -1162,6 +1166,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .dflash_model_path =
               use_dflash ? options.speculative.draft_model_path : std::string{},
           .speculative_auto = use_auto,
+          .lowbit_dense = lowbit_dense,
           .vision_model_path = options.vision_model_path,
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "gufo/ext/crypto.hpp"
+#include "gufo/ext/options.hpp"
 #include "gufo/ext/text.hpp"
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
 #include "src/families/qwen/qwen4exp_engine/bench_yarn.hpp"
@@ -195,6 +196,9 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
     std::cerr << "Unsupported " << name << " chat template: " << error << '\n';
     return nullptr;
   }
+  const bool* lowbit =
+      ext::FindOption<bool>(opt.provider_options, "--qwen4-lowbit-dense");
+  const bool lowbit_dense = lowbit != nullptr && *lowbit;
   auto model = models::qwen4exp::Model::Load(
       opt.model_path,
       {.max_context = kDefaultContext,
@@ -208,6 +212,7 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
                ? opt.dflash_model_path
                : "",
        .speculative_auto = auto_backend,
+       .lowbit_dense = lowbit_dense,
        .max_draft_tokens = opt.draft_tokens,
        .vision_model_path = opt.vision_model_path,
        .traits = &traits,
@@ -358,6 +363,9 @@ int RunQwen4expBenchmarkImpl(
     return 1;
   }
 
+  const bool* lowbit =
+      ext::FindOption<bool>(options.provider_options, "--qwen4-lowbit-dense");
+  const bool lowbit_dense = lowbit != nullptr && *lowbit;
   std::string error;
   auto model = qfn::Model::Load(
       options.model_path,
@@ -367,6 +375,7 @@ int RunQwen4expBenchmarkImpl(
           .dflash_model_path =
               (dflash || auto_backend) ? options.dflash_model_path : "",
           .speculative_auto = auto_backend,
+          .lowbit_dense = lowbit_dense,
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
           .rope_scaling = rope_scaling,
           .traits = &traits,

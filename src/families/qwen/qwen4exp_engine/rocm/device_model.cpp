@@ -61,6 +61,24 @@ struct Uploaded {
   DeviceLayer mtp;
 };
 
+struct Q4Job {
+  const void* src;
+  void* native;
+  std::uint32_t rows;
+  std::uint32_t cols;
+  core::GgmlType src_type;
+};
+
+struct Q4ReplaceJob {
+  const void* src;
+  void* native;
+  void* release;
+  std::size_t release_bytes;
+  std::uint32_t rows;
+  std::uint32_t cols;
+  core::GgmlType src_type;
+};
+
 /// Walks the model's tensors in upload order. With `weights` null the walk
 /// only measures: it sums the bytes every allocation would request and does
 /// no device work, so the weight placement can be decided from the tensors.
@@ -87,6 +105,9 @@ struct Uploader {
   /// This rank's share of a TP split; null or one rank loads every weight.
   const distributed::TpPartition* partition{nullptr};
   const Config* config{nullptr};
+  bool lowbit_dense{false};
+  std::vector<Q4Job> q4_jobs;
+  std::vector<Q4ReplaceJob> q4_replace_jobs;
 
   [[nodiscard]] bool Measuring() const noexcept { return weights == nullptr; }
 
@@ -218,6 +239,62 @@ struct Uploader {
     return weights->Allocate(pointer, size);
   }
 
+  /// Queue a narrow-decode Q4_K requantization of a Q8_0 dense tensor.
+  void AddQ4Native(const TensorRef& t, DeviceTensor& d) {
+    const std::string_view name(t.name);
+    if (!lowbit_dense || t.experts != 1 || d.type != core::GgmlType::kQ8_0 ||
+        d.cols % 256 != 0 || d.rows == 0 || d.data == nullptr ||
+        name.find("ffn_gate_shexp") != std::string_view::npos ||
+        name.find("ffn_up_shexp") != std::string_view::npos) {
+      return;
+    }
+    const std::size_t size =
+        static_cast<std::size_t>(d.rows) * (d.cols / 256) * 144;
+    void* ptr = nullptr;
+    if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
+      FailAllocation(t.name, size + kTailMargin);
+      return;
+    }
+    if (Measuring()) {
+      return;
+    }
+    allocations.push_back(ptr);
+    bytes += size + kTailMargin;
+    q4_jobs.push_back({d.data, ptr, d.rows, d.cols, core::GgmlType::kQ8_0});
+    d.native = ptr;
+    d.native_type = core::GgmlType::kQ4_K;
+  }
+
+  /// Replace a routed-expert Q5_K / Q6_K tensor with a Q4_K copy (opt-in
+  /// low-bit decode). Both formats are re-encoded through a temporary device
+  /// copy, freed once the requantization has landed.
+  DeviceTensor LowbitExpert(const TensorRef& t) {
+    const std::size_t rows = t.rows * t.experts;
+    const std::size_t q4_size = rows * (t.cols / 256) * 144;
+    void* q4 = nullptr;
+    if (Allocate(&q4, q4_size + kTailMargin) != hipSuccess) {
+      FailAllocation(t.name, q4_size + kTailMargin);
+      return {};
+    }
+    DeviceTensor original = Copy(t);
+    if (!ok || Measuring()) {
+      return {};
+    }
+    if (original.data == nullptr) {
+      return {};
+    }
+    allocations.push_back(q4);
+    bytes += q4_size + kTailMargin;
+    q4_replace_jobs.push_back({original.data, q4, original.data,
+                               t.SizeBytes() + kTailMargin, rows,
+                               static_cast<std::uint32_t>(t.cols), t.type});
+    original.data = q4;
+    original.type = core::GgmlType::kQ4_K;
+    original.native = nullptr;
+    original.native_type = core::GgmlType::kF32;
+    return original;
+  }
+
   /// A projection the executor runs through Dense / Experts, which hand
   /// encoded tensors to the stages (Linear, LinearGroup).
   DeviceTensor Projection(const TensorRef& t, const qx::UploadHint& hint = {}) {
@@ -256,18 +333,28 @@ struct Uploader {
         }
         return wide;
       }
-      return CopyAsQ8_0(t);
+      DeviceTensor q8 = CopyAsQ8_0(t);
+      AddQ4Native(t, q8);
+      return q8;
     }
     // IQ1_M experts: the tiled IQ kernels have no IQ1_M tile loader, so the
     // two tensors a GSQ-RCO artifact keeps in it are widened at load.
     if (t.type == core::GgmlType::kIQ1_M && t.experts > 1)
       return CopyAsQ8_0(t);
+    const std::string_view tensor_name(t.name);
+    if (lowbit_dense && t.experts > 1 && t.cols % 256 == 0 &&
+        (t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ6_K) &&
+        (tensor_name.find("ffn_gate_exps") != std::string_view::npos ||
+         tensor_name.find("ffn_up_exps") != std::string_view::npos))
+      return LowbitExpert(t);
     DeviceTensor d = Copy(t);
     // Wide BF16 projections (the PLE key and value rows) also keep a
     // 12.25-bit copy for decode rows (SmallGemmC12, BF16 products).
     if (t.type == core::GgmlType::kBF16 && t.experts == 1 &&
         t.cols % kC12ChunkK == 0 && t.rows >= 1024)
       AddBf16C12(t, d);
+    if (t.experts == 1 && t.type == core::GgmlType::kQ8_0)
+      AddQ4Native(t, d);
     return d;
   }
 
@@ -945,6 +1032,22 @@ struct Uploader {
       d.cols = static_cast<std::uint32_t>(cols);
       d.rows = static_cast<std::uint32_t>(rows);
       max_q8_cols = std::max<std::size_t>(max_q8_cols, d.cols);
+      if (lowbit_dense && cols % 256 == 0) {
+        const std::size_t q4_size =
+            static_cast<std::size_t>(rows) * (cols / 256) * 144;
+        void* q4 = nullptr;
+        if (Allocate(&q4, q4_size + kTailMargin) != hipSuccess) {
+          FailAllocation("stacked Q4_K decode copy", q4_size + kTailMargin);
+        } else if (!Measuring()) {
+          allocations.push_back(q4);
+          bytes += q4_size + kTailMargin;
+          q4_jobs.push_back({ptr, q4, static_cast<std::uint32_t>(rows),
+                             static_cast<std::uint32_t>(cols),
+                             core::GgmlType::kQ8_0});
+          d.native = q4;
+          d.native_type = core::GgmlType::kQ4_K;
+        }
+      }
       return d;
     }
     void* f32 = ptr;
@@ -1881,7 +1984,7 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const MtpWeights* mtp, qx::WeightSource& source,
     std::string* error_msg, bool q8_token_embd,
-    const distributed::TpPartition* partition) {
+    const distributed::TpPartition* partition, bool lowbit_dense) {
   const auto trunk = source.Regions(false);
   std::vector<core::GgufMappedRegion> shards(trunk.begin(), trunk.end());
   const auto shard_count = static_cast<std::uint32_t>(shards.size());
@@ -1890,13 +1993,14 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     shards.insert(shards.end(), extra.begin(), extra.end());
   }
   return UploadShards(w, mtp, std::move(shards), shard_count, &source,
-                      error_msg, q8_token_embd, partition);
+                      error_msg, q8_token_embd, partition, lowbit_dense);
 }
 
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-    std::string* error_msg, const distributed::TpPartition* partition) {
+    std::string* error_msg, const distributed::TpPartition* partition,
+    bool lowbit_dense) {
   const auto regions = reader.GetMappedRegions();
   std::vector<core::GgufMappedRegion> shards(regions.begin(), regions.end());
   const auto shard_count = static_cast<std::uint32_t>(shards.size());
@@ -1910,7 +2014,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     shards.insert(shards.end(), extra.begin(), extra.end());
   }
   return UploadShards(w, mtp, std::move(shards), shard_count, nullptr,
-                      error_msg, /*q8_token_embd=*/false, partition);
+                      error_msg, /*q8_token_embd=*/false, partition,
+                      lowbit_dense);
 }
 
 int DeviceModel::NpuProgramFor(std::uint32_t rows,
@@ -1931,7 +2036,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     const ModelWeights& w, const MtpWeights* mtp,
     std::vector<core::GgufMappedRegion> shards, std::uint32_t shard_count,
     qx::WeightSource* source, std::string* error_msg, bool q8_token_embd,
-    const distributed::TpPartition* partition) {
+    const distributed::TpPartition* partition, bool lowbit_dense) {
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
 #ifdef GUFO_NPU
@@ -2036,6 +2141,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     measure.q8_token_embd = q8_token_embd;
     measure.partition = split ? partition : nullptr;
     measure.config = &m->config_;
+    measure.lowbit_dense = lowbit_dense;
     (void)measure.Model(w, mtp, shard_count, m->trunk_heads_);
     if (source != nullptr)
       source->UploadDone(true);
@@ -2054,6 +2160,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   up.q8_token_embd = q8_token_embd;
   up.partition = split ? partition : nullptr;
   up.config = &m->config_;
+  up.lowbit_dense = lowbit_dense;
   Uploaded uploaded = up.Model(w, mtp, shard_count, m->trunk_heads_);
   // The source hears of the walk's end only once its queued region reads
   // have landed, so it may free what they read into.
@@ -2068,6 +2175,25 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     return nullptr;
   }
   assert(up.requested == measured);
+  for (const auto& job : up.q4_jobs)
+    QuantizeQ8_0ToQ4K(job.src, job.native, job.rows, job.cols, nullptr);
+  for (const auto& job : up.q4_replace_jobs) {
+    if (job.src_type == core::GgmlType::kQ5_K)
+      QuantizeQ5_KToQ4K(job.src, job.native, job.rows, job.cols, nullptr);
+    else
+      QuantizeQ6_KToQ4K(job.src, job.native, job.rows, job.cols, nullptr);
+  }
+  if (!up.q4_replace_jobs.empty() && hipDeviceSynchronize() == hipSuccess) {
+    for (const auto& job : up.q4_replace_jobs) {
+      const auto it = std::find(m->allocations_.begin(), m->allocations_.end(),
+                                job.release);
+      if (it != m->allocations_.end()) {
+        (void)hipFree(job.release);
+        m->allocations_.erase(it);
+        m->bytes_ -= job.release_bytes;
+      }
+    }
+  }
   m->token_embd_ = uploaded.token_embd;
   m->q8_token_embd_ = uploaded.q8_token_embd;
   m->output_ = uploaded.output;

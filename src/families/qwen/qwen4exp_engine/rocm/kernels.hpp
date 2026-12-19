@@ -1165,6 +1165,10 @@ void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,
 /// values. One launch; the result depends only on the input bytes.
 void QuantizeQ8_0ToQ4K(const void* q8, void* q4k, std::size_t rows,
                        std::uint32_t cols, hipStream_t stream);
+void QuantizeQ5_KToQ4K(const void* q5k, void* q4k, std::size_t rows,
+                       std::uint32_t cols, hipStream_t stream);
+void QuantizeQ6_KToQ4K(const void* q6k, void* q4k, std::size_t rows,
+                       std::uint32_t cols, hipStream_t stream);
 /// Two-bit codes of 32 draft-head weights: weight 16 h + 4 s + b is bits
 /// 8 b + 2 s of words[h], so (word >> 2 s) & 0x03030303 holds the codes of
 /// four consecutive weights, in the byte order of their Q8_1 inputs. Code c

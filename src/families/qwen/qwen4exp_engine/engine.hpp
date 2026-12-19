@@ -78,6 +78,8 @@ struct ModelOptions {
   std::string dflash_model_path;
   /// `--speculative auto`: both drafters attached, per-request selection.
   bool speculative_auto{false};
+  /// Requantize Q8_0 dense projections to Q4_K for narrow decode GEMVs.
+  bool lowbit_dense{false};
   /// Maximum proposals per cycle; acceptance history selects the length.
   std::uint32_t max_draft_tokens = kMaxMtpDraftTokens;
   std::string vision_model_path;
