@@ -239,6 +239,13 @@ int nemo_indexer_k_store_f16(const float* ik, uint16_t* cache, uint32_t pos0,
                              uint32_t n, uint32_t dim);
 
 /* Dense causal attention with one KV head. q/out are [n][heads][head_dim]. */
+/* F16 matrix-core prefill attention over the contiguous k/v cache arrays,
+ * optionally over per-row selected key lists. */
+int nemo_attention_prefill(const float* q, const uint16_t* k_cache,
+                           const uint16_t* v_cache, float* out, uint32_t pos0,
+                           uint32_t n, const int32_t* sel,
+                           const uint32_t* count, uint32_t sel_ld);
+
 int nemo_attention_dense(const float* q, const uint16_t* k_cache,
                          const uint16_t* v_cache, float* out, uint32_t pos0,
                          uint32_t n, uint32_t heads, uint32_t head_dim,

@@ -616,10 +616,16 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
               "indexer scale", error))
         return false;
       if (pos0 + n <= kNIndexTopK) {
-        if (!CheckKernel(nemo_attention_dense(ws.attn_q, k_cache, v_cache,
-                                              ws.attn_out, pos0, n, kNAttnHeads,
-                                              kNAttnHeadDim, attn_scale),
-                         "attention", error))
+        const bool use_prefill = n == 1 || n >= 4;
+        if (!CheckKernel(
+                use_prefill
+                    ? nemo_attention_prefill(ws.attn_q, k_cache, v_cache,
+                                             ws.attn_out, pos0, n, nullptr,
+                                             nullptr, 0)
+                    : nemo_attention_dense(ws.attn_q, k_cache, v_cache,
+                                           ws.attn_out, pos0, n, kNAttnHeads,
+                                           kNAttnHeadDim, attn_scale),
+                "attention", error))
           return false;
       } else {
         const uint32_t stride = pos0 + n;
@@ -641,11 +647,10 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
             return false;
         }
         if (!CheckKernel(
-                nemo_attention_indexed(ws.attn_q, k_cache, v_cache,
-                                       ws.indexer_topk, ws.indexer_topk_count,
-                                       ws.attn_out, pos0, n, kNAttnHeads,
-                                       kNAttnHeadDim, kNIndexTopK, attn_scale),
-                "attention indexed", error))
+                nemo_attention_prefill(
+                    ws.attn_q, k_cache, v_cache, ws.attn_out, pos0, n,
+                    ws.indexer_topk, ws.indexer_topk_count, kNIndexTopK),
+                "attention prefill indexed", error))
           return false;
       }
       if (const char* layer_env = std::getenv("NEMO_DEBUG_ATTN_LAYER")) {
@@ -1358,9 +1363,9 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
                    "mtp draft indexer k store", error))
     return false;
   if (mtp_pos + 1 <= kNIndexTopK) {
-    if (!CheckKernel(nemo_attention_dense(ws.attn_q, k_cache, v_cache,
-                                          ws.attn_out, mtp_pos, 1, kNAttnHeads,
-                                          kNAttnHeadDim, attn_scale),
+    if (!CheckKernel(nemo_attention_prefill(ws.attn_q, k_cache, v_cache,
+                                            ws.attn_out, mtp_pos, 1, nullptr,
+                                            nullptr, 0),
                      "mtp draft attention", error))
       return false;
   } else {
@@ -1372,10 +1377,9 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
                                        mtp_pos + 1, ws.indexer_topk,
                                        ws.indexer_topk_count, kNIndexTopK),
                      "mtp draft indexer topk", error) ||
-        !CheckKernel(nemo_attention_indexed(
-                         ws.attn_q, k_cache, v_cache, ws.indexer_topk,
-                         ws.indexer_topk_count, ws.attn_out, mtp_pos, 1,
-                         kNAttnHeads, kNAttnHeadDim, kNIndexTopK, attn_scale),
+        !CheckKernel(nemo_attention_prefill(
+                         ws.attn_q, k_cache, v_cache, ws.attn_out, mtp_pos, 1,
+                         ws.indexer_topk, ws.indexer_topk_count, kNIndexTopK),
                      "mtp draft attention indexed", error))
       return false;
   }

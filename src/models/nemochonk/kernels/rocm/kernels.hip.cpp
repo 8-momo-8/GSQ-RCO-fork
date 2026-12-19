@@ -1077,6 +1077,134 @@ __global__ __launch_bounds__(512) void gdp_recurrence_kernel(
     state_row[lane + 32 * k] = st[k];
 }
 
+constexpr int kNanoRecurLanes = 8;
+constexpr int kNanoRecurKeys = kGdpD / kNanoRecurLanes;  // 16
+constexpr int kNanoRecurAhead = 3;
+constexpr int kNanoRecurRowsPerBlock = 32 / kNanoRecurLanes;
+
+template<bool kSnap>
+__global__ __launch_bounds__(32) void gdp_recurrence_nano_kernel(
+    const float* __restrict__ q_buf, const float* __restrict__ k_buf,
+    const float* __restrict__ v_buf, const float* __restrict__ decay_buf,
+    const float* __restrict__ beta_buf, float* __restrict__ state,
+    float* __restrict__ out_raw, int rows, float* __restrict__ snapshots,
+    uint64_t snapshot_stride, uint32_t capture_tokens) {
+  const int h = blockIdx.x;
+  const int j = blockIdx.y * kNanoRecurRowsPerBlock + threadIdx.x / kNanoRecurLanes;
+  const int sub = threadIdx.x % kNanoRecurLanes;
+  __shared__ __attribute__((aligned(16))) float red[32];
+  constexpr int kKeys = kNanoRecurKeys;
+  using f4 = float __attribute__((ext_vector_type(4)));
+  const auto row_sum = [&](float v) __attribute__((always_inline)) {
+    red[threadIdx.x] = v;
+    const f4* r = reinterpret_cast<const f4*>(red + (threadIdx.x & ~7));
+    const f4 a = r[0], c = r[1];
+    return ((a.x + c.x) + (a.z + c.z)) + ((a.y + c.y) + (a.w + c.w));
+  };
+  float* st = state + (static_cast<std::size_t>(h) * kGdpV + j) * kGdpD +
+              sub * kKeys;
+  float s[kKeys];
+#pragma unroll
+  for (int i = 0; i < kKeys; ++i)
+    s[i] = st[i];
+  const float qscale = 1.0f / sqrtf(static_cast<float>(kGdpD));
+  struct In {
+    float k[kGdpR][kKeys];
+    float q[kKeys];
+    float v[kGdpR];
+    float b[kGdpR];
+    float g;
+  };
+  const auto load = [&](int t, In& in) {
+    const uint64_t qb = (static_cast<uint64_t>(t) * kGdpHeads + h) * kGdpD +
+                        sub * kKeys;
+    const float4* qr = reinterpret_cast<const float4*>(q_buf + qb);
+#pragma unroll
+    for (int i = 0; i < kKeys / 4; ++i) {
+      const float4 v = qr[i];
+      in.q[4 * i] = v.x;
+      in.q[4 * i + 1] = v.y;
+      in.q[4 * i + 2] = v.z;
+      in.q[4 * i + 3] = v.w;
+    }
+#pragma unroll
+    for (int step = 0; step < kGdpR; ++step) {
+      const uint64_t kb =
+          ((static_cast<uint64_t>(t * kGdpR + step) * kGdpHeads + h) * kGdpD) +
+          sub * kKeys;
+      const float4* kr = reinterpret_cast<const float4*>(k_buf + kb);
+#pragma unroll
+      for (int i = 0; i < kKeys / 4; ++i) {
+        const float4 v = kr[i];
+        in.k[step][4 * i] = v.x;
+        in.k[step][4 * i + 1] = v.y;
+        in.k[step][4 * i + 2] = v.z;
+        in.k[step][4 * i + 3] = v.w;
+      }
+      const uint64_t vb =
+          ((static_cast<uint64_t>(t * kGdpR + step) * kGdpHeads + h) * kGdpD) +
+          j;
+      in.v[step] = v_buf[vb];
+      in.b[step] =
+          beta_buf[static_cast<uint64_t>(t * kGdpR + step) * kGdpHeads + h];
+    }
+    in.g = decay_buf[static_cast<uint64_t>(t) * kGdpHeads + h];
+  };
+  In buf[kNanoRecurAhead];
+  if (rows <= 0)
+    return;
+#pragma unroll
+  for (int d = 0; d < kNanoRecurAhead; ++d)
+    load(min(d, rows - 1), buf[d]);
+  for (int t0 = 0; t0 < rows; t0 += kNanoRecurAhead) {
+#pragma unroll
+    for (int d = 0; d < kNanoRecurAhead; ++d) {
+      const int t = t0 + d;
+      if (t < rows) {
+        const In& cur = buf[d];
+        const float decay = cur.g;
+#pragma unroll
+        for (int i = 0; i < kKeys; ++i)
+          s[i] *= decay;
+#pragma unroll
+        for (int step = 0; step < kGdpR; ++step) {
+          float dot = 0.0f;
+#pragma unroll
+          for (int i = 0; i < kKeys; ++i)
+            dot = __fmaf_rn(s[i], cur.k[step][i], dot);
+          dot = row_sum(dot);
+          const float delta = (cur.v[step] - dot) * cur.b[step];
+#pragma unroll
+          for (int i = 0; i < kKeys; ++i)
+            s[i] = __fmaf_rn(cur.k[step][i], delta, s[i]);
+        }
+        float o = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kKeys; ++i)
+          o = __fmaf_rn(s[i], cur.q[i], o);
+        o = row_sum(o);
+        if (sub == 0)
+          out_raw[static_cast<std::size_t>(t) * kGdpHeads * kGdpV +
+                  h * kGdpV + j] = o * qscale;
+        if constexpr (kSnap) {
+          if (static_cast<uint32_t>(t) < capture_tokens) {
+            float* sn = snapshots + static_cast<uint64_t>(t) * snapshot_stride +
+                        (static_cast<std::size_t>(h) * kGdpV + j) * kGdpD +
+                        sub * kKeys;
+#pragma unroll
+            for (int i = 0; i < kKeys; ++i)
+              sn[i] = s[i];
+          }
+        }
+      }
+      load(min(t + kNanoRecurAhead, rows - 1), buf[d]);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < kKeys; ++i)
+    st[i] = s[i];
+}
+
 __global__ void gdp_gate_epilogue_kernel(const float* raw, const float* gate,
                                          const float* norm_w, float* out,
                                          uint32_t n, uint32_t dim, float eps) {
@@ -4909,6 +5037,233 @@ extern "C" int nemo_iq_experts_gemm(
   return launch_ok("nemo routed iq");
 }
 
+// ---- Attention prefill on the F16 matrix cores (ported native kernel) -----
+constexpr int kAttnHeads = 16, kAttnHeadDim = 256, kAttnKeyBlock = 64;
+constexpr int kAttnQStride = kAttnHeadDim + 8, kAttnVStride = kAttnKeyBlock + 8;
+constexpr int kAttnPStride = kAttnKeyBlock + 8;
+struct AttnPrefillLds {
+  _Float16 qh[kAttnHeads][kAttnQStride], ql[kAttnHeads][kAttnQStride];
+  _Float16 vt[kAttnHeadDim][kAttnVStride];
+  union {
+    float s[2][kAttnHeads][kAttnKeyBlock];
+    struct {
+      _Float16 ph[kAttnHeads][kAttnPStride], pl[kAttnHeads][kAttnPStride];
+    } p;
+  } u;
+  float corr[kAttnHeads];
+  float l[kAttnHeads];
+};
+using attn_v16h = _Float16 __attribute__((ext_vector_type(16)));
+using attn_v16h_a16 =
+    _Float16 __attribute__((ext_vector_type(16), aligned(16)));
+using attn_v8f = float __attribute__((ext_vector_type(8)));
+using attn_v8u = unsigned __attribute__((ext_vector_type(8)));
+__device__ __forceinline__ attn_v8f attn_wmma(attn_v16h a, attn_v16h b,
+                                              attn_v8f c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+__device__ __forceinline__ void attn_lds_barrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+__global__ __launch_bounds__(256) void attention_prefill_kernel(
+    const float* __restrict__ q, int ldq, const __half* __restrict__ kc,
+    const __half* __restrict__ vc, int pos0,
+    const std::int32_t* __restrict__ sel,
+    const uint32_t* __restrict__ count, int sel_ld,
+    float* __restrict__ out, int ldo) {
+  __shared__ __attribute__((aligned(16))) AttnPrefillLds L;
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const int ln = lane & 15, hi = lane >> 4;
+  const int n = sel != nullptr ? static_cast<int>(count[t]) : pos0 + t + 1;
+  const std::int32_t* ids =
+      sel != nullptr ? sel + static_cast<std::size_t>(t) * sel_ld : nullptr;
+  const auto key_of = [&](int j) {
+    j = min(j, n - 1);
+    return ids != nullptr ? ids[j] : j;
+  };
+  const auto kh = reinterpret_cast<const _Float16*>(kc);
+  const auto vh = reinterpret_cast<const _Float16*>(vc);
+  {
+    const float* qr = q + static_cast<std::size_t>(t) * ldq;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int f = tid + i * 256;
+      const int h = f / (kAttnHeadDim / 4), d = (f % (kAttnHeadDim / 4)) * 4;
+      const float4 v = *reinterpret_cast<const float4*>(qr + h * kAttnHeadDim + d);
+      const float a[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const _Float16 x = static_cast<_Float16>(a[c]);
+        L.qh[h][d + c] = x;
+        L.ql[h][d + c] =
+            static_cast<_Float16>((a[c] - static_cast<float>(x)) * 2048.0f);
+      }
+    }
+  }
+  const int sh = tid / 16, sk = tid % 16;
+  float m_run = -INFINITY, l_run = 0.0f;
+  const int kt = wave & 3, dh = wave >> 2;
+  attn_v8f o[2] = {attn_v8f{0, 0, 0, 0, 0, 0, 0, 0},
+                  attn_v8f{0, 0, 0, 0, 0, 0, 0, 0}};
+  attn_v8f ol[2] = {o[0], o[1]};
+  const attn_v8f zero = attn_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+  const int nb = (n + kAttnKeyBlock - 1) / kAttnKeyBlock;
+  attn_lds_barrier();
+  for (int b = 0; b < nb; ++b) {
+    const int j0 = b * kAttnKeyBlock;
+    uint4 va[2][2][2];
+    int vkp[2], vdc[2];
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const int item = tid + it * 256;
+      vkp[it] = item % (kAttnKeyBlock / 2);
+      vdc[it] = item / (kAttnKeyBlock / 2);
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        const uint4* src = reinterpret_cast<const uint4*>(
+            vh +
+            static_cast<std::size_t>(key_of(j0 + 2 * vkp[it] + r)) *
+                kAttnHeadDim +
+            vdc[it] * 16);
+        va[it][r][0] = src[0];
+        va[it][r][1] = src[1];
+      }
+    }
+    {
+      const _Float16* kr =
+          kh + static_cast<std::size_t>(key_of(j0 + kt * 16 + ln)) *
+                   kAttnHeadDim +
+          dh * 128;
+      attn_v16h kb[8];
+#pragma unroll
+      for (int st = 0; st < 8; ++st)
+        kb[st] = *reinterpret_cast<const attn_v16h_a16*>(kr + st * 16);
+      attn_v8f acc = zero, accl = zero;
+#pragma unroll
+      for (int st = 0; st < 8; ++st) {
+        const int d = dh * 128 + st * 16;
+        const attn_v16h a =
+            *reinterpret_cast<const attn_v16h_a16*>(&L.qh[ln][d]);
+        acc = attn_wmma(a, kb[st], acc);
+        const attn_v16h al =
+            *reinterpret_cast<const attn_v16h_a16*>(&L.ql[ln][d]);
+        accl = attn_wmma(al, kb[st], accl);
+      }
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        L.u.s[dh][2 * e + hi][kt * 16 + ln] =
+            acc[e] + accl[e] * (1.0f / 2048.0f);
+    }
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+      const attn_v16h v0 = __builtin_bit_cast(
+          attn_v16h,
+          (attn_v8u{va[it][0][0].x, va[it][0][0].y, va[it][0][0].z,
+                    va[it][0][0].w, va[it][0][1].x, va[it][0][1].y,
+                    va[it][0][1].z, va[it][0][1].w}));
+      const attn_v16h v1 = __builtin_bit_cast(
+          attn_v16h,
+          (attn_v8u{va[it][1][0].x, va[it][1][0].y, va[it][1][0].z,
+                    va[it][1][0].w, va[it][1][1].x, va[it][1][1].y,
+                    va[it][1][1].z, va[it][1][1].w}));
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        using h2 = _Float16 __attribute__((ext_vector_type(2)));
+        *reinterpret_cast<h2*>(&L.vt[vdc[it] * 16 + i][2 * vkp[it]]) =
+            h2{v0[i], v1[i]};
+      }
+    }
+    attn_lds_barrier();
+    float sv[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      const int kk = sk * 4 + c;
+      const float v = (L.u.s[0][sh][kk] + L.u.s[1][sh][kk]) * (1.0f / 16.0f);
+      sv[c] = j0 + kk < n ? v : -INFINITY;
+    }
+    float bm = fmaxf(fmaxf(sv[0], sv[1]), fmaxf(sv[2], sv[3]));
+#pragma unroll
+    for (int x = 8; x > 0; x >>= 1)
+      bm = fmaxf(bm, __shfl_xor(bm, x, 32));
+    const float m_new = fmaxf(m_run, bm);
+    const float corr = expf(m_run - m_new);
+    float pv[4];
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+      pv[c] = expf(sv[c] - m_new);
+    float bs = ((pv[0] + pv[1]) + pv[2]) + pv[3];
+#pragma unroll
+    for (int x = 8; x > 0; x >>= 1)
+      bs = bs + __shfl_xor(bs, x, 32);
+    l_run = l_run * corr + bs;
+    m_run = m_new;
+    attn_lds_barrier();
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      const _Float16 x = static_cast<_Float16>(pv[c]);
+      L.u.p.ph[sh][sk * 4 + c] = x;
+      L.u.p.pl[sh][sk * 4 + c] =
+          static_cast<_Float16>((pv[c] - static_cast<float>(x)) * 2048.0f);
+    }
+    if (sk == 0)
+      L.corr[sh] = corr;
+    attn_lds_barrier();
+#pragma unroll
+    for (int jt = 0; jt < 2; ++jt) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const float c = L.corr[2 * e + hi];
+        o[jt][e] = o[jt][e] * c;
+        ol[jt][e] = ol[jt][e] * c;
+      }
+    }
+#pragma unroll
+    for (int ks = 0; ks < kAttnKeyBlock / 16; ++ks) {
+      const attn_v16h a =
+          *reinterpret_cast<const attn_v16h_a16*>(&L.u.p.ph[ln][ks * 16]);
+      const attn_v16h al =
+          *reinterpret_cast<const attn_v16h_a16*>(&L.u.p.pl[ln][ks * 16]);
+#pragma unroll
+      for (int jt = 0; jt < 2; ++jt) {
+        const int d = (2 * wave + jt) * 16 + ln;
+        const attn_v16h bv =
+            *reinterpret_cast<const attn_v16h_a16*>(&L.vt[d][ks * 16]);
+        o[jt] = attn_wmma(a, bv, o[jt]);
+        ol[jt] = attn_wmma(al, bv, ol[jt]);
+      }
+    }
+    attn_lds_barrier();
+  }
+  if (sk == 0)
+    L.l[sh] = l_run;
+  attn_lds_barrier();
+#pragma unroll
+  for (int jt = 0; jt < 2; ++jt) {
+    const int d = (2 * wave + jt) * 16 + ln;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int h = 2 * e + hi;
+      const float v = o[jt][e] + ol[jt][e] * (1.0f / 2048.0f);
+      out[static_cast<std::size_t>(t) * ldo + h * kAttnHeadDim + d] =
+          v / L.l[h];
+    }
+  }
+}
+extern "C" int nemo_attention_prefill(const float* q, const uint16_t* k_cache,
+                                      const uint16_t* v_cache, float* out,
+                                      uint32_t pos0, uint32_t n,
+                                      const int32_t* sel, const uint32_t* count,
+                                      uint32_t sel_ld) {
+  if (n == 0)
+    return 0;
+  attention_prefill_kernel<<<n, 256>>>(
+      q, kAttnHeads * kAttnHeadDim, reinterpret_cast<const __half*>(k_cache),
+      reinterpret_cast<const __half*>(v_cache), static_cast<int>(pos0), sel,
+      count, static_cast<int>(sel_ld), out, kAttnHeads * kAttnHeadDim);
+  return launch_ok("attention prefill");
+}
+
 extern "C" int nemo_matmul_q8_0_gguf_packed(
     const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
     float* out, uint32_t rows, uint32_t k, uint32_t n) {
@@ -5702,10 +6057,15 @@ extern "C" int nemo_gdp_recurrence(const float* q_buf, const float* k_buf,
                                    uint32_t capture_tokens) {
   if (n == 0)
     return 0;
-  const dim3 grid(kGdpV / 16, kGdpHeads);
-  gdp_recurrence_kernel<<<grid, 512>>>(
-      q_buf, k_buf, v_buf, g_buf, beta_buf, state, out_raw, n, snapshots,
-      snapshot_stride, capture_tokens);
+  const dim3 grid(kGdpHeads, kGdpV / kNanoRecurRowsPerBlock);
+  if (snapshots != nullptr && capture_tokens > 0)
+    gdp_recurrence_nano_kernel<true><<<grid, 32>>>(
+        q_buf, k_buf, v_buf, g_buf, beta_buf, state, out_raw,
+        static_cast<int>(n), snapshots, snapshot_stride, capture_tokens);
+  else
+    gdp_recurrence_nano_kernel<false><<<grid, 32>>>(
+        q_buf, k_buf, v_buf, g_buf, beta_buf, state, out_raw,
+        static_cast<int>(n), snapshots, snapshot_stride, capture_tokens);
   return launch_ok("gdp recurrence");
 }
 
