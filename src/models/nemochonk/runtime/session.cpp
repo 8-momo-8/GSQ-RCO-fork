@@ -148,7 +148,7 @@ bool NemoSession::MatmulDensePrepared(const DenseWeight& w, const float* x,
                                       float* out, uint32_t n, const char* what,
                                       std::string* error, void* stream) {
   if (stream == nullptr && n >= 32 && w.format == DenseFormat::kQ8_0Gguf &&
-      model_->npu_ == nullptr && w.rows >= 1024 &&
+      model_->npu_ == nullptr && w.rows >= 256 &&
       std::uint64_t{n} * w.cols * sizeof(float) <= (std::uint64_t{32} << 20)) {
     // Convert the activation panel to F16 once instead of re-reading and
     // converting F32 in every row-tile block (Crucible's half-panel reuse).
