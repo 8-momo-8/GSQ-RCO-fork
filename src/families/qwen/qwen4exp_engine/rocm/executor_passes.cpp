@@ -554,18 +554,10 @@ bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
   if (first_last >= c.num_layers) {
     return false;
   }
-  const std::uint32_t groups = n_tokens / group_tokens;
-  std::uint32_t a_groups = (groups + 1) / 2;
-  if (n_tokens % 8192 == 0) {
-    a_groups = groups / 2;
-  }
-  const std::uint32_t a = a_groups * group_tokens;
-  const std::uint32_t b = n_tokens - a;
-  if (a < group_tokens || b < group_tokens) {
-    return false;
-  }
-  // Both banks must plan against their buffer sets (bank B's partial last
-  // group runs the runtime-M program, as in the slice paths).
+  // Pick the most balanced two-bank split whose bank sizes each plan over
+  // full 4096-token groups plus at most one runtime-M partial group. This
+  // keeps all >=8192-token prompts on the faster overlapping path, including
+  // lengths whose midpoint is not itself a valid partial group.
   const std::size_t b_cap =
       bank_b_allocated_ ? npu_b_a_.size()
                         : std::clamp<std::size_t>(
@@ -574,13 +566,39 @@ bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
       bank_b_allocated_ ? npu_pair_a_.size()
                         : std::clamp<std::size_t>(
                               options_.max_batch / 2 / group_tokens + 1, 1, 4);
+  const std::uint32_t max_a = options_.max_batch;
+  const std::uint32_t max_b = std::max(options_.max_batch / 2, group_tokens);
+  const std::uint32_t lo = std::max(kNpuPartialMinRows, n_tokens > max_b ? n_tokens - max_b : 0u);
+  const std::uint32_t hi = std::min(max_a, n_tokens - kNpuPartialMinRows);
+  std::uint32_t a = 0;
   NpuGroupPlan plan_a, plan_b;
-  const bool plan_ok =
-      PlanNpuGroups(*model_, *npu, a, options_.max_batch, a_cap, &plan_a) &&
-      PlanNpuGroups(*model_, *npu, b, options_.max_batch / 2, b_cap, &plan_b);
-  if (!plan_ok) {
-    return false;
+  std::uint64_t best_cost = ~std::uint64_t{0};
+  for (std::uint32_t cand = lo; cand <= hi && cand <= max_a; ++cand) {
+    const std::uint32_t rem = n_tokens - cand;
+    if (rem > max_b || rem < kNpuPartialMinRows)
+      continue;
+    // Quick reject invalid partial remainders before full planning.
+    const std::uint32_t ar = cand % group_tokens;
+    const std::uint32_t br = rem % group_tokens;
+    if ((ar != 0 && ar < kNpuPartialMinRows) ||
+        (br != 0 && br < kNpuPartialMinRows))
+      continue;
+    NpuGroupPlan pa, pb;
+    if (!PlanNpuGroups(*model_, *npu, cand, options_.max_batch, a_cap, &pa) ||
+        !PlanNpuGroups(*model_, *npu, rem, max_b, b_cap, &pb))
+      continue;
+    const std::uint64_t cost =
+        static_cast<std::uint64_t>(cand > rem ? cand - rem : rem - cand);
+    if (cost < best_cost) {
+      best_cost = cost;
+      a = cand;
+      plan_a = pa;
+      plan_b = pb;
+    }
   }
+  if (best_cost == ~std::uint64_t{0})
+    return false;
+  const std::uint32_t b = n_tokens - a;
   // Every layer's whole projection must be staged on the NPU.
   for (const auto& l : model_->layers()) {
     if (l.linear) {
