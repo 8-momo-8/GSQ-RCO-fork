@@ -12,6 +12,7 @@
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "src/models/nemochonk/runtime/dense_npu.hpp"
@@ -177,8 +178,7 @@ bool NemoSession::MatmulDensePrepared(const DenseWeight& w, const float* x,
                                       std::string* error, void* stream) {
   const bool w8a8_small = w.rows < 128;
   if (stream == nullptr && n >= 96 && w.format == DenseFormat::kQ8_0Gguf &&
-      model_->npu_ == nullptr && w.q8_raw != nullptr && w.cols % 32 == 0 &&
-      w8a8_small) {
+      w.q8_raw != nullptr && w.cols % 32 == 0 && w8a8_small) {
     // W8A8 matrix cores on the original Q8_0 weights, with the activation
     // quantized once per panel and reused by every projection of the layer.
     void* xt = model_->workspace_->moe_up16;
@@ -201,7 +201,7 @@ bool NemoSession::MatmulDensePrepared(const DenseWeight& w, const float* x,
     }
   }
   if (stream == nullptr && n >= 32 && w.format == DenseFormat::kQ8_0Gguf &&
-      model_->npu_ == nullptr && w.rows >= 128 &&
+      w.rows >= 64 &&
       std::uint64_t{n} * w.cols * sizeof(float) <= (std::uint64_t{256} << 20)) {
     // Convert the activation panel to F16 once instead of re-reading and
     // converting F32 in every row-tile block (Crucible's half-panel reuse).
@@ -217,7 +217,7 @@ bool NemoSession::MatmulDensePrepared(const DenseWeight& w, const float* x,
       prepared_half_cols_ = w.cols;
       prepared_half_valid_ = true;
     }
-    if (w.q8_raw != nullptr && w.rows % 128 == 0 && w.cols % 256 == 0) {
+    if (w.rows % 64 == 0 && w.cols % 256 == 0) {
       return CheckKernel(
           nemo_dense_f16(8, w.q8_qs, w.q8_d, w.q8_ldq, xh, 1, out, w.rows, n,
                          w.cols, nullptr),
@@ -601,7 +601,8 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
     if (l.is_gdp) {
       bool npu_qkv = false;
       if (m.npu_ && l.gdp_wq.npu_id >= 0 && l.gdp_wk.npu_id >= 0 &&
-          l.gdp_wv.npu_id >= 0 && n >= 256 && !m.npu_->failed()) {
+          l.gdp_wv.npu_id >= 0 && n >= kNpuDenseMinTokens &&
+          !m.npu_->failed()) {
         const int ids[3] = {l.gdp_wq.npu_id, l.gdp_wk.npu_id, l.gdp_wv.npu_id};
         float* outs[3] = {ws.gdp_q, ws.gdp_k, ws.gdp_v};
         const uint32_t rows[3] = {l.gdp_wq.rows, l.gdp_wk.rows, l.gdp_wv.rows};
@@ -884,12 +885,45 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       return false;
 
     if (l.is_moe) {
-      const bool overlap_shared =
+      bool overlap_shared =
           m.aux_stream_ != nullptr &&
           l.moe_shared_up.format == DenseFormat::kQ8_0Gguf &&
           l.moe_shared_down.format == DenseFormat::kQ8_0Gguf &&
+          l.moe_shared_up.q8_raw != nullptr &&
+          l.moe_shared_down.q8_raw != nullptr &&
           std::getenv("NEMO_NO_SHARED_OVERLAP") == nullptr;
-      if (overlap_shared) {
+      const bool npu_shared =
+          m.npu_ != nullptr && n >= kNpuDenseMinTokens &&
+          l.moe_shared_up.npu_id >= 0 && l.moe_shared_down.npu_id >= 0 &&
+          m.aux_start_event_ != nullptr && !m.npu_->failed();
+      bool npu_shared_ok = false;
+      const uint16_t* npu_shared_out = nullptr;
+      std::string npu_shared_error;
+      std::thread npu_shared_thread;
+      struct ThreadJoiner {
+        std::thread& thread;
+        ~ThreadJoiner() {
+          if (thread.joinable())
+            thread.join();
+        }
+      } npu_join{npu_shared_thread};
+      if (npu_shared) {
+        overlap_shared = false;
+        auto* ready = reinterpret_cast<hipEvent_t>(m.aux_start_event_);
+        if (hipEventRecord(ready, nullptr) != hipSuccess) {
+          if (error != nullptr)
+            *error = "NemoChonk NPU shared input event failed";
+          return false;
+        }
+        DenseNpu* npu = m.npu_.get();
+        const int up_id = l.moe_shared_up.npu_id;
+        const int down_id = l.moe_shared_down.npu_id;
+        npu_shared_thread = std::thread([&, npu, ready, up_id, down_id]() {
+          npu_shared_ok = npu->RunSharedPair(
+              up_id, down_id, ws.normed, n, kNEmbd, kExpertFF, kNEmbd, ready,
+              &npu_shared_out, &npu_shared_error);
+        });
+      } else if (overlap_shared) {
         auto* aux = reinterpret_cast<hipStream_t>(m.aux_stream_);
         auto* ev_start = reinterpret_cast<hipEvent_t>(m.aux_start_event_);
         auto* ev_done = reinterpret_cast<hipEvent_t>(m.aux_done_event_);
@@ -1176,21 +1210,37 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
         prof_end(12, t_reduce);
       }
       auto t_shared = prof_begin();
+      if (npu_shared_thread.joinable()) {
+        npu_shared_thread.join();
+        if (npu_shared_ok) {
+          if (!CheckKernel(
+                  nemo_bf16_to_f32_rows(
+                      npu_shared_out, ws.shared_down,
+                      std::uint64_t{n} * kNEmbd),
+                  "npu shared down decode", error))
+            return false;
+        } else {
+          std::fprintf(stderr,
+                       "nemochonk npu: shared experts failed (%s); falling "
+                       "back to the GPU\n",
+                       npu_shared_error.c_str());
+        }
+      }
       if (!CheckKernel(nemo_rms_norm(ws.latent, l.moe_routed_norm.data,
                                      ws.latent_norm, n, kNLatent, m.rms_eps_),
                        "moe routed norm", error))
         return false;
-      if (!overlap_shared) {
-        if (!MatmulDense(l.moe_shared_up, ws.normed, ws.shared_up, n,
-                         "moe shared up", error))
+      if (!npu_shared_ok && !overlap_shared) {
+        if (!MatmulDensePrepared(l.moe_shared_up, ws.normed, ws.shared_up, n,
+                                 "moe shared up", error))
           return false;
         if (!CheckKernel(nemo_relu_sqr_clamp(
                              ws.shared_up,
                              (std::uint64_t)n * kExpertFF, 16.0f),
                          "moe shared act", error))
           return false;
-        if (!MatmulDense(l.moe_shared_down, ws.shared_up, ws.shared_down, n,
-                         "moe shared down", error))
+        if (!MatmulDensePrepared(l.moe_shared_down, ws.shared_up,
+                                 ws.shared_down, n, "moe shared down", error))
           return false;
       }
       if (!MatmulDensePrepared(l.moe_latent_up, ws.latent_norm, ws.latent_up, n,

@@ -2,6 +2,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -32,7 +34,12 @@ struct DenseNpu::Impl {
 
   std::uint16_t* y_bf16{nullptr};
   std::size_t y_capacity{0};
+  std::uint16_t* shared_bf16{nullptr};
+  std::size_t shared_capacity{0};
+  std::uint16_t* act_bf16{nullptr};
+  std::size_t act_capacity{0};
   hipEvent_t decode_done{nullptr};
+  hipStream_t copy_stream{nullptr};
   bool decode_pending{false};
 
   int first_id{-1};
@@ -46,8 +53,14 @@ struct DenseNpu::Impl {
     }
     if (y_bf16 != nullptr)
       (void)hipHostFree(y_bf16);
+    if (shared_bf16 != nullptr)
+      (void)hipHostFree(shared_bf16);
+    if (act_bf16 != nullptr)
+      (void)hipHostFree(act_bf16);
     if (x_host != nullptr)
       (void)hipHostFree(x_host);
+    if (copy_stream != nullptr)
+      (void)hipStreamDestroy(copy_stream);
   }
 
   void EnsureX(std::size_t count) {
@@ -74,6 +87,37 @@ struct DenseNpu::Impl {
       throw std::runtime_error("NPU output decode wait failed");
     }
     decode_pending = false;
+  }
+
+  static float Bf16ToF32(std::uint16_t bits) {
+    const std::uint32_t u = static_cast<std::uint32_t>(bits) << 16;
+    float v;
+    std::memcpy(&v, &u, sizeof(v));
+    return v;
+  }
+
+  static std::uint16_t F32ToBf16(float value) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const std::uint32_t rounded = bits + 0x7fffu + ((bits >> 16) & 1u);
+    return static_cast<std::uint16_t>(rounded >> 16);
+  }
+
+  void EnsurePinned(std::uint16_t** buffer, std::size_t* capacity,
+                    std::size_t count) {
+    if (count <= *capacity)
+      return;
+    if (*buffer != nullptr)
+      (void)hipHostFree(*buffer);
+    *buffer = nullptr;
+    *capacity = 0;
+    void* pointer = nullptr;
+    if (hipHostMalloc(&pointer, count * sizeof(std::uint16_t)) != hipSuccess ||
+        pointer == nullptr) {
+      throw std::runtime_error("NPU output staging allocation failed");
+    }
+    *buffer = static_cast<std::uint16_t*>(pointer);
+    *capacity = count;
   }
 
   void EnsureY(std::size_t count) {
@@ -109,6 +153,11 @@ std::unique_ptr<DenseNpu> DenseNpu::Create(std::string* error) {
                                 hipEventDisableTiming) != hipSuccess) {
       npu->impl_->decode_done = nullptr;
       throw std::runtime_error("NPU decode event creation failed");
+    }
+    if (hipStreamCreateWithFlags(&npu->impl_->copy_stream,
+                                 hipStreamNonBlocking) != hipSuccess) {
+      npu->impl_->copy_stream = nullptr;
+      throw std::runtime_error("NPU copy stream creation failed");
     }
     return npu;
   } catch (const std::exception& e) {
@@ -239,6 +288,80 @@ bool DenseNpu::RunBatch(const int* ids, float* const* ys,
     if (hipEventRecord(m.decode_done, nullptr) != hipSuccess)
       throw std::runtime_error("NPU output decode event record failed");
     m.decode_pending = true;
+    return true;
+  } catch (const std::exception& e) {
+    m.failed = true;
+    m.x_valid = false;
+    if (error != nullptr)
+      *error = e.what();
+    return false;
+  }
+}
+
+bool DenseNpu::RunSharedPair(int up_id, int down_id, const float* x,
+                             std::uint32_t tokens, std::uint32_t cols,
+                             std::uint32_t mid_rows, std::uint32_t out_rows,
+                             void* ready, const std::uint16_t** out_bf16,
+                             std::string* error) {
+  Impl& m = *impl_;
+  std::lock_guard lock(m.mutex);
+  if (m.failed) {
+    if (error != nullptr)
+      *error = "NPU path is unavailable";
+    return false;
+  }
+  try {
+    if (up_id < 0 || down_id < 0 || x == nullptr || tokens == 0 ||
+        cols == 0 || mid_rows == 0 || out_rows == 0 || out_bf16 == nullptr)
+      throw std::runtime_error("invalid NPU shared-expert product");
+    if (ready != nullptr &&
+        hipEventSynchronize(reinterpret_cast<hipEvent_t>(ready)) !=
+            hipSuccess)
+      throw std::runtime_error("NPU shared input wait failed");
+    m.EnsureX(std::size_t(tokens) * cols);
+    if (m.copy_stream == nullptr ||
+        hipMemcpyAsync(m.x_host, x, std::size_t(tokens) * cols * sizeof(float),
+                       hipMemcpyDeviceToHost, m.copy_stream) != hipSuccess ||
+        hipStreamSynchronize(m.copy_stream) != hipSuccess)
+      throw std::runtime_error("NPU shared activation copy failed");
+    const std::size_t mid_count = std::size_t(tokens) * mid_rows;
+    const std::size_t out_count = std::size_t(tokens) * out_rows;
+    m.EnsurePinned(&m.act_bf16, &m.act_capacity, mid_count);
+    m.EnsurePinned(&m.shared_bf16, &m.shared_capacity, out_count);
+    std::uint16_t* act = m.act_bf16;
+    std::uint16_t* down = m.shared_bf16;
+    gufo::npu::BfpGemm::Epilogue up_epilogue =
+        [act, mid_rows](int r0, int nrows, int n0, int w,
+                        const std::uint16_t* tile) {
+          for (int r = 0; r < nrows; ++r) {
+            const std::uint16_t* src =
+                tile + std::size_t(r) * 128;
+            std::uint16_t* dst =
+                act + std::size_t(r0 + r) * mid_rows + n0;
+            for (int j = 0; j < w; ++j) {
+              float v = Impl::Bf16ToF32(src[j]);
+              v = std::max(v, 0.0f);
+              v = 16.0f * std::tanh(v / 16.0f);
+              v *= v;
+              dst[j] = Impl::F32ToBf16(v);
+            }
+          }
+        };
+    gufo::npu::BfpGemm::Epilogue down_epilogue =
+        [down, out_rows](int r0, int nrows, int n0, int w,
+                         const std::uint16_t* tile) {
+          for (int r = 0; r < nrows; ++r)
+            std::memcpy(down + std::size_t(r0 + r) * out_rows + n0,
+                        tile + std::size_t(r) * 128,
+                        std::size_t(w) * sizeof(std::uint16_t));
+        };
+    gufo::npu::BfpGemm::Call up{up_id, m.x_host, static_cast<int>(tokens),
+                                nullptr, nullptr, &up_epilogue};
+    m.gemm.Run(std::span<const gufo::npu::BfpGemm::Call>(&up, 1));
+    gufo::npu::BfpGemm::Call dn{down_id, nullptr, static_cast<int>(tokens),
+                                nullptr, act, &down_epilogue};
+    m.gemm.Run(std::span<const gufo::npu::BfpGemm::Call>(&dn, 1));
+    *out_bf16 = down;
     return true;
   } catch (const std::exception& e) {
     m.failed = true;

@@ -912,13 +912,13 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
 
     if (l.is_gdp) {
       b.BindDense(base + "attention.wq.weight", &l.gdp_wq, kNGdpHeads * kNGdpD,
-                  kNEmbd, RowOrder{}, true);
+                  kNEmbd, RowOrder{}, false);
       b.BindDense(base + "attention.wk.weight", &l.gdp_wk,
                   kNGdpHeads * kNGdpR * kNGdpD, kNEmbd,
-                  RowOrder{24, 3, 128, true}, true);
+                  RowOrder{24, 3, 128, true}, false);
       b.BindDense(base + "attention.wv.weight", &l.gdp_wv,
                   kNGdpHeads * kNGdpR * kNGdpV, kNEmbd,
-                  RowOrder{24, 3, 64, true}, true);
+                  RowOrder{24, 3, 64, true}, false);
       b.BindDense(base + "attention.wo.weight", &l.gdp_wo, kNEmbd,
                   kNGdpHeads * kNGdpV);
       b.BindDense(base + "attention.wo_gate.weight", &l.gdp_wg,
@@ -991,9 +991,9 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
       b.BindVec(ffn_base + "routed_expert_norm.weight", &l.moe_routed_norm,
                 kNLatent);
       b.BindDense(ffn_base + "shared_experts.w1.weight", &l.moe_shared_up,
-                  kExpertFF, kNEmbd);
+                  kExpertFF, kNEmbd, RowOrder{}, true);
       b.BindDense(ffn_base + "shared_experts.w2.weight", &l.moe_shared_down,
-                  kNEmbd, kExpertFF);
+                  kNEmbd, kExpertFF, RowOrder{}, true);
       b.BindExperts(ffn_base, &l);
     }
   }

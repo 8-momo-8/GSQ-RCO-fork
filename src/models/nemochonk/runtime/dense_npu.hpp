@@ -48,6 +48,18 @@ public:
                               const float* x, std::uint32_t tokens,
                               std::uint32_t cols, std::string* error);
 
+  /// Runs the shared-expert pair on the NPU: up projection, the squared-ReLU
+  /// clamp activation in the output epilogue, then the down projection.
+  /// `ready` is a hip event recorded after the device stream produced `x`.
+  /// The down result stays in pinned host BF16 memory until the next call;
+  /// the caller reads it back with `out_bf16` after RunSharedPair returns.
+  [[nodiscard]] bool RunSharedPair(int up_id, int down_id, const float* x,
+                                   std::uint32_t tokens, std::uint32_t cols,
+                                   std::uint32_t mid_rows,
+                                   std::uint32_t out_rows, void* ready,
+                                   const std::uint16_t** out_bf16,
+                                   std::string* error);
+
   /// Runs a first product on the already uploaded weights, paying the NPU
   /// program's lazy first-dispatch cost at model load time.
   [[nodiscard]] bool Warmup(std::string* error);
