@@ -784,13 +784,30 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
             return false;
           }
           prof_end(9, t_up);
-        } else if (!LaunchGgufExperts(
-                       l.experts_up_type, l.experts_up, l.experts_up_bytes,
-                       ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
-                       ws.latent + (std::size_t)t0 * kNLatent, kNLatent,
-                       kNTopExperts, ws.moe_up, kExpertFF, kNLatent, "moe up",
-                       error)) {
-          return false;
+        } else if (cn <= 16) {
+          if (!LaunchGgufExperts(
+                  l.experts_up_type, l.experts_up, l.experts_up_bytes,
+                  ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
+                  ws.latent + (std::size_t)t0 * kNLatent, kNLatent,
+                  kNTopExperts, ws.moe_up, kExpertFF, kNLatent, "moe up",
+                  error))
+            return false;
+        } else {
+          if (!CheckKernel(nemo_moe_prep_routes(
+                               ws.route_ids + (std::size_t)t0 * kNTopExperts,
+                               slots, kNExperts, ws.moe_offsets, ws.moe_sorted,
+                               ws.moe_active, ws.moe_active_count),
+                           "moe prep routes", error) ||
+              !CheckKernel(nemo_gguf_experts_grouped(
+                               l.experts_up_type, l.experts_up,
+                               l.experts_up_bytes, ws.moe_offsets,
+                               ws.moe_sorted, ws.moe_active,
+                               ws.moe_active_count, slots,
+                               ws.latent + (std::size_t)t0 * kNLatent,
+                               kNLatent, kNTopExperts, ws.moe_up, kExpertFF,
+                               kNLatent),
+                           "moe up grouped", error))
+            return false;
         }
         auto t_act = prof_begin();
         if (!CheckKernel(
@@ -822,13 +839,23 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
             return false;
           }
           prof_end(11, t_down);
-        } else if (!LaunchGgufExperts(
-                       l.experts_down_type, l.experts_down,
-                       l.experts_down_bytes,
-                       ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
-                       ws.moe_up, kExpertFF, 1, ws.moe_down, kNLatent, kExpertFF,
-                       "moe down", error)) {
-          return false;
+        } else if (cn <= 16) {
+          if (!LaunchGgufExperts(
+                  l.experts_down_type, l.experts_down,
+                  l.experts_down_bytes,
+                  ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
+                  ws.moe_up, kExpertFF, 1, ws.moe_down, kNLatent, kExpertFF,
+                  "moe down", error))
+            return false;
+        } else {
+          if (!CheckKernel(nemo_gguf_experts_grouped(
+                               l.experts_down_type, l.experts_down,
+                               l.experts_down_bytes, ws.moe_offsets,
+                               ws.moe_sorted, ws.moe_active,
+                               ws.moe_active_count, slots, ws.moe_up,
+                               kExpertFF, 1, ws.moe_down, kNLatent, kExpertFF),
+                           "moe down grouped", error))
+            return false;
         }
         auto t_reduce = prof_begin();
         if (!CheckKernel(nemo_moe_reduce(
