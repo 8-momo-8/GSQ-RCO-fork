@@ -4790,6 +4790,300 @@ __global__ __launch_bounds__(256) void gguf_experts_wmma_kernel(
   }
 }
 
+__device__ __forceinline__ uint32_t mxfp4_f16_code_bits(uint32_t c) {
+  const uint32_t m = c & 7u;
+  const uint32_t mag = m ? (((14u + ((m + 2u) >> 1)) << 10) |
+                            ((m >= 3u && (m & 1u)) ? 0x200u : 0u))
+                         : 0u;
+  return ((c & 8u) << 12) | mag;
+}
+
+__global__ void mxfp4_gemv_experts_native_f16_kernel(
+    const uint8_t* packed, const uint8_t* scales, uint64_t packed_expert_bytes,
+    uint64_t scale_expert_bytes, const int32_t* ids, uint32_t slots,
+    const float* x, uint32_t x_slot, uint32_t slots_per_x, float* y, uint32_t m,
+    uint32_t k) {
+  __shared__ float2 pair_tbl[256];
+  for (uint32_t i = threadIdx.x; i < 256; i += blockDim.x) {
+    const uint32_t byte = i;
+    const uint32_t a = mxfp4_f16_code_bits(byte & 15u);
+    const uint32_t b = mxfp4_f16_code_bits(byte >> 4);
+    const uint16_t ah = static_cast<uint16_t>(a);
+    const uint16_t bh = static_cast<uint16_t>(b);
+    pair_tbl[i] = make_float2(f16_to_f32(ah), f16_to_f32(bh));
+  }
+  __syncthreads();
+  if (blockIdx.y >= slots)
+    return;
+  const uint32_t warp = threadIdx.x / warpSize;
+  const uint32_t lane = threadIdx.x % warpSize;
+  constexpr uint32_t kRowsPerWarp = 4;
+  const uint32_t row_base =
+      (blockIdx.x * (blockDim.x / warpSize) + warp) * kRowsPerWarp;
+  if (row_base >= m)
+    return;
+  const uint32_t slot = blockIdx.y;
+  const int32_t expert = ids[slot];
+  if (expert < 0)
+    return;
+  const uint32_t row_count = min(kRowsPerWarp, m - row_base);
+  const uint32_t per_x = slots_per_x ? slots_per_x : 1u;
+  const float* x_row = x + (uint64_t)(slot / per_x) * x_slot;
+  const uint32_t blocks = k / 32;
+  const uint32_t row_packed_bytes = k / 2;
+  const uint8_t* packed_expert =
+      packed + (uint64_t)expert * packed_expert_bytes;
+  const uint8_t* scales_expert = scales + (uint64_t)expert * scale_expert_bytes;
+  const uint8_t* wp[kRowsPerWarp];
+  const uint8_t* sp[kRowsPerWarp];
+  float acc[kRowsPerWarp] = {};
+#pragma unroll
+  for (uint32_t r = 0; r < kRowsPerWarp; r++) {
+    if (r < row_count) {
+      wp[r] = packed_expert + (uint64_t)(row_base + r) * row_packed_bytes;
+      sp[r] = scales_expert + (uint64_t)(row_base + r) * blocks;
+    }
+  }
+  for (uint32_t b = lane; b < blocks; b += warpSize) {
+    const float* xb = x_row + (uint64_t)b * 32;
+    float xv[32];
+#pragma unroll
+    for (int j = 0; j < 32; j++)
+      xv[j] = xb[j];
+#pragma unroll
+    for (uint32_t r = 0; r < kRowsPerWarp; r++) {
+      if (r >= row_count)
+        continue;
+      const uint8_t* qs = wp[r] + (uint64_t)b * 16;
+      const float scale = mxfp4_scale(sp[r][b]);
+      float sum = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 16; j++) {
+        const float2 wv = pair_tbl[qs[j]];
+        sum = __fmaf_rn(wv.x, xv[2 * j], sum);
+        sum = __fmaf_rn(wv.y, xv[2 * j + 1], sum);
+      }
+      acc[r] = __fmaf_rn(scale, sum, acc[r]);
+    }
+  }
+#pragma unroll
+  for (uint32_t r = 0; r < kRowsPerWarp; r++) {
+    if (r >= row_count)
+      continue;
+    acc[r] = warp_sum(acc[r]);
+    if (lane == 0)
+      y[(uint64_t)slot * m + row_base + r] = acc[r];
+  }
+}
+
+template<int kTokFrags>
+__global__ __launch_bounds__(256) void mxfp4_experts_wmma_f16_kernel(
+    const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
+    uint64_t packed_expert_bytes, uint64_t scale_expert_bytes,
+    const int32_t* __restrict__ offsets,
+    const int32_t* __restrict__ sorted_slots,
+    const int32_t* __restrict__ active_experts,
+    const uint32_t* __restrict__ active_count, const float* __restrict__ x,
+    uint32_t x_slot, uint32_t x_div, float* __restrict__ y, uint32_t m,
+    uint32_t k) {
+  constexpr uint32_t kTokens = 16 * kTokFrags;
+  constexpr uint32_t kPitch = 72;
+  constexpr uint32_t kRows = 128;
+  __shared__ __attribute__((aligned(16))) uint16_t w_sh[kRows * kPitch];
+  __shared__ __attribute__((aligned(16))) uint16_t x_sh[2][kTokens * kPitch];
+  __shared__ uint32_t pair_tbl[256];
+  __shared__ uint8_t scale_sh[kRows * 16];
+  const uint32_t tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+  if (tid < 256) {
+    const uint32_t byte = tid;
+    const uint32_t bh0 = mxfp4_f16_code_bits(byte & 15u);
+    const uint32_t bh1 = mxfp4_f16_code_bits(byte >> 4);
+    pair_tbl[tid] = bh0 | (bh1 << 16);
+  }
+  __syncthreads();
+  if (blockIdx.y >= *active_count)
+    return;
+  const int32_t expert = active_experts[blockIdx.y];
+  const int32_t begin = offsets[expert];
+  const int32_t end = offsets[expert + 1];
+  if (begin >= end)
+    return;
+  const uint32_t count = (uint32_t)(end - begin);
+  const uint32_t rows0 = blockIdx.x * kRows;
+  const uint32_t blocks = k / 32;
+  const uint64_t row_scale_bytes = blocks;
+  const uint8_t* packed_expert =
+      packed + (uint64_t)expert * packed_expert_bytes;
+  const uint8_t* scales_expert = scales + (uint64_t)expert * scale_expert_bytes;
+  const uint32_t r = tid >> 1, half = tid & 1;
+  const uint8_t* rp_c = packed_expert + (uint64_t)(rows0 + r) * (k / 2);
+  const uint32_t wr = wave * 16;
+  for (uint32_t tbase = 0; tbase < count; tbase += kTokens) {
+    const uint32_t tcount = min(kTokens, count - tbase);
+    const uint32_t frags = (tcount + 15) / 16;
+    f16_acc acc[kTokFrags];
+#pragma unroll
+    for (uint32_t f = 0; f < kTokFrags; f++)
+      acc[f] = f16_acc{};
+    uint32_t x_ptrs[kTokFrags], x_offs[kTokFrags];
+    bool x_valid[kTokFrags];
+#pragma unroll
+    for (uint32_t p = 0; p < kTokFrags; p++) {
+      const uint32_t tt = tid / 16 + p * 16;
+      const uint32_t cc = (tid % 16) * 4;
+      x_valid[p] = tt < tcount;
+      x_offs[p] = tt * kPitch + cc;
+      uint32_t src = 0;
+      if (x_valid[p])
+        src = (uint32_t)sorted_slots[begin + tbase + tt] / x_div;
+      x_ptrs[p] = src;
+    }
+    for (uint32_t kb_base = 0; kb_base < k; kb_base += 512) {
+      const uint32_t base_block = kb_base >> 5;
+      const uint32_t chunk_blocks = min(16u, blocks - base_block);
+      for (uint32_t q = tid; q < kRows * 2; q += 256) {
+        const uint32_t lr = q >> 1;
+        const uint32_t hc = (q & 1) * 8;
+        if (hc + 8 <= chunk_blocks) {
+          const uint2 val = *reinterpret_cast<const uint2*>(
+              scales_expert + (uint64_t)(rows0 + lr) * row_scale_bytes +
+              base_block + hc);
+          *reinterpret_cast<uint2*>(&scale_sh[lr * 16 + hc]) = val;
+        } else {
+          uint8_t* dst = &scale_sh[lr * 16 + hc];
+          for (uint32_t j = 0; j < 8; j++)
+            dst[j] =
+                hc + j < chunk_blocks
+                    ? scales_expert[(uint64_t)(rows0 + lr) * row_scale_bytes +
+                                    base_block + hc + j]
+                    : 0;
+        }
+      }
+      __syncthreads();
+      for (uint32_t kb = kb_base; kb < kb_base + chunk_blocks * 32; kb += 64) {
+        const uint32_t block = (kb >> 5) + half;
+        const float sf = mxfp4_scale(scale_sh[r * 16 + (block - base_block)]);
+        const uint16_t sh = f32_to_f16_bits(sf);
+        const f16_t scale_h = __builtin_bit_cast(f16_t, sh);
+        const uint32_t scale_h2 = (uint32_t)sh | ((uint32_t)sh << 16);
+        const uint8_t* cp = rp_c + (uint64_t)(kb >> 1) + half * 16;
+        uint32_t outw[16];
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+          const uint32_t vbits = pair_tbl[cp[i]];
+          f16_t __attribute__((ext_vector_type(2))) v = __builtin_bit_cast(
+              f16_t __attribute__((ext_vector_type(2))), vbits);
+          const f16_t __attribute__((ext_vector_type(2))) s =
+              __builtin_bit_cast(f16_t __attribute__((ext_vector_type(2))),
+                                 scale_h2);
+          v = v * s;
+          outw[i] = __builtin_bit_cast(uint32_t, v);
+        }
+        (void)scale_h;
+        uint16_t* wdst = &w_sh[r * kPitch + half * 32];
+        uint4* dst = reinterpret_cast<uint4*>(wdst);
+        dst[0] = make_uint4(outw[0], outw[1], outw[2], outw[3]);
+        dst[1] = make_uint4(outw[4], outw[5], outw[6], outw[7]);
+        dst[2] = make_uint4(outw[8], outw[9], outw[10], outw[11]);
+        dst[3] = make_uint4(outw[12], outw[13], outw[14], outw[15]);
+#pragma unroll
+        for (uint32_t p = 0; p < kTokFrags; p++) {
+          float4 v = make_float4(0, 0, 0, 0);
+          if (x_valid[p])
+            v = *reinterpret_cast<const float4*>(
+                x + (uint64_t)x_ptrs[p] * x_slot + kb + (tid % 16) * 4);
+          const float in[4] = {v.x, v.y, v.z, v.w};
+          uint16_t hi[4], mid[4];
+#pragma unroll
+          for (int e = 0; e < 4; e++) {
+            hi[e] = f32_to_f16_bits(in[e]);
+            mid[e] = f32_to_f16_bits(in[e] - f16_to_f32(hi[e]));
+          }
+          *reinterpret_cast<uint2*>(&x_sh[0][x_offs[p]]) =
+              make_uint2(hi[0] | hi[1] << 16, hi[2] | hi[3] << 16);
+          *reinterpret_cast<uint2*>(&x_sh[1][x_offs[p]]) =
+              make_uint2(mid[0] | mid[1] << 16, mid[2] | mid[3] << 16);
+        }
+        __syncthreads();
+        f16_acc c[kTokFrags];
+#pragma unroll
+        for (uint32_t f = 0; f < kTokFrags; f++)
+          c[f] = f16_acc{};
+#pragma unroll
+        for (uint32_t kk = 0; kk < 64; kk += 16) {
+          const f16x16 a = f16_fragment(w_sh + wr * kPitch + kk, kPitch, lane);
+#pragma unroll
+          for (int part = 1; part >= 0; part--) {
+            for (uint32_t f = 0; f < frags; f++) {
+              const f16x16 b = f16_fragment(x_sh[part] + (f * 16) * kPitch + kk,
+                                            kPitch, lane);
+              c[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c[f]);
+            }
+          }
+        }
+#pragma unroll
+        for (uint32_t f = 0; f < kTokFrags; f++)
+#pragma unroll
+          for (int e = 0; e < 8; e++)
+            acc[f][e] += c[f][e];
+        __syncthreads();
+      }
+    }
+    const uint32_t lane_tok = lane % 16;
+    const uint32_t col_row = wr + lane / 16;
+    for (uint32_t f = 0; f < frags; f++) {
+      const uint32_t tt = f * 16 + lane_tok;
+      if (tt >= tcount)
+        continue;
+      const int32_t slot = sorted_slots[begin + tbase + tt];
+#pragma unroll
+      for (int e = 0; e < 8; e++) {
+        const uint32_t row = rows0 + col_row + 2 * e;
+        y[(uint64_t)slot * m + row] = acc[f][e];
+      }
+    }
+  }
+}
+
+extern "C" int nemo_mxfp4_gemv_experts_native_f16(
+    const uint8_t* packed, const uint8_t* scales, uint64_t packed_expert_bytes,
+    uint64_t scale_expert_bytes, const int32_t* ids, uint32_t slots,
+    const float* x, uint32_t x_slot, uint32_t slots_per_x, float* y, uint32_t m,
+    uint32_t k) {
+  if (slots == 0 || m == 0 || k == 0)
+    return 0;
+  if (packed == nullptr || scales == nullptr || k % 32 != 0)
+    return 1;
+  const uint32_t rows_per_block = (kThreads / 32) * 4;
+  const dim3 grid((m + rows_per_block - 1) / rows_per_block, slots);
+  mxfp4_gemv_experts_native_f16_kernel<<<grid, kThreads>>>(
+      packed, scales, packed_expert_bytes, scale_expert_bytes, ids, slots, x,
+      x_slot, slots_per_x, y, m, k);
+  return launch_ok("mxfp4 experts native f16 gemv");
+}
+
+extern "C" int nemo_mxfp4_experts_wmma_f16(
+    const uint8_t* packed, const uint8_t* scales, uint64_t packed_expert_bytes,
+    uint64_t scale_expert_bytes, const int32_t* offsets,
+    const int32_t* sorted_slots, const int32_t* active_experts,
+    const uint32_t* active_count, uint32_t slots, const float* x,
+    uint32_t x_slot, uint32_t x_div, float* y, uint32_t m, uint32_t k) {
+  if (slots == 0 || m == 0 || k == 0 || x_div == 0)
+    return 0;
+  if (packed == nullptr || scales == nullptr || k % 64 != 0 || m % 128 != 0)
+    return 1;
+  const dim3 grid(m / 128, std::min<uint32_t>(slots, 512u));
+  if (slots <= 8192)
+    mxfp4_experts_wmma_f16_kernel<1><<<grid, 256>>>(
+        packed, scales, packed_expert_bytes, scale_expert_bytes, offsets,
+        sorted_slots, active_experts, active_count, x, x_slot, x_div, y, m, k);
+  else
+    mxfp4_experts_wmma_f16_kernel<2><<<grid, 256>>>(
+        packed, scales, packed_expert_bytes, scale_expert_bytes, offsets,
+        sorted_slots, active_experts, active_count, x, x_slot, x_div, y, m, k);
+  return launch_ok("mxfp4 experts native f16 wmma");
+}
+
 extern "C" int nemo_gguf_experts_wmma(
     int type, const uint8_t* w, uint64_t expert_bytes,
     const int32_t* offsets, const int32_t* sorted_slots,
@@ -6379,6 +6673,122 @@ extern "C" int nemo_matmul_q8_0_gguf(const uint8_t* w, const float* x,
   return launch_ok("q8 gguf matmul");
 }
 
+template<int kBits, int kTT>
+__global__ __launch_bounds__(256) void lowbit_gemv_tokens_kernel(
+    const uint8_t* __restrict__ qs, const uint16_t* __restrict__ d,
+    const float* __restrict__ x, float* __restrict__ y, uint32_t rows,
+    uint32_t k, uint32_t n) {
+  const uint32_t warp = threadIdx.x / warpSize;
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t row0 = (blockIdx.x * (blockDim.x / warpSize) + warp) * 2;
+  if (row0 >= rows)
+    return;
+  const uint32_t t0 = blockIdx.y * kTT;
+  const uint32_t tn = min(static_cast<uint32_t>(kTT), n - t0);
+  const uint32_t kb = k / 32;
+  constexpr int kBlockBytes = kBits * 4;
+  constexpr int kWords = kBlockBytes / 4;
+  constexpr uint32_t kMask = (1u << kBits) - 1u;
+  constexpr int kBias = 1 << (kBits - 1);
+  float acc[2][kTT] = {};
+  for (uint32_t b = lane; b < kb; b += warpSize) {
+    uint32_t w[2][kWords + 2] = {};
+    float sc[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const uint32_t row = min(row0 + r, rows - 1);
+      const uint8_t* src =
+          qs + (static_cast<uint64_t>(row) * kb + b) * kBlockBytes;
+#pragma unroll
+      for (int i = 0; i < kWords; ++i)
+        __builtin_memcpy(&w[r][i], src + i * 4, 4);
+      sc[r] = f16_to_f32(d[static_cast<uint64_t>(row) * kb + b]);
+    }
+#pragma unroll
+    for (uint32_t t = 0; t < kTT; ++t) {
+      if (t >= tn)
+        continue;
+      const float* xp = x + (static_cast<uint64_t>(t0 + t) * k + b * 32);
+      float xv[32];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float4 v = *reinterpret_cast<const float4*>(xp + 4 * i);
+        xv[4 * i] = v.x;
+        xv[4 * i + 1] = v.y;
+        xv[4 * i + 2] = v.z;
+        xv[4 * i + 3] = v.w;
+      }
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+          constexpr int bit_const = 0;
+          (void)bit_const;
+          const uint32_t bit = static_cast<uint32_t>(j * kBits);
+          const uint32_t idx = bit >> 5;
+          const uint32_t off = bit & 31u;
+          const uint64_t v = static_cast<uint64_t>(w[r][idx]) |
+                             (static_cast<uint64_t>(w[r][idx + 1]) << 32);
+          const int code = static_cast<int>((v >> off) & kMask);
+          s = __fmaf_rn(static_cast<float>(code - kBias), xv[j], s);
+        }
+        acc[r][t] = __fmaf_rn(sc[r], s, acc[r][t]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    if (row0 + r >= rows)
+      continue;
+#pragma unroll
+    for (uint32_t t = 0; t < kTT; ++t) {
+      if (t >= tn)
+        continue;
+      const float v = warp_sum(acc[r][t]);
+      if (lane == 0)
+        y[static_cast<uint64_t>(t0 + t) * rows + row0 + r] = v;
+    }
+  }
+}
+
+template<int kBits>
+int launch_lowbit_gemv(const uint8_t* qs, const uint16_t* d, const float* x,
+                       float* y, uint32_t rows, uint32_t k, uint32_t n,
+                       void* stream) {
+  if (rows == 0 || k == 0 || n == 0)
+    return 0;
+  if (k % 32 != 0)
+    return 1;
+  auto* s = reinterpret_cast<hipStream_t>(stream);
+  const uint32_t grid = (rows + 15) / 16;
+  if (n == 1)
+    lowbit_gemv_tokens_kernel<kBits, 1>
+        <<<dim3(grid, 1), 256, 0, s>>>(qs, d, x, y, rows, k, n);
+  else if (n <= 4)
+    lowbit_gemv_tokens_kernel<kBits, 4>
+        <<<dim3(grid, 1), 256, 0, s>>>(qs, d, x, y, rows, k, n);
+  else if (n <= 8)
+    lowbit_gemv_tokens_kernel<kBits, 8>
+        <<<dim3(grid, 1), 256, 0, s>>>(qs, d, x, y, rows, k, n);
+  else
+    return 1;
+  return launch_ok("lowbit gemv tokens");
+}
+
+extern "C" int nemo_q5s_gemv_tokens_stream(const uint8_t* qs, const uint16_t* d,
+                                           const float* x, float* y,
+                                           uint32_t rows, uint32_t k,
+                                           uint32_t n, void* stream) {
+  return launch_lowbit_gemv<5>(qs, d, x, y, rows, k, n, stream);
+}
+extern "C" int nemo_q6s_gemv_tokens_stream(const uint8_t* qs, const uint16_t* d,
+                                           const float* x, float* y,
+                                           uint32_t rows, uint32_t k,
+                                           uint32_t n, void* stream) {
+  return launch_lowbit_gemv<6>(qs, d, x, y, rows, k, n, stream);
+}
+
 __global__ void q6_k_to_q4_kernel(const uint8_t* __restrict__ w,
                                   uint8_t* __restrict__ qs,
                                   uint16_t* __restrict__ d, uint32_t rows,
@@ -7106,6 +7516,91 @@ extern "C" int nemo_route(const float* logits, const float* bias, int32_t* ids,
   route_kernel<<<(n + per_block - 1) / per_block, threads>>>(
       logits, bias, ids, weights, n, n_experts, k, route_scale, norm_w);
   return launch_ok("route");
+}
+
+__global__ void mxfp4_gemv_experts_f16_kernel(
+    const uint8_t* w, uint64_t expert_bytes, const int32_t* ids, uint32_t slots,
+    const float* x, uint32_t x_slot, uint32_t slots_per_x, float* y,
+    uint32_t m, uint32_t k) {
+  __shared__ float2 table[256];
+  for (uint32_t i = threadIdx.x; i < 256; i += blockDim.x) {
+    const uint32_t byte = i;
+    const uint32_t lo = byte & 15u;
+    const uint32_t hi = byte >> 4;
+    table[i] = make_float2(mxfp4_e2m1(lo), mxfp4_e2m1(hi));
+  }
+  __syncthreads();
+  if (blockIdx.y >= slots)
+    return;
+  const uint32_t warp = threadIdx.x / warpSize;
+  const uint32_t lane = threadIdx.x % warpSize;
+  constexpr uint32_t kRowsPerWarp = 4;
+  const uint32_t row_base =
+      (blockIdx.x * (blockDim.x / warpSize) + warp) * kRowsPerWarp;
+  if (row_base >= m)
+    return;
+  const uint32_t slot = blockIdx.y;
+  const int32_t expert = ids[slot];
+  if (expert < 0)
+    return;
+  const uint32_t row_count = min(kRowsPerWarp, m - row_base);
+  const uint32_t per_x = slots_per_x ? slots_per_x : 1u;
+  const float* x_row = x + (uint64_t)(slot / per_x) * x_slot;
+  const uint32_t blocks = k / 32;
+  const uint32_t row_bytes = blocks * 17;
+  const uint8_t* expert_base = w + (uint64_t)expert * expert_bytes;
+  const uint8_t* wp[kRowsPerWarp];
+  float acc[kRowsPerWarp] = {};
+#pragma unroll
+  for (uint32_t r = 0; r < kRowsPerWarp; r++)
+    if (r < row_count)
+      wp[r] = expert_base + (uint64_t)(row_base + r) * row_bytes;
+  for (uint32_t b = lane; b < blocks; b += warpSize) {
+    const float* xb = x_row + (uint64_t)b * 32;
+    float xv[32];
+#pragma unroll
+    for (int j = 0; j < 32; j++)
+      xv[j] = xb[j];
+#pragma unroll
+    for (uint32_t r = 0; r < kRowsPerWarp; r++) {
+      if (r >= row_count)
+        continue;
+      const uint8_t* blk = wp[r] + (uint64_t)b * 17;
+      const float scale = mxfp4_scale(blk[0]);
+      const uint8_t* qs = blk + 1;
+      float sum = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 16; j++) {
+        const float2 wv = table[qs[j]];
+        sum = __fmaf_rn(wv.x, xv[j], sum);
+        sum = __fmaf_rn(wv.y, xv[j + 16], sum);
+      }
+      acc[r] = __fmaf_rn(scale, sum, acc[r]);
+    }
+  }
+#pragma unroll
+  for (uint32_t r = 0; r < kRowsPerWarp; r++) {
+    if (r >= row_count)
+      continue;
+    acc[r] = warp_sum(acc[r]);
+    if (lane == 0)
+      y[(uint64_t)slot * m + row_base + r] = acc[r];
+  }
+}
+
+extern "C" int nemo_mxfp4_gemv_experts_f16(
+    const uint8_t* w, uint64_t expert_bytes, const int32_t* ids, uint32_t slots,
+    const float* x, uint32_t x_slot, uint32_t slots_per_x, float* y,
+    uint32_t m, uint32_t k) {
+  if (slots == 0 || m == 0 || k == 0)
+    return 0;
+  if (w == nullptr || k % 32 != 0)
+    return 1;
+  const uint32_t rows_per_block = (kThreads / 32) * 4;
+  const dim3 grid((m + rows_per_block - 1) / rows_per_block, slots);
+  mxfp4_gemv_experts_f16_kernel<<<grid, kThreads>>>(
+      w, expert_bytes, ids, slots, x, x_slot, slots_per_x, y, m, k);
+  return launch_ok("mxfp4 experts f16 gemv");
 }
 
 extern "C" int nemo_mxfp4_gemv_experts(const uint8_t* w, uint64_t expert_bytes,

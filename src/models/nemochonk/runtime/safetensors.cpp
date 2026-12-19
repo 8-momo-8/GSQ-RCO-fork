@@ -44,6 +44,42 @@ float Bf16ToF32(std::uint16_t bits) {
   return v;
 }
 
+std::uint16_t F32ToF16Bits(float value) {
+  std::uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const std::uint32_t sign = (bits >> 16) & 0x8000u;
+  std::int32_t exp = static_cast<std::int32_t>((bits >> 23) & 0xffu) - 127 + 15;
+  std::uint32_t mant = bits & 0x7fffffu;
+  if (exp <= 0) {
+    if (exp < -10)
+      return static_cast<std::uint16_t>(sign);
+    mant |= 0x800000u;
+    const std::uint32_t shift = static_cast<std::uint32_t>(14 - exp);
+    const std::uint32_t half_mant = mant >> shift;
+    const std::uint32_t rem = mant & ((1u << shift) - 1u);
+    const std::uint32_t halfway = 1u << (shift - 1u);
+    std::uint32_t rounded = half_mant;
+    if (rem > halfway || (rem == halfway && (half_mant & 1u)))
+      ++rounded;
+    return static_cast<std::uint16_t>(sign | rounded);
+  }
+  if (exp >= 31)
+    return static_cast<std::uint16_t>(sign | 0x7c00u);
+  const std::uint32_t rem = mant & 0x1fffu;
+  std::uint32_t half_mant = mant >> 13;
+  if (rem > 0x1000u || (rem == 0x1000u && (half_mant & 1u))) {
+    ++half_mant;
+    if (half_mant == 0x400u) {
+      half_mant = 0;
+      ++exp;
+      if (exp >= 31)
+        return static_cast<std::uint16_t>(sign | 0x7c00u);
+    }
+  }
+  return static_cast<std::uint16_t>(
+      sign | (static_cast<std::uint32_t>(exp) << 10) | half_mant);
+}
+
 float F16ToF32(std::uint16_t bits) {
   const std::uint32_t sign = static_cast<std::uint32_t>(bits & 0x8000u) << 16;
   const std::uint32_t exp = (bits >> 10) & 0x1fu;
@@ -132,6 +168,37 @@ void QuantizeQ8Row(const std::uint8_t* source_bf16, std::uint32_t cols,
   }
 }
 
+void QuantizeQ8PackedRow(const std::uint8_t* source_bf16, std::uint32_t cols,
+                         std::uint32_t ldq, std::uint8_t* codes,
+                         std::uint16_t* scales) {
+  const std::uint32_t blocks = cols / kQ8BlockValues;
+  for (std::uint32_t b = 0; b < blocks; ++b) {
+    const std::uint8_t* source = source_bf16 + (std::size_t)b * 64;
+    float values[32];
+    float amax = 0.0f;
+    for (std::uint32_t i = 0; i < 32; ++i) {
+      std::uint16_t bits;
+      std::memcpy(&bits, source + i * 2, sizeof(bits));
+      const float v = Bf16ToF32(bits);
+      values[i] = v;
+      amax = std::max(amax, std::fabs(v));
+    }
+    const float raw_scale = amax / 127.0f;
+    const std::uint16_t scale_bits = F32ToF16Bits(raw_scale);
+    const float scale = F16ToF32(scale_bits);
+    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+    scales[b] = scale_bits;
+    std::int8_t* dst = reinterpret_cast<std::int8_t*>(codes) + b * 32;
+    for (std::uint32_t i = 0; i < 32; ++i) {
+      int q = static_cast<int>(std::lrintf(values[i] * inv));
+      q = std::clamp(q, -127, 127);
+      dst[i] = static_cast<std::int8_t>(q);
+    }
+  }
+  if (ldq > cols)
+    std::memset(codes + cols, 0, ldq - cols);
+}
+
 struct RawUpload {
   const void* source{nullptr};
   std::size_t bytes{0};
@@ -204,6 +271,11 @@ bool ParsePattern(const std::string& pattern, std::vector<BlockInfo>* blocks,
 struct Builder {
   const SourceIndex& source;
   bool dense_q8{true};
+  bool lowbit_dense{false};
+  bool custom_mx4i{false};
+  std::vector<std::string> lowbit_skip;
+  int lowbit_bits{4};
+  std::vector<std::pair<std::string, int>> lowbit_bits_map;
   std::string* error{nullptr};
   DenseNpu* npu{nullptr};
   bool ok{true};
@@ -389,10 +461,169 @@ struct Builder {
       out->npu_id = id;
     }
     if (dense_q8 && cols % 128 == 0) {
+      if (name != "tok_embeddings.weight" && cols % 32 == 0) {
+        const std::uint32_t blocks = cols / kQ8BlockValues;
+        const std::uint32_t ldq = (cols % 1024 == 0) ? cols + 256 : cols;
+        const std::size_t qs_bytes = (std::size_t)rows * ldq;
+        const std::size_t d_bytes = (std::size_t)rows * blocks * 2;
+        ConvertedUpload item;
+        item.bytes.resize(qs_bytes + d_bytes);
+        auto* dst_qs = item.bytes.data();
+        auto* dst_d =
+            reinterpret_cast<std::uint16_t*>(item.bytes.data() + qs_bytes);
+#pragma omp parallel for schedule(static)
+        for (std::uint32_t r = 0; r < rows; ++r) {
+          const std::uint32_t src_row = order.SourceRow(r);
+          QuantizeQ8PackedRow(tensor->data + (std::uint64_t)src_row * cols * 2,
+                              cols, ldq, dst_qs + (std::size_t)r * ldq,
+                              dst_d + (std::size_t)r * blocks);
+        }
+        item.offset = Reserve(item.bytes.size());
+        const std::size_t offset = item.offset;
+        converted.push_back(std::move(item));
+        out->format = DenseFormat::kQ8_0Gguf;
+        out->q8_ldq = ldq;
+        out->q8_raw = nullptr;
+        std::size_t q4_offset = 0;
+        std::size_t q4_qs_bytes = 0;
+        bool do_lowbit = lowbit_dense;
+        int bits = lowbit_bits;
+        for (const auto& [pattern, value] : lowbit_bits_map)
+          if (name.find(pattern) != std::string::npos)
+            bits = value;
+        for (const auto& pattern : lowbit_skip)
+          if (name.find(pattern) != std::string::npos)
+            do_lowbit = false;
+        if (do_lowbit && (bits == 4 || bits == 5 || bits == 6)) {
+          const std::uint32_t block_bytes =
+              static_cast<std::uint32_t>(bits * 4);
+          const std::uint32_t levels = (1u << (bits - 1)) - 1u;
+          const std::uint32_t bias = 1u << (bits - 1);
+          q4_qs_bytes = (std::size_t)rows * blocks * block_bytes;
+          const std::size_t q4_d_bytes = (std::size_t)rows * blocks * 2;
+          ConvertedUpload q4;
+          q4.bytes.resize(q4_qs_bytes + q4_d_bytes);
+          auto* dst_qs4 = q4.bytes.data();
+          auto* dst_d4 =
+              reinterpret_cast<std::uint16_t*>(q4.bytes.data() + q4_qs_bytes);
+#pragma omp parallel for schedule(static)
+          for (std::uint32_t r = 0; r < rows; ++r) {
+            const std::uint32_t src_row = order.SourceRow(r);
+            const std::uint8_t* srow =
+                tensor->data + (std::uint64_t)src_row * cols * 2;
+            std::uint8_t* q4row =
+                dst_qs4 + (std::size_t)r * blocks * block_bytes;
+            std::uint16_t* d4row = dst_d4 + (std::size_t)r * blocks;
+            for (std::uint32_t b = 0; b < blocks; ++b) {
+              const std::uint8_t* blk = srow + (std::size_t)b * 64;
+              float values[32];
+              float max_abs = 0.0f;
+              for (int j = 0; j < 32; ++j) {
+                std::uint16_t bb;
+                std::memcpy(&bb, blk + j * 2, sizeof(bb));
+                const float v = Bf16ToF32(bb);
+                values[j] = v;
+                max_abs = std::max(max_abs, std::fabs(v));
+              }
+              const int max_code = static_cast<int>(levels);
+              std::uint8_t* outblk =
+                  q4row + static_cast<std::size_t>(b) * block_bytes;
+              if (bits == 6 || max_abs == 0.0f) {
+                const float step = max_abs > 0.0f
+                                       ? max_abs / static_cast<float>(levels)
+                                       : 0.0f;
+                const std::uint16_t step_bits = F32ToF16Bits(step);
+                const float sh = F16ToF32(step_bits);
+                const float inv = sh > 0.0f ? 1.0f / sh : 0.0f;
+                std::memset(outblk, 0, block_bytes);
+                for (int j = 0; j < 32; ++j) {
+                  int code = static_cast<int>(std::lrintf(values[j] * inv));
+                  code = std::max(-max_code, std::min(max_code, code));
+                  const std::uint32_t packed =
+                      static_cast<std::uint32_t>(code) + bias;
+                  const std::uint32_t bit =
+                      static_cast<std::uint32_t>(j * bits);
+                  const std::uint32_t byte = bit >> 3;
+                  const std::uint32_t shift = bit & 7u;
+                  const std::uint32_t v = packed << shift;
+                  outblk[byte] |= static_cast<std::uint8_t>(v & 0xffu);
+                  if (shift + bits > 8)
+                    outblk[byte + 1] |= static_cast<std::uint8_t>(v >> 8);
+                }
+                d4row[b] = step_bits;
+              } else {
+                static constexpr float kAlphas4[5] = {1.0f, 0.95f, 0.9f,
+                                                      0.85f, 0.8f};
+                static constexpr float kAlphas5[3] = {1.0f, 0.95f, 0.9f};
+                const float* alphas = bits == 4 ? kAlphas4 : kAlphas5;
+                const int ncand =
+                    bits == 4 ? 5 : (bits == 5 ? 3 : 1);
+                float best_err = 1e30f;
+                std::uint16_t best_bits = 0;
+                std::int8_t best_codes[32];
+                for (int ci = 0; ci < ncand; ++ci) {
+                  const float step =
+                      max_abs / static_cast<float>(levels) * alphas[ci];
+                  const std::uint16_t step_bits = F32ToF16Bits(step);
+                  const float sh = F16ToF32(step_bits);
+                  const float inv = sh > 0.0f ? 1.0f / sh : 0.0f;
+                  std::int8_t codes[32];
+                  float err = 0.0f;
+                  for (int j = 0; j < 32; ++j) {
+                    int code = static_cast<int>(std::lrintf(values[j] * inv));
+                    code = std::max(-max_code, std::min(max_code, code));
+                    codes[j] = static_cast<std::int8_t>(code);
+                    const float d = static_cast<float>(code) * sh - values[j];
+                    err = std::fmaf(d, d, err);
+                  }
+                  if (err < best_err) {
+                    best_err = err;
+                    best_bits = step_bits;
+                    std::memcpy(best_codes, codes, 32);
+                  }
+                }
+                std::memset(outblk, 0, block_bytes);
+                for (int j = 0; j < 32; ++j) {
+                  const std::uint32_t packed =
+                      static_cast<std::uint32_t>(best_codes[j]) + bias;
+                  const std::uint32_t bit =
+                      static_cast<std::uint32_t>(j * bits);
+                  const std::uint32_t byte = bit >> 3;
+                  const std::uint32_t shift = bit & 7u;
+                  const std::uint32_t v = packed << shift;
+                  outblk[byte] |= static_cast<std::uint8_t>(v & 0xffu);
+                  if (shift + bits > 8)
+                    outblk[byte + 1] |= static_cast<std::uint8_t>(v >> 8);
+                }
+                d4row[b] = best_bits;
+              }
+            }
+          }
+          q4_offset = Reserve(q4.bytes.size());
+          q4.offset = q4_offset;
+          converted.push_back(std::move(q4));
+          out->lowbit_bits = static_cast<std::uint8_t>(bits);
+        }
+        fixups.push_back([out, offset, qs_bytes, q4_offset,
+                          q4_qs_bytes](char* base) {
+          out->data = reinterpret_cast<const std::uint16_t*>(base + offset);
+          out->q8_qs = reinterpret_cast<const std::uint8_t*>(base + offset);
+          out->q8_d =
+              reinterpret_cast<const std::uint16_t*>(base + offset + qs_bytes);
+          if (q4_qs_bytes != 0) {
+            out->q4_qs =
+                reinterpret_cast<const std::uint8_t*>(base + q4_offset);
+            out->q4_d = reinterpret_cast<const std::uint16_t*>(
+                base + q4_offset + q4_qs_bytes);
+          }
+        });
+        return true;
+      }
       const std::size_t row_bytes =
           (std::size_t)cols + (std::size_t)(cols / kQ8BlockValues) * 4;
       ConvertedUpload item;
       item.bytes.resize((std::size_t)rows * row_bytes);
+#pragma omp parallel for schedule(static)
       for (std::uint32_t r = 0; r < rows; ++r) {
         const std::uint32_t src_row = order.SourceRow(r);
         QuantizeQ8Row(tensor->data + (std::uint64_t)src_row * cols * 2, cols,
@@ -435,6 +666,46 @@ struct Builder {
   }
 
   bool BindExperts(const std::string& prefix, NemoLayerWeights* layer) {
+    if (custom_mx4i) {
+      const auto require_bytes = [&](const std::string& name,
+                                     std::size_t expected) {
+        const auto* tensor = source.Find(prefix + name);
+        if (tensor == nullptr) {
+          Fail("missing tensor " + prefix + name);
+          return static_cast<const SourceTensor*>(nullptr);
+        }
+        if (tensor->dtype != safetensors::Dtype::kU8 ||
+            tensor->bytes != expected) {
+          Fail("tensor " + prefix + name + " has unexpected type or size");
+          return static_cast<const SourceTensor*>(nullptr);
+        }
+        return tensor;
+      };
+      const std::size_t up_bytes =
+          (std::size_t)kNExperts * kNExpertBytesPerUp;
+      const std::size_t dn_bytes =
+          (std::size_t)kNExperts * kNExpertBytesPerDown;
+      const auto* up_w = require_bytes("gufo_mx4i_up_weights", up_bytes);
+      const auto* dn_w = require_bytes("gufo_mx4i_down_weights", dn_bytes);
+      if (!ok || !up_w || !dn_w)
+        return false;
+      const std::size_t up_off = Reserve(up_bytes);
+      const std::size_t dn_off = Reserve(dn_bytes);
+      raw.push_back({up_w->data, up_bytes, up_off, "mx4i up weights"});
+      raw.push_back({dn_w->data, dn_bytes, dn_off, "mx4i down weights"});
+      fixups.push_back([layer, up_off, dn_off](char* base) {
+        layer->experts_up = reinterpret_cast<const std::uint8_t*>(base + up_off);
+        layer->experts_down =
+            reinterpret_cast<const std::uint8_t*>(base + dn_off);
+        layer->experts_up_scale = nullptr;
+        layer->experts_down_scale = nullptr;
+        layer->experts_up_bytes = kNExpertBytesPerUp;
+        layer->experts_down_bytes = kNExpertBytesPerDown;
+        layer->experts_up_type = 39;
+        layer->experts_down_type = 39;
+      });
+      return true;
+    }
     const auto require_expert = [&](const std::string& name,
                                     const std::vector<std::uint64_t>& shape) {
       return Require(prefix + name, safetensors::Dtype::kU8, shape);
@@ -550,7 +821,43 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
       return set_error("NemoChonk NPU unavailable: " + npu_error);
     std::fprintf(stderr, "nemochonk npu: dense offload enabled (bfpgemm)\n");
   }
-  Builder b{source, options_.dense_q8, error, npu_.get()};
+  bool custom_mx4i = false;
+  if (const auto* q = params.find("gufo_expert_quant");
+      q != nullptr && q->is_string()) {
+    if (q->str() == "mx4i") {
+      custom_mx4i = true;
+    } else {
+      return set_error("unsupported gufo_expert_quant: " + q->str());
+    }
+  }
+  std::vector<std::string> lowbit_skip;
+  if (const auto* skip = params.find("gufo_lowbit_dense_skip");
+      skip != nullptr && skip->is_array()) {
+    for (const auto& item : skip->items())
+      if (item.is_string())
+        lowbit_skip.push_back(item.str());
+  }
+  int lowbit_bits = 4;
+  if (const auto* bits = params.find("gufo_lowbit_dense_bits");
+      bits != nullptr && bits->is_number())
+    lowbit_bits = static_cast<int>(bits->as_size(4));
+  std::vector<std::pair<std::string, int>> lowbit_bits_map;
+  if (const auto* mapv = params.find("gufo_lowbit_dense_bits_map");
+      mapv != nullptr && mapv->is_object()) {
+    for (const auto& [pattern, value] : mapv->members())
+      if (value.is_number())
+        lowbit_bits_map.emplace_back(pattern,
+                                     static_cast<int>(value.as_size(4)));
+  }
+  Builder b{source,
+            options_.dense_q8,
+            options_.lowbit_dense,
+            custom_mx4i,
+            std::move(lowbit_skip),
+            lowbit_bits,
+            std::move(lowbit_bits_map),
+            error,
+            npu_.get()};
   auto& layers = layers_;
   n_gdp_layers_ = 0;
   n_attention_layers_ = 0;
@@ -779,7 +1086,8 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
   output_ = output;
   output_norm_ = output_norm;
   hc_head_read_ = hc_head_read;
-  experts_native_layout_ = true;
+  experts_native_layout_ = !custom_mx4i;
+  experts_custom_mx4i_ = custom_mx4i;
   std::string vision_error;
   vision_ = vision::VisionEncoder::Load(source, &vision_error);
   if (!vision_)

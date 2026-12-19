@@ -62,6 +62,7 @@ struct DenseWeight {
   const uint8_t* q8_raw{nullptr};  // original GGUF Q8_0 blocks for prefill
   const uint8_t* q4_qs{nullptr};   // optional decode copy: packed int4 rows
   const uint16_t* q4_d{nullptr};   // optional decode copy: F16 scales
+  uint8_t lowbit_bits{4};          // q4_qs/q4_d code width: 4, 5 or 6
   const uint16_t* q8_d{nullptr};   // packed Q8_0 GGUF F16 scales [rows][cols/32]
   uint32_t q8_ldq{0};
   uint32_t rows{0};
@@ -342,6 +343,7 @@ private:
   bool has_decay_min_{false};
   float decay_min_{0.0f};
   bool experts_native_layout_{false};
+  bool experts_custom_mx4i_{false};
   std::string model_name_;
   uint32_t n_gdp_layers_{0};
   uint32_t n_attention_layers_{0};

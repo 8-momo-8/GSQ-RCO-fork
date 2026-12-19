@@ -84,6 +84,16 @@ bool HipMatmulDense(const DenseWeight& w, const float* x, float* out,
   }
   if (w.format == DenseFormat::kQ8_0Gguf) {
     if ((stream == nullptr || n == 1) && w.q4_qs != nullptr && n <= 8) {
+      if (w.lowbit_bits == 5)
+        return CheckKernel(
+            nemo_q5s_gemv_tokens_stream(w.q4_qs, w.q4_d, x, out, w.rows,
+                                        w.cols, n, stream),
+            what, error);
+      if (w.lowbit_bits == 6)
+        return CheckKernel(
+            nemo_q6s_gemv_tokens_stream(w.q4_qs, w.q4_d, x, out, w.rows,
+                                        w.cols, n, stream),
+            what, error);
       return CheckKernel(
           nemo_q4_gemv_tokens_stream(w.q4_qs, w.q4_d, x, out, w.rows, w.cols,
                                      n, stream),
@@ -116,8 +126,13 @@ bool LaunchGgufExperts(uint16_t type, const uint8_t* w, uint64_t expert_bytes,
                        const int32_t* ids, uint32_t slots, const float* x,
                        uint32_t x_slot, uint32_t slots_per_x, float* y,
                        uint32_t m, uint32_t k, const char* what,
-                       std::string* error) {
+                       std::string* error, bool f16_pair = false) {
   if (type == 39u) {
+    if (f16_pair)
+      return CheckKernel(nemo_mxfp4_gemv_experts_f16(w, expert_bytes, ids,
+                                                     slots, x, x_slot,
+                                                     slots_per_x, y, m, k),
+                         what, error);
     return CheckKernel(nemo_mxfp4_gemv_experts(w, expert_bytes, ids, slots, x,
                                                x_slot, slots_per_x, y, m, k),
                        what, error);
@@ -981,7 +996,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                   ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
                   ws.latent + (std::size_t)t0 * kNLatent, kNLatent,
                   kNTopExperts, ws.moe_up, kExpertFF, kNLatent, "moe up",
-                  error))
+                  error, m.experts_custom_mx4i_))
             return false;
         } else {
           auto t_prep = prof_begin();
@@ -996,7 +1011,13 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                       ws.moe_active_count, ws.iq_ntiles,
                                       ws.iq_tiles,
                                       ([&]() {
-                                    uint32_t ts = slots >= 64u * kNExperts ? 96u : 64u;
+                                    uint32_t ts =
+                                        slots >=
+                                                (m.experts_custom_mx4i_ ? 24u
+                                                                        : 64u) *
+                                                    kNExperts
+                                            ? 96u
+                                            : 64u;
                                     if (const char* e = std::getenv("NEMO_IQ_SLOTS")) {
                                       const int v = std::atoi(e);
                                       if (v == 64 || v == 96 || v == 128) ts = (uint32_t)v;
@@ -1073,7 +1094,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                   l.experts_down_bytes,
                   ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
                   ws.moe_up, kExpertFF, 1, ws.moe_down, kNLatent, kExpertFF,
-                  "moe down", error))
+                  "moe down", error, m.experts_custom_mx4i_))
             return false;
         } else {
           auto t_down = prof_begin();
@@ -1089,7 +1110,13 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                  ws.moe_active_count, ws.iq_ntiles,
                                  ws.iq_tiles,
                                  ([&]() {
-                                    uint32_t ts = slots >= 64u * kNExperts ? 96u : 64u;
+                                    uint32_t ts =
+                                        slots >=
+                                                (m.experts_custom_mx4i_ ? 24u
+                                                                        : 64u) *
+                                                    kNExperts
+                                            ? 96u
+                                            : 64u;
                                     if (const char* e = std::getenv("NEMO_IQ_SLOTS")) {
                                       const int v = std::atoi(e);
                                       if (v == 64 || v == 96 || v == 128) ts = (uint32_t)v;
@@ -1617,7 +1644,8 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
   } else if (!LaunchGgufExperts(
                  l.experts_up_type, l.experts_up, l.experts_up_bytes,
                  ws.route_ids, kSlots, ws.latent, kNLatent, kNTopExperts,
-                 ws.moe_up, kExpertFF, kNLatent, "mtp draft moe up", error)) {
+                 ws.moe_up, kExpertFF, kNLatent, "mtp draft moe up", error,
+                 m.experts_custom_mx4i_)) {
     return false;
   }
   if (!CheckKernel(nemo_relu_sqr_clamp(
@@ -1635,7 +1663,8 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
   } else if (!LaunchGgufExperts(
                  l.experts_down_type, l.experts_down, l.experts_down_bytes,
                  ws.route_ids, kSlots, ws.moe_up, kExpertFF, 1, ws.moe_down,
-                 kNLatent, kExpertFF, "mtp draft moe down", error)) {
+                 kNLatent, kExpertFF, "mtp draft moe down", error,
+                 m.experts_custom_mx4i_)) {
     return false;
   }
   if (!CheckKernel(nemo_moe_reduce(ws.moe_down, ws.route_weights, ws.latent, 1,

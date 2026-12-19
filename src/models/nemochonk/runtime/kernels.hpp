@@ -69,6 +69,12 @@ int nemo_q4_gemv(const uint8_t* qs, const uint16_t* d, const float* x,
                  float* y, uint32_t rows, uint32_t k);
 int nemo_q4_gemv_tokens(const uint8_t* qs, const uint16_t* d, const float* x,
                         float* y, uint32_t rows, uint32_t k, uint32_t n);
+int nemo_q5s_gemv_tokens_stream(const uint8_t* qs, const uint16_t* d,
+                                const float* x, float* y, uint32_t rows,
+                                uint32_t k, uint32_t n, void* stream);
+int nemo_q6s_gemv_tokens_stream(const uint8_t* qs, const uint16_t* d,
+                                const float* x, float* y, uint32_t rows,
+                                uint32_t k, uint32_t n, void* stream);
 int nemo_q4_gemv_tokens_stream(const uint8_t* qs, const uint16_t* d,
                                const float* x, float* y, uint32_t rows,
                                uint32_t k, uint32_t n, void* stream);
@@ -200,6 +206,23 @@ int nemo_mxfp4_gemv_experts_native(const uint8_t* packed, const uint8_t* scales,
                                    const float* x, uint32_t x_slot,
                                    uint32_t slots_per_x, float* y, uint32_t m,
                                    uint32_t k);
+/* Native-layout MXFP4 experts decoded through a byte-pair table. */
+int nemo_mxfp4_gemv_experts_f16(const uint8_t* w, uint64_t expert_bytes,
+                                const int32_t* ids, uint32_t slots,
+                                const float* x, uint32_t x_slot,
+                                uint32_t slots_per_x, float* y, uint32_t m,
+                                uint32_t k);
+int nemo_mxfp4_gemv_experts_native_f16(
+    const uint8_t* packed, const uint8_t* scales, uint64_t packed_expert_bytes,
+    uint64_t scale_expert_bytes, const int32_t* ids, uint32_t slots,
+    const float* x, uint32_t x_slot, uint32_t slots_per_x, float* y, uint32_t m,
+    uint32_t k);
+int nemo_mxfp4_experts_wmma_f16(
+    const uint8_t* packed, const uint8_t* scales, uint64_t packed_expert_bytes,
+    uint64_t scale_expert_bytes, const int32_t* offsets,
+    const int32_t* sorted_slots, const int32_t* active_experts,
+    const uint32_t* active_count, uint32_t slots, const float* x,
+    uint32_t x_slot, uint32_t x_div, float* y, uint32_t m, uint32_t k);
 
 /* Group top-k expert slots by expert: offsets[512], sorted_slots[slots],
  * active_experts and active_count are written on device. */
