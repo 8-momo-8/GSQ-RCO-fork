@@ -232,10 +232,10 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // the banks' own reads, and its hash history is not the banks' history.
   // Lazy NPU open on the first qualifying prefill chunk: opening the
   // device at load depresses later GPU decode clocks in-process.
-  // IQ-expert (GSQ-RCO) builds gate NPU compute to n >= 8000 (see
+  // IQ-expert (GSQ-RCO) builds gate NPU compute to n >= 8192 (see
   // PlanNpuWhole / CanForwardPair): do not open or stage the NPU for a
   // shorter prompt that will stay on the GPU path.
-  const std::uint32_t npu_min_rows = model_->HasIqExperts() ? 8000u : 4096u;
+  const std::uint32_t npu_min_rows = model_->HasIqExperts() ? 8192u : 4096u;
   if (mode == ForwardMode::kPrefill && !speculative && n >= npu_min_rows &&
       model_->EnsureNpuStaged()) {
     (void)EnsureNpuBuffers();
@@ -520,7 +520,7 @@ bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
   }
   // Mixed-quant (GSQ-RCO) parts stage exact F16/F32 rows; same bf8 tiles.
   const std::uint32_t group_tokens = npu->tokens();
-  if (n_tokens < 8000 || n_tokens > options_.max_batch) {
+  if (n_tokens < 8192 || n_tokens > options_.max_batch) {
     return false;
   }
   if (session.owner_ != this ||
@@ -556,7 +556,7 @@ bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
   }
   const std::uint32_t groups = n_tokens / group_tokens;
   std::uint32_t a_groups = (groups + 1) / 2;
-  if (n_tokens % (2 * group_tokens) == 0) {
+  if (n_tokens % 8192 == 0) {
     a_groups = groups / 2;
   }
   const std::uint32_t a = a_groups * group_tokens;

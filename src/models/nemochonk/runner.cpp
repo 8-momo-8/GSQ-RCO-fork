@@ -1210,7 +1210,7 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkRunner(
     return nullptr;
   }
   const bool* npu = ext::FindOption<bool>(options.provider_options, "--npu");
-  const bool use_npu = npu != nullptr ? *npu : true;
+  const bool use_npu = npu != nullptr && *npu;
   NemoOptions model_options;
   model_options.max_context = options.max_context;
   model_options.prefill_batch = 2048;

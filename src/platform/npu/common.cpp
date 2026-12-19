@@ -200,20 +200,11 @@ std::filesystem::path FindDesign(std::string_view name) {
   std::vector<std::filesystem::path> candidates;
   if (const char* env = std::getenv("GUFO_NPU_DESIGNS"); env && *env)
     candidates.push_back(std::filesystem::path(env) / name);
-  if (const char* env = std::getenv("GUFO_NPU_DIR"); env && *env)
-    candidates.push_back(std::filesystem::path(env) / name);
   try {
     const auto exe = platform::ExecutablePath();
     candidates.push_back(exe.parent_path().parent_path() / "share" / "gufo" /
                          "npu" / name);
     candidates.push_back(exe.parent_path() / "npu" / name);
-    auto dir = exe.parent_path();
-    for (int depth = 0; depth < 6 && !dir.empty(); ++depth) {
-      candidates.push_back(dir / "tools" / "npu" / name);
-      if (dir == dir.parent_path())
-        break;
-      dir = dir.parent_path();
-    }
   } catch (const std::exception&) {
   }
 #ifdef GUFO_NPU_BUILD_DESIGNS
