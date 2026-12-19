@@ -870,62 +870,87 @@ __global__ void route_kernel(const float* logits, const float* bias,
   const uint32_t t = blockIdx.x;
   if (t >= n)
     return;
-  extern __shared__ float scratch[];
-  float* probs = scratch;
-  float* score = scratch + n_experts;
-  const uint32_t e = threadIdx.x;
-  if (e < n_experts) {
-    const float p = sigmoid_f(logits[(uint64_t)t * n_experts + e]);
-    probs[e] = p;
-    score[e] = p + (bias ? bias[e] : 0.0f);
+  constexpr uint32_t kWarps = 16;
+  constexpr uint32_t kMaxK = 64;
+  __shared__ float cand_val[kWarps * kMaxK];
+  __shared__ int32_t cand_id[kWarps * kMaxK];
+  __shared__ float cand_prob[kWarps * kMaxK];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t warp = tid / warpSize;
+  const uint32_t lane = tid % warpSize;
+  const float* row = logits + (uint64_t)t * n_experts;
+  float myprob = 0.0f;
+  float myscore = -INFINITY;
+  int32_t myid = -1;
+  if (tid < n_experts) {
+    myprob = sigmoid_f(row[tid]);
+    myscore = myprob + (bias ? bias[tid] : 0.0f);
+    myid = (int32_t)tid;
   }
-  __syncthreads();
-  // k is small (10); select sequentially with a block max reduction in shared
-  // memory. We use fixed-size local storage in thread 0.
-  float picked[64];
-  for (uint32_t j = 0; j < k; j++) {
-    float best = -INFINITY;
-    int32_t best_id = -1;
-    if (e < n_experts) {
-      best = score[e];
-      best_id = (int32_t)e;
-    }
-    // warp reduce
+  const uint32_t kept = min(k, 32u);
+  for (uint32_t j = 0; j < kept; j++) {
+    float best = myscore;
+    int32_t bid = myid;
+#pragma unroll
     for (int o = warpSize / 2; o > 0; o >>= 1) {
       const float ov = __shfl_xor(best, o);
-      const int32_t oid = __shfl_xor(best_id, o);
-      if (ov > best || (ov == best && oid < best_id)) {
+      const int32_t oid = __shfl_xor(bid, o);
+      if (ov > best || (ov == best && oid < bid)) {
         best = ov;
-        best_id = oid;
+        bid = oid;
       }
     }
-    // block reduce via scratch tail
-    float* bvals = score + n_experts;
-    int32_t* bids = reinterpret_cast<int32_t*>(bvals + blockDim.x / warpSize);
-    const uint32_t warp = threadIdx.x / warpSize;
-    const uint32_t lane = threadIdx.x % warpSize;
+    const float best_prob = warp_sum(myid == bid ? myprob : 0.0f);
     if (lane == 0) {
-      bvals[warp] = best;
-      bids[warp] = best_id;
+      cand_val[warp * kMaxK + j] = best;
+      cand_id[warp * kMaxK + j] = bid;
+      cand_prob[warp * kMaxK + j] = best_prob;
     }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      float gbest = -INFINITY;
-      int32_t gid = -1;
-      const uint32_t nwarps = blockDim.x / warpSize;
-      for (uint32_t w = 0; w < nwarps; w++) {
-        if (bvals[w] > gbest || (bvals[w] == gbest && bids[w] < gid)) {
-          gbest = bvals[w];
-          gid = bids[w];
-        }
-      }
-      picked[j] = probs[gid];
-      ids[(uint64_t)t * k + j] = gid;
-      score[gid] = -INFINITY;
-    }
-    __syncthreads();
+    if (myid == bid)
+      myscore = -INFINITY;
   }
-  if (threadIdx.x == 0) {
+  __syncthreads();
+  if (warp != 0)
+    return;
+  // Warp 0 selects the global top-k from the warps' top-kept candidates.
+  const uint32_t total = kWarps * kept;
+  float picked[kMaxK];
+  for (uint32_t j = 0; j < k; j++) {
+    float best = -INFINITY;
+    int32_t bid = 0x7fffffff;
+    for (uint32_t c = lane; c < total; c += warpSize) {
+      const float v = cand_val[(c / kept) * kMaxK + (c % kept)];
+      const int32_t id = cand_id[(c / kept) * kMaxK + (c % kept)];
+      if (v > best || (v == best && id < bid)) {
+        best = v;
+        bid = id;
+      }
+    }
+#pragma unroll
+    for (int o = warpSize / 2; o > 0; o >>= 1) {
+      const float ov = __shfl_xor(best, o);
+      const int32_t oid = __shfl_xor(bid, o);
+      if (ov > best || (ov == best && oid < bid)) {
+        best = ov;
+        bid = oid;
+      }
+    }
+    // Find the winning candidate's probability and retire it.
+    float win_prob = 0.0f;
+    for (uint32_t c = lane; c < total; c += warpSize) {
+      const uint32_t slot = (c / kept) * kMaxK + (c % kept);
+      if (cand_id[slot] == bid) {
+        win_prob = cand_prob[slot];
+        cand_val[slot] = -INFINITY;
+      }
+    }
+    win_prob = warp_sum(win_prob);
+    if (lane == 0) {
+      picked[j] = win_prob;
+      ids[(uint64_t)t * k + j] = bid;
+    }
+  }
+  if (lane == 0) {
     float sum = 0.0f;
     for (uint32_t j = 0; j < k; j++)
       sum += picked[j];
@@ -1555,6 +1580,53 @@ __global__ void embed_gather_streams_q8_kernel(const uint8_t* table,
 }
 
 constexpr uint32_t kQ8GemvKc = 1024;
+
+__global__ __launch_bounds__(256) void matmul_q8_0_packed_rows_kernel(
+    const uint8_t* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ out, uint32_t rows, uint32_t k) {
+  extern __shared__ float xs[];
+  const uint32_t tid = threadIdx.x;
+  for (uint32_t i = tid; i < k; i += blockDim.x) {
+    const uint32_t bi = i / 32, ji = i % 32;
+    xs[i] = 0.0f;  // overwritten below; keeps the swizzled store in-bounds
+    xs[bi * 32 + ((ji + bi) & 31)] = x[i];
+  }
+  __syncthreads();
+  const uint32_t warp = tid / warpSize;
+  const uint32_t lane = tid % warpSize;
+  const uint32_t row = blockIdx.x * (blockDim.x / warpSize) + warp;
+  if (row >= rows)
+    return;
+  const uint32_t blocks = k / 32;
+  const uint64_t row_bytes = (uint64_t)k + (uint64_t)blocks * 4;
+  const uint8_t* rp = w + (uint64_t)row * row_bytes;
+  const float* scales = reinterpret_cast<const float*>(rp + k);
+  float acc = 0.0f;
+  for (uint32_t b = lane; b < blocks; b += warpSize) {
+    const uint4 lo = *reinterpret_cast<const uint4*>(rp + (uint64_t)b * 32);
+    const uint4 hi =
+        *reinterpret_cast<const uint4*>(rp + (uint64_t)b * 32 + 16);
+    const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w,
+                               hi.x, hi.y, hi.z, hi.w};
+    const float* xb = xs + (uint64_t)b * 32;
+    const uint32_t sw = b & 31u;
+    float sum = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; w++) {
+      const uint32_t word = words[w];
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const float q = (float)static_cast<std::int8_t>(
+            (word >> (8 * j)) & 0xffu);
+        sum += q * xb[(w * 4 + j + sw) & 31];
+      }
+    }
+    acc += scales[b] * sum;
+  }
+  acc = warp_sum(acc);
+  if (lane == 0)
+    out[row] = acc;
+}
 
 template<uint32_t kTT>
 __global__ __launch_bounds__(256) void matmul_q8_0_gemv_grouped_kernel(
@@ -3185,6 +3257,13 @@ extern "C" int nemo_matmul_q8_0(const uint8_t* w, const float* x, float* out,
           <<<dim3(rows / 64, tiles_y), 256>>>(w, x, out, rows, k, n);
     return launch_ok("q8 matmul wmma");
   }
+  if (n == 1 && k % 128 == 0 && k <= 12288 &&
+      (uintptr_t)w % 16 == 0) {
+    const uint32_t grid = (rows + kThreads / 32 - 1) / (kThreads / 32);
+    matmul_q8_0_packed_rows_kernel<<<grid, kThreads, k * sizeof(float)>>>(
+        w, x, out, rows, k);
+    return launch_ok("q8 matmul packed rows");
+  }
   const uint32_t token_tile = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
   const dim3 grid((rows + 31) / 32, (n + token_tile - 1) / token_tile);
   const std::size_t shared =
@@ -3510,10 +3589,8 @@ extern "C" int nemo_route(const float* logits, const float* bias, int32_t* ids,
   if (n_experts > 512 || k > 64 || k > n_experts)
     return 1;
   const uint32_t threads = 512;
-  const uint32_t warps = threads / 32;
-  const size_t shared = (2 * n_experts + 2 * warps) * sizeof(float);
-  route_kernel<<<n, threads, shared>>>(logits, bias, ids, weights, n, n_experts,
-                                       k, route_scale, norm_w);
+  route_kernel<<<n, threads>>>(logits, bias, ids, weights, n, n_experts, k,
+                               route_scale, norm_w);
   return launch_ok("route");
 }
 
