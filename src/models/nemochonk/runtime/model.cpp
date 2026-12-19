@@ -973,7 +973,7 @@ std::shared_ptr<NemoModel> NemoModel::Load(const std::string& model_path,
   std::shared_ptr<NemoModel> model(new NemoModel());
   model->options_ = options;
   if (model->options_.prefill_batch == 0)
-    model->options_.prefill_batch = 512;
+    model->options_.prefill_batch = 2048;
   std::error_code path_error;
   const bool is_directory =
       std::filesystem::is_directory(model_path, path_error) &&
@@ -989,7 +989,8 @@ std::shared_ptr<NemoModel> NemoModel::Load(const std::string& model_path,
     model->options_.max_context = model->native_context_;
   std::string workspace_error;
   model->workspace_ = std::make_unique<NemoWorkspace>();
-  if (!model->workspace_->Init(model->options_.prefill_batch, 512,
+  if (!model->workspace_->Init(model->options_.prefill_batch,
+                               model->options_.prefill_batch,
                                model->options_.max_context, &workspace_error)) {
     if (error)
       *error = "failed to initialize NemoChonk workspace: " + workspace_error;

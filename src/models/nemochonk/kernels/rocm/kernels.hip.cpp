@@ -5158,7 +5158,7 @@ __global__ void iq_build_tiles_kernel(const int32_t* offsets,
   const int32_t end = offsets[expert + 1];
   for (int32_t t = 0; t < end - begin; t += 64) {
     const uint32_t pos = atomicAdd(n_tiles, 1u);
-    if (pos < 1024)
+    if (pos < 2048)
       tiles[pos] = expert | ((t / 64) << 16);
   }
 }
