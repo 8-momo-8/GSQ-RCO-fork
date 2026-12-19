@@ -4975,15 +4975,15 @@ template<int TMW, int TN, int NW, int NA>
 __global__ __launch_bounds__(NW * 32) void matmul_q8_packed_regw_kernel(
     const uint8_t* __restrict__ wq, const uint16_t* __restrict__ ws,
     int ldq, const float* __restrict__ x, int ldx, float* __restrict__ y,
-    int ldy, int rows, int n, int k) {
+    int ldy, int rows, int n, int k, int swap_xy) {
   constexpr int kKc = 64, kStride = kKc + 8;
   constexpr int kThreads = NW * 32;
   constexpr int kBm = 16 * TMW, kBn = NW * 16 * TN;
   constexpr int kPf = kBm * kKc / 4 / kThreads;
   static_assert(kBm * kKc / 4 % kThreads == 0, "activation stage split");
   __shared__ __attribute__((aligned(16))) _Float16 lds[2][kBm * kStride];
-  const int t0 = blockIdx.x * kBm;
-  const int r0 = blockIdx.y * kBn;
+  const int t0 = (swap_xy ? blockIdx.y : blockIdx.x) * kBm;
+  const int r0 = (swap_xy ? blockIdx.x : blockIdx.y) * kBn;
   const int count = min(kBm, rows - t0);
   const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
   const int ln = lane & 15, hi = lane >> 4;
@@ -5504,12 +5504,27 @@ static int matmul_q8_packed_impl(
     constexpr int TN = 1;
     const uint32_t tok_tiles = (n + 16 * TMW - 1) / (16 * TMW);
     const uint32_t row_tiles = (rows + NW * 16 - 1) / (NW * 16);
-    const dim3 grid(tok_tiles, row_tiles);
+    // Choose the L2 raster order from the operand working sets: the larger
+    // activation panel (F32) or weight panel is streamed once per sweep.
+    constexpr std::uint64_t kL2Bytes = std::uint64_t{32} << 20;
+    const std::uint64_t act_bytes =
+        std::uint64_t{n} * k * sizeof(float);
+    const std::uint64_t weight_bytes =
+        std::uint64_t{rows} * ldq + std::uint64_t{rows} * (k / 32) * 2;
+    const std::uint64_t normal_cost =
+        weight_bytes +
+        (act_bytes <= kL2Bytes ? act_bytes : row_tiles * act_bytes);
+    const std::uint64_t swap_cost =
+        act_bytes +
+        (weight_bytes <= kL2Bytes ? weight_bytes : tok_tiles * weight_bytes);
+    const int swap_xy = swap_cost < normal_cost ? 1 : 0;
+    const dim3 grid = swap_xy ? dim3(row_tiles, tok_tiles)
+                              : dim3(tok_tiles, row_tiles);
     matmul_q8_packed_regw_kernel<TMW, TN, NW, TMW>
         <<<grid, NW * 32, 0, stream>>>(qs, d, static_cast<int>(ldq), x,
                             static_cast<int>(k), out, static_cast<int>(rows),
                             static_cast<int>(n), static_cast<int>(rows),
-                            static_cast<int>(k));
+                            static_cast<int>(k), swap_xy);
   };
   using I1 = std::integral_constant<int, 1>;
   using I2 = std::integral_constant<int, 2>;
