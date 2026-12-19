@@ -40,7 +40,7 @@
       "providers": [
         "nemochonk"
       ],
-      "help": "Run NemoChonk GDP dense projections on the XDNA NPU during prefill"
+      "help": "Run NemoChonk GDP dense projections on the XDNA NPU during prefill (default: on when available; --npu=false disables)"
     }
   ],
   "targets": {

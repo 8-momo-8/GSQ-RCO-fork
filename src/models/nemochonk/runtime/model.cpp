@@ -586,9 +586,9 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
     std::string npu_error;
     npu_ = DenseNpu::Create(&npu_error);
     if (!npu_) {
-      if (error)
-        *error = "NemoChonk NPU unavailable: " + npu_error;
-      return false;
+      std::fprintf(stderr,
+                   "nemochonk npu: unavailable (%s); using GPU projections\n",
+                   npu_error.c_str());
     }
   }
   std::string why;
