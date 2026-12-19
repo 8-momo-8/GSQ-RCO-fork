@@ -4888,6 +4888,89 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_kernel(
   }
 }
 
+template<uint32_t kTT, uint32_t kRows>
+__global__ __launch_bounds__(256) void matmul_q8_packed_rowsN_tokens_kernel(
+    const uint8_t* __restrict__ qs, const uint16_t* __restrict__ d,
+    uint32_t ldq, const float* __restrict__ x, float* __restrict__ out,
+    uint32_t rows, uint32_t k, uint32_t n) {
+  const uint32_t warp = threadIdx.x / warpSize;
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t row_base = (blockIdx.x * 8 + warp) * kRows;
+  const uint32_t t0 = blockIdx.y * kTT;
+  const uint32_t tn = min(kTT, n - t0);
+  const uint32_t blocks = k / 32;
+  const uint8_t* rp[kRows];
+  const uint16_t* dp[kRows];
+  uint32_t row_ok[kRows];
+#pragma unroll
+  for (uint32_t r = 0; r < kRows; r++) {
+    const uint32_t row = min(row_base + r, rows - 1);
+    row_ok[r] = row_base + r < rows;
+    rp[r] = qs + (uint64_t)row * ldq;
+    dp[r] = d + (uint64_t)row * blocks;
+  }
+  float acc[kRows][kTT] = {};
+  for (uint32_t b = lane; b < blocks; b += warpSize) {
+    uint4 lo[kRows], hi[kRows];
+    float sc[kRows];
+#pragma unroll
+    for (uint32_t r = 0; r < kRows; r++) {
+      lo[r] = *reinterpret_cast<const uint4*>(rp[r] + (uint64_t)b * 32);
+      hi[r] = *reinterpret_cast<const uint4*>(rp[r] + (uint64_t)b * 32 + 16);
+      sc[r] = f16_to_f32(dp[r][b]);
+    }
+#pragma unroll
+    for (uint32_t t = 0; t < kTT; t++) {
+      if (t >= tn)
+        continue;
+      const float* xb = x + (uint64_t)(t0 + t) * k + (uint64_t)b * 32;
+      float4 xf[8];
+#pragma unroll
+      for (int i = 0; i < 8; i++)
+        xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
+      const float xv[32] = {
+          xf[0].x, xf[0].y, xf[0].z, xf[0].w,
+          xf[1].x, xf[1].y, xf[1].z, xf[1].w,
+          xf[2].x, xf[2].y, xf[2].z, xf[2].w,
+          xf[3].x, xf[3].y, xf[3].z, xf[3].w,
+          xf[4].x, xf[4].y, xf[4].z, xf[4].w,
+          xf[5].x, xf[5].y, xf[5].z, xf[5].w,
+          xf[6].x, xf[6].y, xf[6].z, xf[6].w,
+          xf[7].x, xf[7].y, xf[7].z, xf[7].w};
+#pragma unroll
+      for (uint32_t r = 0; r < kRows; r++) {
+        const uint32_t words[8] = {lo[r].x, lo[r].y, lo[r].z, lo[r].w,
+                                   hi[r].x, hi[r].y, hi[r].z, hi[r].w};
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+          const uint32_t word = words[w];
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            const float qv = (float)static_cast<std::int8_t>(
+                (word >> (8 * j)) & 0xffu);
+            sum = __fmaf_rn(qv, xv[w * 4 + j], sum);
+          }
+        }
+        acc[r][t] += sc[r] * sum;
+      }
+    }
+  }
+#pragma unroll
+  for (uint32_t r = 0; r < kRows; r++) {
+    if (!row_ok[r])
+      continue;
+#pragma unroll
+    for (uint32_t t = 0; t < kTT; t++) {
+      if (t >= tn)
+        continue;
+      const float v = warp_sum(acc[r][t]);
+      if (lane == 0)
+        out[(uint64_t)(t0 + t) * rows + row_base + r] = v;
+    }
+  }
+}
+
 template<int TMW, int TN, int NW, int NA>
 __global__ __launch_bounds__(NW * 32) void matmul_q8_packed_regw_kernel(
     const uint8_t* __restrict__ wq, const uint16_t* __restrict__ ws,
@@ -5399,16 +5482,16 @@ static int matmul_q8_packed_impl(
   if (n < 32) {
     const uint32_t rpb = kThreads / 32;
     const uint32_t tt = n <= 2 ? 2 : n <= 4 ? 4 : 8;
-    const dim3 grid((rows + rpb - 1) / rpb, (n + tt - 1) / tt);
+    const dim3 grid((rows + rpb * 2 - 1) / (rpb * 2), (n + tt - 1) / tt);
     if (tt == 2)
-      matmul_q8_packed_kernel<2><<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows,
-                                                     k, n);
+      matmul_q8_packed_rowsN_tokens_kernel<2, 2><<<grid, kThreads, 0, stream>>>(
+          qs, d, ldq, x, out, rows, k, n);
     else if (tt == 4)
-      matmul_q8_packed_kernel<4><<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows,
-                                                     k, n);
+      matmul_q8_packed_rowsN_tokens_kernel<4, 2><<<grid, kThreads, 0, stream>>>(
+          qs, d, ldq, x, out, rows, k, n);
     else
-      matmul_q8_packed_kernel<8><<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows,
-                                                     k, n);
+      matmul_q8_packed_rowsN_tokens_kernel<8, 2><<<grid, kThreads, 0, stream>>>(
+          qs, d, ldq, x, out, rows, k, n);
     return launch_ok("q8 packed token gemv");
   }
   // Matrix-core prefill. Tile shapes: TMW token fragments (16 values each)
