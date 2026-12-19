@@ -221,7 +221,8 @@ private:
                       std::string* error);
   bool MtpDraftImpl(int token, uint32_t pos, std::string* error);
   bool MatmulDense(const DenseWeight& w, const float* x, float* out, uint32_t n,
-                   const char* what, std::string* error);
+                   const char* what, std::string* error,
+                   void* stream = nullptr);
   std::uint16_t* MtpKvLayer() noexcept;
   const std::uint16_t* MtpKvLayer() const noexcept;
 
@@ -273,6 +274,9 @@ public:
     return options_.prefill_batch;
   }
   [[nodiscard]] bool HasMtp() const noexcept { return options_.load_mtp; }
+  void* aux_stream_{nullptr};
+  void* aux_start_event_{nullptr};
+  void* aux_done_event_{nullptr};
   [[nodiscard]] std::size_t ResidentBytes() const noexcept {
     return weight_bytes_;
   }

@@ -5264,9 +5264,9 @@ extern "C" int nemo_attention_prefill(const float* q, const uint16_t* k_cache,
   return launch_ok("attention prefill");
 }
 
-extern "C" int nemo_matmul_q8_0_gguf_packed(
+static int matmul_q8_packed_impl(
     const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
-    float* out, uint32_t rows, uint32_t k, uint32_t n) {
+    float* out, uint32_t rows, uint32_t k, uint32_t n, hipStream_t stream) {
   if (rows == 0 || k == 0 || n == 0)
     return 0;
   if (k % 32 != 0 || ldq % 16 != 0)
@@ -5275,19 +5275,19 @@ extern "C" int nemo_matmul_q8_0_gguf_packed(
     const uint32_t rpb = kThreads / 32;
     if (n == 1) {
       const dim3 g((rows + rpb * 4 - 1) / (rpb * 4));
-      matmul_q8_packed_rows4_kernel<<<g, kThreads>>>(qs, d, ldq, x, out,
+      matmul_q8_packed_rows4_kernel<<<g, kThreads, 0, stream>>>(qs, d, ldq, x, out,
                                                      rows, k);
     } else {
       const uint32_t tt = n <= 2 ? 2 : n <= 4 ? 4 : 8;
       const dim3 grid((rows + rpb - 1) / rpb, (n + tt - 1) / tt);
       if (tt == 2)
-        matmul_q8_packed_kernel<2><<<grid, kThreads>>>(qs, d, ldq, x, out,
+        matmul_q8_packed_kernel<2><<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out,
                                                        rows, k, n);
       else if (tt == 4)
-        matmul_q8_packed_kernel<4><<<grid, kThreads>>>(qs, d, ldq, x, out,
+        matmul_q8_packed_kernel<4><<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out,
                                                        rows, k, n);
       else
-        matmul_q8_packed_kernel<8><<<grid, kThreads>>>(qs, d, ldq, x, out,
+        matmul_q8_packed_kernel<8><<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out,
                                                        rows, k, n);
     }
     return launch_ok("q8 packed token gemv");
@@ -5295,7 +5295,7 @@ extern "C" int nemo_matmul_q8_0_gguf_packed(
   if (n == 1) {
     const uint32_t rpb = kThreads / 32;
     const dim3 g((rows + rpb * 4 - 1) / (rpb * 4));
-    matmul_q8_packed_rows4_kernel<<<g, kThreads>>>(qs, d, ldq, x, out, rows, k);
+    matmul_q8_packed_rows4_kernel<<<g, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows, k);
     return launch_ok("q8 packed rows4");
   }
   if (n < 32) {
@@ -5303,13 +5303,13 @@ extern "C" int nemo_matmul_q8_0_gguf_packed(
     const uint32_t tt = n <= 2 ? 2 : n <= 4 ? 4 : 8;
     const dim3 grid((rows + rpb - 1) / rpb, (n + tt - 1) / tt);
     if (tt == 2)
-      matmul_q8_packed_kernel<2><<<grid, kThreads>>>(qs, d, ldq, x, out, rows,
+      matmul_q8_packed_kernel<2><<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows,
                                                      k, n);
     else if (tt == 4)
-      matmul_q8_packed_kernel<4><<<grid, kThreads>>>(qs, d, ldq, x, out, rows,
+      matmul_q8_packed_kernel<4><<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows,
                                                      k, n);
     else
-      matmul_q8_packed_kernel<8><<<grid, kThreads>>>(qs, d, ldq, x, out, rows,
+      matmul_q8_packed_kernel<8><<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows,
                                                      k, n);
     return launch_ok("q8 packed token gemv");
   }
@@ -5325,7 +5325,7 @@ extern "C" int nemo_matmul_q8_0_gguf_packed(
     const uint32_t row_tiles = (rows + NW * 16 - 1) / (NW * 16);
     const dim3 grid(tok_tiles, row_tiles);
     matmul_q8_packed_regw_kernel<TMW, TN, NW, TMW>
-        <<<grid, NW * 32>>>(qs, d, static_cast<int>(ldq), x,
+        <<<grid, NW * 32, 0, stream>>>(qs, d, static_cast<int>(ldq), x,
                             static_cast<int>(k), out, static_cast<int>(rows),
                             static_cast<int>(n), static_cast<int>(rows),
                             static_cast<int>(k));
@@ -5441,6 +5441,18 @@ extern "C" int nemo_matmul_q8_0_gguf_packed(
     else launch(I1{}, N2{});
   }
   return launch_ok("q8 packed regw");
+}
+
+extern "C" int nemo_matmul_q8_0_gguf_packed(
+    const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
+    float* out, uint32_t rows, uint32_t k, uint32_t n) {
+  return matmul_q8_packed_impl(qs, d, ldq, x, out, rows, k, n, nullptr);
+}
+extern "C" int nemo_matmul_q8_0_gguf_packed_stream(
+    const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
+    float* out, uint32_t rows, uint32_t k, uint32_t n, void* stream) {
+  return matmul_q8_packed_impl(qs, d, ldq, x, out, rows, k, n,
+                               reinterpret_cast<hipStream_t>(stream));
 }
 
 extern "C" int nemo_matmul_q8_0_gguf(const uint8_t* w, const float* x,
@@ -5946,12 +5958,18 @@ extern "C" int nemo_embed_gather_streams_q8(const uint8_t* table,
   return launch_ok("embed gather streams q8");
 }
 
-extern "C" int nemo_relu_sqr_clamp(float* x, uint64_t count, float limit) {
+extern "C" int nemo_relu_sqr_clamp_stream(float* x, uint64_t count, float limit,
+                                          void* stream) {
   if (count == 0)
     return 0;
   const uint64_t blocks = (count + kThreads - 1) / kThreads;
-  relu_sqr_clamp_kernel<<<(uint32_t)blocks, kThreads>>>(x, count, limit);
+  relu_sqr_clamp_kernel<<<(uint32_t)blocks, kThreads, 0,
+                          reinterpret_cast<hipStream_t>(stream)>>>(x, count,
+                                                                   limit);
   return launch_ok("relu sqr clamp");
+}
+extern "C" int nemo_relu_sqr_clamp(float* x, uint64_t count, float limit) {
+  return nemo_relu_sqr_clamp_stream(x, count, limit, nullptr);
 }
 
 extern "C" int nemo_add_inplace(float* dst, const float* src, uint64_t count) {

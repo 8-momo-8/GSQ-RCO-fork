@@ -63,7 +63,8 @@ constexpr uint32_t kIndexDim = 128;
 constexpr uint32_t kKvLayerU16 = kKvDim + kKvDim + kIndexDim;  // 640
 
 bool HipMatmulDense(const DenseWeight& w, const float* x, float* out,
-                    uint32_t n, const char* what, std::string* error) {
+                    uint32_t n, const char* what, std::string* error,
+                    void* stream = nullptr) {
   if (w.format == DenseFormat::kF32) {
     if (w.f32_bf16_exact && n >= 32) {
       return CheckKernel(nemo_matmul_f32_exact(
@@ -82,6 +83,12 @@ bool HipMatmulDense(const DenseWeight& w, const float* x, float* out,
         what, error);
   }
   if (w.format == DenseFormat::kQ8_0Gguf) {
+    if (stream != nullptr) {
+      return CheckKernel(
+          nemo_matmul_q8_0_gguf_packed_stream(w.q8_qs, w.q8_d, w.q8_ldq, x,
+                                              out, w.rows, w.cols, n, stream),
+          what, error);
+    }
     return CheckKernel(
         nemo_matmul_q8_0_gguf_packed(w.q8_qs, w.q8_d, w.q8_ldq, x, out,
                                      w.rows, w.cols, n),
@@ -123,7 +130,7 @@ constexpr uint32_t kNpuDenseMinTokens = 256;
 
 bool NemoSession::MatmulDense(const DenseWeight& w, const float* x, float* out,
                               uint32_t n, const char* what,
-                              std::string* error) {
+                              std::string* error, void* stream) {
   DenseNpu* npu = model_->npu_.get();
   if (npu != nullptr && w.npu_id >= 0 && n >= kNpuDenseMinTokens &&
       !npu->failed()) {
@@ -134,7 +141,7 @@ bool NemoSession::MatmulDense(const DenseWeight& w, const float* x, float* out,
                  "nemochonk npu: %s failed (%s); falling back to the GPU\n",
                  what, npu_error.c_str());
   }
-  return HipMatmulDense(w, x, out, n, what, error);
+  return HipMatmulDense(w, x, out, n, what, error, stream);
 }
 
 std::size_t NemoModel::SessionStateBytes(uint32_t max_context,
@@ -168,6 +175,20 @@ NemoSession::NemoSession(std::shared_ptr<NemoModel> model, uint32_t max_context,
     : model_(std::move(model)), max_context_(max_context), use_mtp_(use_mtp) {
   if (max_context_ == 0)
     max_context_ = model_->MaxContext();
+  if (hipStreamCreateWithFlags(
+          reinterpret_cast<hipStream_t*>(&model_->aux_stream_),
+          hipStreamNonBlocking) == hipSuccess) {
+    if (hipEventCreateWithFlags(
+            reinterpret_cast<hipEvent_t*>(&model_->aux_start_event_),
+            hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(
+            reinterpret_cast<hipEvent_t*>(&model_->aux_done_event_),
+            hipEventDisableTiming) != hipSuccess) {
+      (void)hipStreamDestroy(
+          reinterpret_cast<hipStream_t>(model_->aux_stream_));
+      model_->aux_stream_ = nullptr;
+    }
+  }
   const auto& m = *model_;
   const std::size_t gdp_floats =
       (std::size_t)m.n_gdp_layers_ * (kNGdpStateFloats + kNConvStateFloats);
@@ -206,6 +227,20 @@ NemoSession::NemoSession(std::shared_ptr<NemoModel> model, uint32_t max_context,
 }
 
 NemoSession::~NemoSession() {
+  if (model_ && model_->aux_stream_ != nullptr) {
+    if (hipDeviceSynchronize() == hipSuccess) {
+    }
+    if (model_->aux_start_event_ != nullptr)
+      (void)hipEventDestroy(
+          reinterpret_cast<hipEvent_t>(model_->aux_start_event_));
+    if (model_->aux_done_event_ != nullptr)
+      (void)hipEventDestroy(
+          reinterpret_cast<hipEvent_t>(model_->aux_done_event_));
+    (void)hipStreamDestroy(reinterpret_cast<hipStream_t>(model_->aux_stream_));
+    model_->aux_stream_ = nullptr;
+    model_->aux_start_event_ = nullptr;
+    model_->aux_done_event_ = nullptr;
+  }
   if (hipDeviceSynchronize() != hipSuccess) {
     // Ignore errors during teardown.
   }
@@ -754,6 +789,27 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       return false;
 
     if (l.is_moe) {
+      const bool overlap_shared =
+          m.aux_stream_ != nullptr &&
+          l.moe_shared_up.format == DenseFormat::kQ8_0Gguf &&
+          l.moe_shared_down.format == DenseFormat::kQ8_0Gguf;
+      if (overlap_shared) {
+        auto* aux = reinterpret_cast<hipStream_t>(m.aux_stream_);
+        auto* ev_start = reinterpret_cast<hipEvent_t>(m.aux_start_event_);
+        auto* ev_done = reinterpret_cast<hipEvent_t>(m.aux_done_event_);
+        if (hipEventRecord(ev_start, nullptr) != hipSuccess ||
+            hipStreamWaitEvent(aux, ev_start, 0) != hipSuccess ||
+            !MatmulDense(l.moe_shared_up, ws.normed, ws.shared_up, n,
+                         "moe shared up", error, m.aux_stream_) ||
+            !CheckKernel(nemo_relu_sqr_clamp_stream(
+                             ws.shared_up, (std::uint64_t)n * kExpertFF, 16.0f,
+                             m.aux_stream_),
+                         "moe shared act", error) ||
+            !MatmulDense(l.moe_shared_down, ws.shared_up, ws.shared_down, n,
+                         "moe shared down", error, m.aux_stream_) ||
+            hipEventRecord(ev_done, aux) != hipSuccess)
+          return false;
+      }
       auto t_moe_gate = prof_begin();
       if (!MatmulDense(l.moe_gate_inp, ws.shortcut, ws.indexer_q, n, "moe gate",
                        error))
@@ -957,19 +1013,30 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                      ws.latent_norm, n, kNLatent, m.rms_eps_),
                        "moe routed norm", error))
         return false;
-      if (!MatmulDense(l.moe_shared_up, ws.normed, ws.shared_up, n,
-                       "moe shared up", error))
-        return false;
-      if (!CheckKernel(nemo_relu_sqr_clamp(ws.shared_up,
-                                           (std::uint64_t)n * kExpertFF, 16.0f),
-                       "moe shared act", error))
-        return false;
-      if (!MatmulDense(l.moe_shared_down, ws.shared_up, ws.shared_down, n,
-                       "moe shared down", error))
-        return false;
+      if (!overlap_shared) {
+        if (!MatmulDense(l.moe_shared_up, ws.normed, ws.shared_up, n,
+                         "moe shared up", error))
+          return false;
+        if (!CheckKernel(nemo_relu_sqr_clamp(
+                             ws.shared_up,
+                             (std::uint64_t)n * kExpertFF, 16.0f),
+                         "moe shared act", error))
+          return false;
+        if (!MatmulDense(l.moe_shared_down, ws.shared_up, ws.shared_down, n,
+                         "moe shared down", error))
+          return false;
+      }
       if (!MatmulDense(l.moe_latent_up, ws.latent_norm, ws.latent_up, n,
                        "moe latent up", error))
         return false;
+      if (overlap_shared) {
+        auto* ev_done = reinterpret_cast<hipEvent_t>(m.aux_done_event_);
+        if (hipStreamWaitEvent(nullptr, ev_done, 0) != hipSuccess) {
+          if (error)
+            *error = "moe shared wait failed";
+          return false;
+        }
+      }
       prof_end(13, t_shared);
       if (!CheckKernel(nemo_add_inplace(ws.shared_down, ws.latent_up,
                                         (std::uint64_t)n * kNEmbd),
