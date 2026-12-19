@@ -20,6 +20,7 @@
 #include "src/models/nemochonk/runtime/engine.hpp"
 #include "src/models/nemochonk/runtime/workspace.hpp"
 #include "src/models/nemochonk/vision/encoder.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 
 namespace gufo::models::nemochonk {
 
@@ -174,7 +175,10 @@ struct Builder {
       }
       return nullptr;
     }
-    if (info->dimensions != dims) {
+    std::vector<std::uint64_t> actual = info->dimensions;
+    while (actual.size() > dims.size() && actual.back() == 1)
+      actual.pop_back();
+    if (actual != dims) {
       Fail("tensor " + name + " has shape " + ShapeString(info->dimensions) +
            ", expected " + ShapeString(dims));
       return nullptr;
@@ -199,9 +203,45 @@ struct Builder {
     const auto* info =
         Find(name, {cols, rows},
              {GgmlType::kBF16, GgmlType::kF32, GgmlType::kQ8_0,
-              GgmlType::kQ5_K, GgmlType::kQ6_K});
+              GgmlType::kQ5_K, GgmlType::kQ6_K, GgmlType::kIQ2_XXS,
+              GgmlType::kIQ2_XS, GgmlType::kIQ3_XXS});
     if (info == nullptr)
       return false;
+    if (info->type == GgmlType::kIQ2_XXS ||
+        info->type == GgmlType::kIQ2_XS ||
+        info->type == GgmlType::kIQ3_XXS) {
+      if (cols % 256 != 0) {
+        Fail("tensor " + name + " is not IQ aligned");
+        return false;
+      }
+      const std::size_t row_bytes =
+          static_cast<std::size_t>(cols / 256) *
+          (info->type == GgmlType::kIQ2_XXS    ? 66u
+           : info->type == GgmlType::kIQ2_XS   ? 74u
+                                                : 98u);
+      if (info->size_bytes != row_bytes * rows) {
+        Fail("tensor " + name + " has unexpected byte size");
+        return false;
+      }
+      ConvertedUpload item;
+      item.bytes.resize((std::size_t)rows * cols * sizeof(float));
+      const auto* src = static_cast<const std::uint8_t*>(info->data);
+      auto* dst = reinterpret_cast<float*>(item.bytes.data());
+      for (std::uint32_t r = 0; r < rows; ++r)
+        gufo::quant::DequantizeRow(info->type, src + r * row_bytes,
+                                   dst + (std::size_t)r * cols, cols);
+      item.offset = Reserve(item.bytes.size());
+      const std::size_t offset = item.offset;
+      converted.push_back(std::move(item));
+      out->rows = rows;
+      out->cols = cols;
+      out->format = DenseFormat::kF32;
+      out->npu_id = -1;
+      fixups.push_back([out, offset](char* base) {
+        out->data = reinterpret_cast<const std::uint16_t*>(base + offset);
+      });
+      return true;
+    }
     DenseFormat format = DenseFormat::kBF16;
     std::size_t size = 0;
     switch (info->type) {

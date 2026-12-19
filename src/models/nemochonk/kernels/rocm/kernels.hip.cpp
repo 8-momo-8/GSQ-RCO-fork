@@ -2639,6 +2639,53 @@ __global__ __launch_bounds__(256) void matmul_q8_0_gguf_kernel(
   }
 }
 
+__global__ __launch_bounds__(256) void matmul_q8_0_gguf_rows4_kernel(
+    const uint8_t* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ out, uint32_t rows, uint32_t k) {
+  const uint32_t warp = threadIdx.x / warpSize;
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t row_base = (blockIdx.x * (blockDim.x / warpSize) + warp) * 4;
+  if (row_base >= rows)
+    return;
+  const uint32_t row_count = min(4u, rows - row_base);
+  const uint32_t blocks = k / 32;
+  const uint64_t row_bytes = (uint64_t)blocks * 34;
+  const uint8_t* rp[4];
+#pragma unroll
+  for (uint32_t r = 0; r < 4; r++)
+    if (r < row_count)
+      rp[r] = w + (uint64_t)(row_base + r) * row_bytes;
+  float acc[4] = {};
+  for (uint32_t b = lane; b < blocks; b += warpSize) {
+    const float* xb = x + (uint64_t)b * 32;
+    float xv[32];
+#pragma unroll
+    for (uint32_t j = 0; j < 32; j++)
+      xv[j] = xb[j];
+#pragma unroll
+    for (uint32_t r = 0; r < 4; r++) {
+      if (r >= row_count)
+        continue;
+      const uint8_t* blk = rp[r] + (uint64_t)b * 34;
+      const float d = f16_to_f32(ld_u16(blk));
+      const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+      float sum = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 32; j++)
+        sum += (float)qs[j] * xv[j];
+      acc[r] += d * sum;
+    }
+  }
+#pragma unroll
+  for (uint32_t r = 0; r < 4; r++) {
+    if (r >= row_count)
+      continue;
+    acc[r] = warp_sum(acc[r]);
+    if (lane == 0)
+      out[row_base + r] = acc[r];
+  }
+}
+
 template<uint32_t kRowTile>
 __global__ __launch_bounds__(256) void matmul_q8_0_gguf_wmma_f16_kernel(
     const uint8_t* __restrict__ w, const float* __restrict__ x,
@@ -2737,36 +2784,32 @@ __global__ __launch_bounds__(256) void matmul_q6_k_kernel(
   const uint64_t row_bytes = (uint64_t)blocks * 210;
   const uint8_t* rp = w + (uint64_t)row * row_bytes;
   float acc[kTT] = {};
+  // Each lane owns eight contiguous values of every 256-value block:
+  // ql and qh are eight contiguous bytes each and the 16-value scale holds
+  // for all eight. Load the bytes once as a word instead of per element.
   const uint32_t within = lane * 8;
   const uint32_t half = within / 128;
   const uint32_t w_within = within % 128;
   const uint32_t segment = w_within / 32;
   const uint32_t lane32_base = w_within % 32;
   const uint32_t ql_base = half * 64;
+  const uint32_t ql_off = ql_base + ((segment & 1u) ? 32u : 0u) + lane32_base;
+  const uint32_t qh_off = 128u + half * 32 + lane32_base;
+  const uint32_t scale_index =
+      (half * 8) + (lane32_base / 16) + (segment * 2);
+  const bool high_nibble = (segment & 2u) != 0;
+  const uint32_t qh_shift = 2 * (segment & 3u);
   for (uint32_t b = 0; b < blocks; b++) {
-    const block_q6_K& blk =
-        *reinterpret_cast<const block_q6_K*>(rp + (uint64_t)b * 210);
-    const float d = f16_to_f32(*reinterpret_cast<const uint16_t*>(&blk.d));
+    const uint8_t* blk = rp + (uint64_t)b * 210;
+    const float d =
+        f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
+    const float sc = (float)static_cast<std::int8_t>(blk[192 + scale_index]);
 #pragma unroll
     for (uint32_t j = 0; j < 8; j++) {
-      const uint32_t idx = lane32_base + j;
-      const uint8_t qh = blk.qh[half * 32 + idx];
-      uint8_t low, high;
-      if (segment == 0) {
-        low = blk.ql[ql_base + idx] & 0x0f;
-        high = qh & 0x03;
-      } else if (segment == 1) {
-        low = blk.ql[ql_base + 32 + idx] & 0x0f;
-        high = (qh >> 2) & 0x03;
-      } else if (segment == 2) {
-        low = blk.ql[ql_base + idx] >> 4;
-        high = (qh >> 4) & 0x03;
-      } else {
-        low = blk.ql[ql_base + 32 + idx] >> 4;
-        high = (qh >> 6) & 0x03;
-      }
-      const uint32_t scale_index = (half * 8) + (idx / 16) + (segment * 2);
-      const float sc = (float)blk.scales[scale_index];
+      const uint8_t qlb = blk[ql_off + j];
+      const uint8_t qhb = blk[qh_off + j];
+      const uint8_t low = high_nibble ? (qlb >> 4) : (qlb & 0x0f);
+      const uint32_t high = (qhb >> qh_shift) & 0x03u;
       const float q = (float)(int)((high << 4) | low) - 32.0f;
       const float wv = d * sc * q;
 #pragma unroll
@@ -2783,6 +2826,72 @@ __global__ __launch_bounds__(256) void matmul_q6_k_kernel(
     acc[t] = warp_sum(acc[t]);
     if (lane == 0)
       out[(uint64_t)(t0 + t) * rows + row] = acc[t];
+  }
+}
+
+__global__ __launch_bounds__(256) void matmul_q6_k_rows4_kernel(
+    const uint8_t* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ out, uint32_t rows, uint32_t k) {
+  const uint32_t warp = threadIdx.x / warpSize;
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t row_base = (blockIdx.x * (blockDim.x / warpSize) + warp) * 4;
+  if (row_base >= rows)
+    return;
+  const uint32_t row_count = min(4u, rows - row_base);
+  const uint32_t blocks = k / 256;
+  const uint64_t row_bytes = (uint64_t)blocks * 210;
+  const uint32_t within = lane * 8;
+  const uint32_t half = within / 128;
+  const uint32_t w_within = within % 128;
+  const uint32_t segment = w_within / 32;
+  const uint32_t lane32_base = w_within % 32;
+  const uint32_t ql_base = half * 64;
+  const uint32_t ql_off = ql_base + ((segment & 1u) ? 32u : 0u) + lane32_base;
+  const uint32_t qh_off = 128u + half * 32 + lane32_base;
+  const uint32_t scale_index =
+      (half * 8) + (lane32_base / 16) + (segment * 2);
+  const bool high_nibble = (segment & 2u) != 0;
+  const uint32_t qh_shift = 2 * (segment & 3u);
+  const uint8_t* rp[4];
+#pragma unroll
+  for (uint32_t r = 0; r < 4; r++)
+    if (r < row_count)
+      rp[r] = w + (uint64_t)(row_base + r) * row_bytes;
+  float acc[4] = {};
+  for (uint32_t b = 0; b < blocks; b++) {
+    const float* xb = x + (uint64_t)b * 256 + within;
+    float xv[8];
+#pragma unroll
+    for (uint32_t j = 0; j < 8; j++)
+      xv[j] = xb[j];
+#pragma unroll
+    for (uint32_t r = 0; r < 4; r++) {
+      if (r >= row_count)
+        continue;
+      const uint8_t* blk = rp[r] + (uint64_t)b * 210;
+      const float d =
+          f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
+      const float sc = (float)static_cast<std::int8_t>(blk[192 + scale_index]);
+      float part = 0.0f;
+#pragma unroll
+      for (uint32_t j = 0; j < 8; j++) {
+        const uint8_t qlb = blk[ql_off + j];
+        const uint8_t qhb = blk[qh_off + j];
+        const uint8_t low = high_nibble ? (qlb >> 4) : (qlb & 0x0f);
+        const uint32_t high = (qhb >> qh_shift) & 0x03u;
+        const float q = (float)(int)((high << 4) | low) - 32.0f;
+        part += (d * sc * q) * xv[j];
+      }
+      acc[r] += part;
+    }
+  }
+#pragma unroll
+  for (uint32_t r = 0; r < 4; r++) {
+    if (r >= row_count)
+      continue;
+    acc[r] = warp_sum(acc[r]);
+    if (lane == 0)
+      out[row_base + r] = acc[r];
   }
 }
 
@@ -3118,8 +3227,13 @@ extern "C" int nemo_matmul_q8_0_gguf(const uint8_t* w, const float* x,
           <<<dim3(rows / 64, tiles_y), 256>>>(w, x, out, rows, k, n);
     return launch_ok("q8 gguf matmul wmma");
   }
-  const uint32_t token_tile = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
   const uint32_t rows_per_block = kThreads / 32;
+  if (n == 1) {
+    const dim3 g((rows + rows_per_block * 4 - 1) / (rows_per_block * 4));
+    matmul_q8_0_gguf_rows4_kernel<<<g, kThreads>>>(w, x, out, rows, k);
+    return launch_ok("q8 gguf matmul rows4");
+  }
+  const uint32_t token_tile = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
   const dim3 grid((rows + rows_per_block - 1) / rows_per_block,
                   (n + token_tile - 1) / token_tile);
   switch (token_tile) {
@@ -3150,6 +3264,11 @@ extern "C" int nemo_matmul_q6_k(const uint8_t* w, const float* x, float* out,
   if (k % 256 != 0)
     return 1;
   const uint32_t rows_per_block = kThreads / 32;
+  if (n == 1) {
+    const dim3 g((rows + rows_per_block * 4 - 1) / (rows_per_block * 4));
+    matmul_q6_k_rows4_kernel<<<g, kThreads>>>(w, x, out, rows, k);
+    return launch_ok("q6_k matmul rows4");
+  }
   const uint32_t token_tile = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
   const dim3 grid((rows + rows_per_block - 1) / rows_per_block,
                   (n + token_tile - 1) / token_tile);
