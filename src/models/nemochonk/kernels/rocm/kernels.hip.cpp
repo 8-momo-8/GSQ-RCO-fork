@@ -5111,6 +5111,139 @@ extern "C" int nemo_matmul_q8_0_gguf(const uint8_t* w, const float* x,
   return launch_ok("q8 gguf matmul");
 }
 
+__global__ void q6_k_to_q4_kernel(const uint8_t* __restrict__ w,
+                                  uint8_t* __restrict__ qs,
+                                  uint16_t* __restrict__ d, uint32_t rows,
+                                  uint32_t k) {
+  const uint32_t kb = k / 32;
+  const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (uint64_t)rows * kb)
+    return;
+  const uint32_t row = (uint32_t)(idx / kb);
+  const uint32_t b = (uint32_t)(idx % kb);
+  const uint32_t sb = b >> 3, ib = b & 7;
+  const uint64_t row_bytes = (uint64_t)(k / 256) * 210;
+  const uint8_t* blk = w + (uint64_t)row * row_bytes + (uint64_t)sb * 210;
+  float vals[32];
+#pragma unroll
+  for (uint32_t li = 0; li < 4; li++) {
+    const uint32_t l = ib * 4 + li;
+    const uint32_t within = l * 8;
+    const uint32_t half = within / 128;
+    const uint32_t w_within = within % 128;
+    const uint32_t segment = w_within / 32;
+    const uint32_t lane32_base = w_within % 32;
+    const uint32_t ql_base = half * 64;
+    const uint32_t ql_off =
+        ql_base + ((segment & 1u) ? 32u : 0u) + lane32_base;
+    const uint32_t qh_off = 128u + half * 32 + lane32_base;
+    const uint32_t scale_index =
+        (half * 8) + (lane32_base / 16) + (segment * 2);
+    const bool high_nibble = (segment & 2u) != 0;
+    const uint32_t qh_shift = 2 * (segment & 3u);
+    const float df =
+        f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
+    const float sc = (float)static_cast<std::int8_t>(blk[192 + scale_index]);
+    const float dsc = df * sc;
+#pragma unroll
+    for (uint32_t j = 0; j < 8; j++) {
+      const uint8_t qlb = blk[ql_off + j];
+      const uint8_t qhb = blk[qh_off + j];
+      const uint8_t low = high_nibble ? (qlb >> 4) : (qlb & 0x0f);
+      const uint32_t high = (qhb >> qh_shift) & 0x03u;
+      vals[li * 8 + j] =
+          dsc * ((float)(int)((high << 4) | low) - 32.0f);
+    }
+  }
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 32; i++)
+    amax = fmaxf(amax, fabsf(vals[i]));
+  const float scale = amax > 0.0f ? amax / 7.0f : 0.0f;
+  const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+  uint32_t w4[4] = {0, 0, 0, 0};
+#pragma unroll
+  for (int i = 0; i < 32; i++) {
+    int q = (int)rintf(vals[i] * inv);
+    q = max(-7, min(7, q));
+    w4[i / 8] |= (uint32_t)(q + 8) << (4 * (i % 8));
+  }
+  uint4* dst = reinterpret_cast<uint4*>(qs + idx * 16);
+  *dst = make_uint4(w4[0], w4[1], w4[2], w4[3]);
+  d[idx] = f32_to_f16_bits(scale);
+}
+
+__global__ __launch_bounds__(256) void q4_gemv_kernel(
+    const uint8_t* __restrict__ qs, const uint16_t* __restrict__ d,
+    const float* __restrict__ x, float* __restrict__ y, uint32_t rows,
+    uint32_t k) {
+  constexpr int kWaves = 8;
+  const uint32_t lane = threadIdx.x % 32;
+  const uint32_t wave = threadIdx.x / 32;
+  const uint32_t row0 = (blockIdx.x * kWaves + wave) * 2;
+  const uint32_t kb = k / 32;
+  float acc[2] = {};
+  for (uint32_t b = lane; b < kb; b += 32) {
+    uint4 q[2];
+    float sc[2];
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      const uint32_t row = min(row0 + r, rows - 1);
+      q[r] = *reinterpret_cast<const uint4*>(
+          qs + ((uint64_t)row * kb + b) * 16);
+      sc[r] = f16_to_f32(d[(uint64_t)row * kb + b]);
+    }
+    const float* xp = x + (uint64_t)b * 32;
+    float xv[32];
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      const float4 v = *reinterpret_cast<const float4*>(xp + 4 * i);
+      xv[4 * i] = v.x;
+      xv[4 * i + 1] = v.y;
+      xv[4 * i + 2] = v.z;
+      xv[4 * i + 3] = v.w;
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      const uint32_t w4[4] = {q[r].x, q[r].y, q[r].z, q[r].w};
+      float s = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 32; i++) {
+        const int nib =
+            (int)((w4[i / 8] >> (4 * (i % 8))) & 15u) - 8;
+        s = __fmaf_rn((float)nib, xv[i], s);
+      }
+      acc[r] = __fmaf_rn(sc[r], s, acc[r]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < 2; r++) {
+    const float v = warp_sum(acc[r]);
+    if (lane == 0 && row0 + r < rows)
+      y[row0 + r] = v;
+  }
+}
+
+extern "C" int nemo_q6_k_to_q4(const uint8_t* w, uint8_t* qs, uint16_t* d,
+                               uint32_t rows, uint32_t k) {
+  if (rows == 0 || k == 0 || k % 256 != 0)
+    return 1;
+  const uint64_t total = (uint64_t)rows * (k / 32);
+  const uint64_t blocks = (total + 255) / 256;
+  q6_k_to_q4_kernel<<<(uint32_t)blocks, 256>>>(w, qs, d, rows, k);
+  return launch_ok("q6_k to q4");
+}
+extern "C" int nemo_q4_gemv(const uint8_t* qs, const uint16_t* d,
+                            const float* x, float* y, uint32_t rows,
+                            uint32_t k) {
+  if (rows == 0 || k == 0 || k % 32 != 0)
+    return 1;
+  constexpr int kWaves = 8;
+  const uint32_t grid = (rows + kWaves * 2 - 1) / (kWaves * 2);
+  q4_gemv_kernel<<<grid, 256>>>(qs, d, x, y, rows, k);
+  return launch_ok("q4 gemv");
+}
+
 extern "C" int nemo_matmul_q6_k(const uint8_t* w, const float* x, float* out,
                                 uint32_t rows, uint32_t k, uint32_t n) {
   if (rows == 0 || k == 0 || n == 0)

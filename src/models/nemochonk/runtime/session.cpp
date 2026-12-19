@@ -1463,9 +1463,15 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
       *error = "NemoChonk MTP draft hidden readback failed";
     return false;
   }
-  if (!MatmulDense(m.output_, ws.mtp_out, ws.logits, 1, "mtp output head",
-                   error))
+  if (m.draft_head_qs_ != nullptr) {
+    if (!CheckKernel(nemo_q4_gemv(m.draft_head_qs_, m.draft_head_d_,
+                                  ws.mtp_out, ws.logits, kNVocab, kNEmbd),
+                     "mtp q4 output head", error))
+      return false;
+  } else if (!MatmulDense(m.output_, ws.mtp_out, ws.logits, 1,
+                          "mtp output head", error)) {
     return false;
+  }
   mtp_logits_.resize(kNVocab);
   if (hipMemcpy(mtp_logits_.data(), ws.logits,
                 (std::size_t)kNVocab * sizeof(float),

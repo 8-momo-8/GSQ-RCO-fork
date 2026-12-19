@@ -928,6 +928,29 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
   output_ = output;
   output_norm_ = output_norm;
   hc_head_read_ = hc_head_read;
+  if (options_.load_mtp && output.format == DenseFormat::kQ6_K &&
+      output.rows == kNVocab) {
+    const std::size_t kb = output.cols / 32;
+    const std::size_t qs_bytes = (std::size_t)output.rows * kb * 16;
+    const std::size_t d_bytes = (std::size_t)output.rows * kb * 2;
+    void* draft = nullptr;
+    if (hipMalloc(&draft, qs_bytes + d_bytes) == hipSuccess &&
+        draft != nullptr) {
+      auto* qs = static_cast<std::uint8_t*>(draft);
+      auto* dv = reinterpret_cast<std::uint16_t*>(qs + qs_bytes);
+      const int rc = nemo_q6_k_to_q4(
+          reinterpret_cast<const std::uint8_t*>(output.data), qs, dv,
+          output.rows, output.cols);
+      if (rc == 0) {
+        draft_head_allocation_ =
+            std::shared_ptr<void>(draft, [](void* p) { (void)hipFree(p); });
+        draft_head_qs_ = qs;
+        draft_head_d_ = dv;
+      } else {
+        (void)hipFree(draft);
+      }
+    }
+  }
   if (npu_) {
     std::string npu_error;
     if (!npu_->Warmup(&npu_error)) {

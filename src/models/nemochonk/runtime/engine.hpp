@@ -301,6 +301,9 @@ private:
 
   NemoOptions options_;
   std::shared_ptr<void> weight_allocation_;  // owns the device allocation
+  std::shared_ptr<void> draft_head_allocation_;
+  const std::uint8_t* draft_head_qs_{nullptr};
+  const std::uint16_t* draft_head_d_{nullptr};
   std::size_t weight_bytes_{0};
   std::unique_ptr<vision::VisionEncoder> vision_;
   std::unique_ptr<text::Tokenizer> tokenizer_;
