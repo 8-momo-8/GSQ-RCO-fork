@@ -1876,12 +1876,15 @@ struct TextGenerationScheduler::Impl {
       double min_repeat_fraction;
     };
     constexpr Scale kScales[] = {
-        // Tight loops: catch the first repeat of a short block early.
+        // Tight loops: catch the first repeat of a short block early. A loop
+        // that varies a word or two per line keeps most of its 8-gram
+        // shingles; requiring 96% missed short answer loops until they had
+        // repeated many times, while ordinary prose stays far below 80%.
         {.test_tokens = 64,
          .lag_tokens = 64,
          .max_baseline = 2048,
          .min_segment = 128,
-         .min_repeat_fraction = 0.96},
+         .min_repeat_fraction = 0.80},
         // Short-period loops: detectable just past one repeat period.
         {.test_tokens = 256,
          .lag_tokens = 256,

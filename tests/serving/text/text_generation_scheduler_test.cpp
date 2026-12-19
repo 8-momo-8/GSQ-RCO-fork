@@ -4602,6 +4602,29 @@ void TestRepeatedGenerationDrift() {
          "drifting repetition stops as repetition: " + drifted.stop_sequence);
   Expect(drifted.tokens.size() > 4096 && drifted.tokens.size() < drift.size(),
          "drift aborts early instead of running to the token limit");
+  // A short answer after a reasoning close: a 48-token line re-emitted with
+  // one changed token per copy (like the websearch-error retry loop) must
+  // stop on the tight scale before the 1,024-token scale can apply.
+  {
+    std::vector<std::uint32_t> short_drift;
+    for (std::uint32_t i = 0; i < 200; ++i)
+      short_drift.push_back(4000 + i);
+    short_drift.push_back(8);  // FakeRunner Tokenize("</think>") = 8
+    for (std::uint32_t i = 0; i < 40; ++i)
+      short_drift.push_back(6000 + i);
+    for (std::uint32_t rep = 0; rep < 10; ++rep)
+      for (std::uint32_t j = 0; j < 48; ++j)
+        short_drift.push_back(
+            20000 + j + (j == (rep * 7) % 48 ? 500000 + rep * 1000 : 0));
+    const auto short_drifted = submit(short_drift, short_drift.size());
+    Expect(short_drifted.finish_reason == Finish::kStopSequence &&
+               short_drifted.stop_sequence == "(repetition)",
+           "short answer drift stops as repetition: " +
+               short_drifted.stop_sequence);
+    Expect(short_drifted.tokens.size() > 248 &&
+               short_drifted.tokens.size() < 520,
+           "short answer drift aborts well before the answer grows long");
+  }
   // Long-period drift: a 600-token passage re-emitted with small
   // variations. Its period exceeds both the exact check's range and any
   // short novelty window; only the lagged baseline sees the repetition.
