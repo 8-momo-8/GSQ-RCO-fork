@@ -726,15 +726,27 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
             return false;
           prof_end(8, t_prep);
           auto t_up = prof_begin();
-          if (!CheckKernel(
-                  nemo_mxfp4_experts_wmma(
-                      l.experts_up, l.experts_up_scale, kNExpertPackedUpBytes,
-                      kNExpertScaleUpBytes, ws.moe_offsets, ws.moe_sorted,
-                      ws.moe_active, ws.moe_active_count, slots,
-                      ws.latent + (std::size_t)t0 * kNLatent, kNLatent,
-                      kNTopExperts, ws.moe_up, kExpertFF, kNLatent),
-                  "moe up wmma", error))
+          if (cn <= 16) {
+            if (!CheckKernel(
+                    nemo_mxfp4_gemv_experts_native(
+                        l.experts_up, l.experts_up_scale,
+                        kNExpertPackedUpBytes, kNExpertScaleUpBytes,
+                        ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
+                        ws.latent + (std::size_t)t0 * kNLatent, kNLatent,
+                        kNTopExperts, ws.moe_up, kExpertFF, kNLatent),
+                    "moe up gemv", error))
+              return false;
+          } else if (!CheckKernel(
+                         nemo_mxfp4_experts_wmma(
+                             l.experts_up, l.experts_up_scale,
+                             kNExpertPackedUpBytes, kNExpertScaleUpBytes,
+                             ws.moe_offsets, ws.moe_sorted, ws.moe_active,
+                             ws.moe_active_count, slots,
+                             ws.latent + (std::size_t)t0 * kNLatent, kNLatent,
+                             kNTopExperts, ws.moe_up, kExpertFF, kNLatent),
+                         "moe up wmma", error)) {
             return false;
+          }
           prof_end(9, t_up);
         } else if (!CheckKernel(
                        nemo_mxfp4_gemv_experts(
@@ -754,14 +766,26 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
         prof_end(10, t_act);
         if (m.experts_native_layout_) {
           auto t_down = prof_begin();
-          if (!CheckKernel(nemo_mxfp4_experts_wmma(
-                               l.experts_down, l.experts_down_scale,
-                               kNExpertPackedDownBytes, kNExpertScaleDownBytes,
-                               ws.moe_offsets, ws.moe_sorted, ws.moe_active,
-                               ws.moe_active_count, slots, ws.moe_up, kExpertFF,
-                               1, ws.moe_down, kNLatent, kExpertFF),
-                           "moe down wmma", error))
+          if (cn <= 16) {
+            if (!CheckKernel(
+                    nemo_mxfp4_gemv_experts_native(
+                        l.experts_down, l.experts_down_scale,
+                        kNExpertPackedDownBytes, kNExpertScaleDownBytes,
+                        ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
+                        ws.moe_up, kExpertFF, 1, ws.moe_down, kNLatent,
+                        kExpertFF),
+                    "moe down gemv", error))
+              return false;
+          } else if (!CheckKernel(
+                         nemo_mxfp4_experts_wmma(
+                             l.experts_down, l.experts_down_scale,
+                             kNExpertPackedDownBytes, kNExpertScaleDownBytes,
+                             ws.moe_offsets, ws.moe_sorted, ws.moe_active,
+                             ws.moe_active_count, slots, ws.moe_up, kExpertFF,
+                             1, ws.moe_down, kNLatent, kExpertFF),
+                         "moe down wmma", error)) {
             return false;
+          }
           prof_end(11, t_down);
         } else if (!CheckKernel(
                        nemo_mxfp4_gemv_experts(
@@ -1218,15 +1242,10 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
     return false;
   constexpr uint32_t kSlots = kNTopExperts;
   if (m.experts_native_layout_) {
-    if (!CheckKernel(nemo_moe_prep_routes(ws.route_ids, kSlots, kNExperts,
-                                          ws.moe_offsets, ws.moe_sorted,
-                                          ws.moe_active, ws.moe_active_count),
-                     "mtp draft moe prep", error) ||
-        !CheckKernel(
-            nemo_mxfp4_experts_wmma(
+    if (!CheckKernel(
+            nemo_mxfp4_gemv_experts_native(
                 l.experts_up, l.experts_up_scale, kNExpertPackedUpBytes,
-                kNExpertScaleUpBytes, ws.moe_offsets, ws.moe_sorted,
-                ws.moe_active, ws.moe_active_count, kSlots, ws.latent, kNLatent,
+                kNExpertScaleUpBytes, ws.route_ids, kSlots, ws.latent, kNLatent,
                 kNTopExperts, ws.moe_up, kExpertFF, kNLatent),
             "mtp draft moe up", error))
       return false;
@@ -1243,10 +1262,9 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
     return false;
   if (m.experts_native_layout_) {
     if (!CheckKernel(
-            nemo_mxfp4_experts_wmma(
+            nemo_mxfp4_gemv_experts_native(
                 l.experts_down, l.experts_down_scale, kNExpertPackedDownBytes,
-                kNExpertScaleDownBytes, ws.moe_offsets, ws.moe_sorted,
-                ws.moe_active, ws.moe_active_count, kSlots, ws.moe_up,
+                kNExpertScaleDownBytes, ws.route_ids, kSlots, ws.moe_up,
                 kExpertFF, 1, ws.moe_down, kNLatent, kExpertFF),
             "mtp draft moe down", error))
       return false;
