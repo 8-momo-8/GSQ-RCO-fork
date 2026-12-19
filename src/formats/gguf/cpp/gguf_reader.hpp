@@ -46,6 +46,7 @@ enum class GgmlType : std::uint16_t {
   kI32 = 26,
   kIQ1_M = 29,
   kBF16 = 30,
+  /// OCP MXFP4: 32 E2M1 values sharing one E8M0 scale (17 bytes).
   kMXFP4 = 39,
 };
 
