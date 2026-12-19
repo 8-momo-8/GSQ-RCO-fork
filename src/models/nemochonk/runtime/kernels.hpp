@@ -19,6 +19,10 @@ int nemo_matmul_bf16(const uint16_t* w, const float* x, float* out,
 /* F32 weight projection (small vectors/tensors converted on load). */
 int nemo_matmul_f32(const float* w, const float* x, float* out, uint32_t rows,
                     uint32_t k, uint32_t n);
+/* Same when every F32 weight is exactly representable in F16 (BF16 source):
+ * the zero low weight term is skipped; values are unchanged. */
+int nemo_matmul_f32_exact(const float* w, const float* x, float* out,
+                          uint32_t rows, uint32_t k, uint32_t n);
 
 /* Q8_0 weight projection: blocks of 32 [fp16 scale, 32 int8], row-major. */
 int nemo_matmul_q8_0(const uint8_t* w, const float* x, float* out,
@@ -92,6 +96,16 @@ int nemo_conv1d_silu_state(const float* qkv, const float* weight, float* state,
                            uint32_t kernel, float* snapshots,
                            uint64_t snapshot_stride, uint32_t capture_tokens);
 /* Fused GDP conv: reads normalized q/k/v directly (no packed qkv buffer). */
+
+int nemo_gdp_prep_fused(const float* q_raw, const float* k_raw,
+                        const float* v_raw, const float* conv_weight,
+                        float* conv_state, const float* alpha,
+                        const float* beta_logits, const float* dt_bias,
+                        const float* ssm_a, float* q_buf, float* k_buf,
+                        float* v_buf, float* g_buf, float* beta_buf,
+                        uint32_t n, float decay_min, int has_decay_min,
+                        float* snapshots, uint64_t snapshot_stride,
+                        uint32_t capture_tokens);
 int nemo_gdp_conv_direct(const float* q, const float* k, const float* v,
                          const float* weight, float* state, float* out,
                          uint32_t n, float* snapshots,
@@ -181,8 +195,8 @@ int nemo_iq_build_tiles(const int32_t* offsets, const int32_t* active,
 int nemo_iq_experts_gemm(int type, const uint8_t* w, uint64_t expert_bytes,
                          const int32_t* offsets, const int32_t* sorted_slots,
                          const int32_t* tiles, const uint32_t* n_tiles,
-                         const uint16_t* x, uint32_t x_div, uint16_t* y,
-                         uint32_t m, uint32_t k);
+                         uint32_t slots, const uint16_t* x, uint32_t x_div,
+                         uint16_t* y, uint32_t m, uint32_t k);
 
 int nemo_mxfp4_experts_grouped(
     const uint8_t* packed, const uint8_t* scales, uint64_t packed_expert_bytes,

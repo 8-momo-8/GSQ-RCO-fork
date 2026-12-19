@@ -832,10 +832,9 @@ void LaunchRoutedIq(const void* w0, const void* w1, const __half* x,
                     const std::int32_t* pad_bounds,
                     const std::int32_t* sorted_slots, std::uint32_t x_div,
                     __half* out, std::size_t m, std::size_t k,
-                    hipStream_t stream) {
+                    hipStream_t stream, std::uint32_t max_tiles) {
   const std::size_t rows = kPair ? 128 : 256;
-  constexpr unsigned kMaxTiles = 1024;
-  const dim3 grid(static_cast<unsigned int>((m + rows - 1) / rows), kMaxTiles);
+  const dim3 grid(static_cast<unsigned int>((m + rows - 1) / rows), max_tiles);
   hipLaunchKernelGGL(
       (RoutedIqKernel<kType, kPair, kSlots>), grid, dim3(kThreads), 0, stream,
       static_cast<const std::uint8_t*>(w0),
@@ -866,7 +865,7 @@ bool NemoRoutedIqGemm(const void* w, int type, const void* x,
                       const std::int32_t* pad_bounds,
                       const std::int32_t* sorted_slots, std::uint32_t x_div,
                       void* out, std::size_t m, std::size_t k,
-                      hipStream_t stream) {
+                      hipStream_t stream, std::uint32_t max_tiles) {
   if (!RoutedIqShape(w, reinterpret_cast<const __half*>(x),
                      reinterpret_cast<const __half*>(out), n_tiles, m, k))
     return false;
@@ -876,22 +875,22 @@ bool NemoRoutedIqGemm(const void* w, int type, const void* x,
     case WeightType::kIQ2_XXS:
       LaunchRoutedIq<WeightType::kIQ2_XXS, false>(
           w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div, oh,
-          m, k, stream);
+          m, k, stream, max_tiles);
       return true;
     case WeightType::kIQ2_XS:
       LaunchRoutedIq<WeightType::kIQ2_XS, false>(
           w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div, oh,
-          m, k, stream);
+          m, k, stream, max_tiles);
       return true;
     case WeightType::kIQ3_XXS:
       LaunchRoutedIq<WeightType::kIQ3_XXS, false>(
           w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div, oh,
-          m, k, stream);
+          m, k, stream, max_tiles);
       return true;
     case static_cast<WeightType>(39):
       LaunchRoutedIq<(WeightType)39, false>(
           w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div, oh,
-          m, k, stream);
+          m, k, stream, max_tiles);
       return true;
     default:
       return false;

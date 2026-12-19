@@ -69,6 +69,9 @@ bool NemoWorkspace::Init(uint32_t cap, uint32_t mchunk, uint32_t max_context,
 
   ok &= alloc_f32(&qkv, n * channels);
   ok &= alloc_f32(&gdp_conv, n * channels);
+  ok &= alloc_f32(&gdp_q_norm, n * kNGdpHeads * kNGdpD);
+  ok &= alloc_f32(&gdp_k_norm, n * kNGdpR * kNGdpHeads * kNGdpD);
+  ok &= alloc_f32(&gdp_v_norm, n * kNGdpR * kNGdpHeads * kNGdpD);
   ok &= alloc_f32(&gdp_q, n * kNGdpHeads * kNGdpD);
   ok &= alloc_f32(&gdp_k, n * kNGdpHeads * kNGdpR * kNGdpD);
   ok &= alloc_f32(&gdp_v, n * kNGdpHeads * kNGdpR * kNGdpD);

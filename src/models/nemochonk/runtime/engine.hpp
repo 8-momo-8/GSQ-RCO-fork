@@ -67,6 +67,7 @@ struct DenseWeight {
   // Matrix id in the NPU bfpgemm arena when this projection is offloaded;
   // -1 keeps the GPU kernel.
   int npu_id{-1};
+  bool f32_bf16_exact{false};
   [[nodiscard]] bool is_f32() const noexcept {
     return format == DenseFormat::kF32;
   }

@@ -1,7 +1,10 @@
 #include "src/models/nemochonk/runner.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <gufo/ext/cache.hpp>
@@ -776,6 +779,8 @@ public:
         working.rng_state() ^ 0x9e3779b97f4a7c15ull ^
         (static_cast<std::uint64_t>(position) * 0x100000001b3ull);
     std::string error;
+    const bool mtp_stats = std::getenv("NEMO_MTP_STATS") != nullptr;
+    const auto mtp_t0 = std::chrono::steady_clock::now();
     native.session->MtpBeginDrafts();
     for (std::uint32_t i = 0; i < drafts; ++i) {
       const int input =
@@ -790,6 +795,7 @@ public:
       draft_sampler.Accept(proposal.token);
       proposals.push_back(proposal);
     }
+    const auto mtp_t1 = std::chrono::steady_clock::now();
     std::array<int, kMaxVerifyTokens> chain{};
     chain[0] = static_cast<int>(anchor_token);
     for (std::uint32_t i = 0; i < drafts; ++i)
@@ -797,6 +803,7 @@ public:
     const std::uint32_t length = drafts + 1;
     if (!native.session->EvaluateVerify(chain.data(), length, position, &error))
       throw std::runtime_error("NemoChonk MTP verification failed: " + error);
+    const auto mtp_t2 = std::chrono::steady_clock::now();
     const auto& logits = native.session->LastLogits();
     std::vector<float> verify_logits;
     if (want_logprobs)
@@ -827,6 +834,17 @@ public:
                                     native.session->LastHidden().data(),
                                     &error))
       throw std::runtime_error("NemoChonk MTP catch-up failed: " + error);
+    if (mtp_stats) {
+      const auto mtp_t3 = std::chrono::steady_clock::now();
+      auto ms = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      std::fprintf(stderr,
+                   "nemo mtp drafts=%u accepted=%u draft=%.2f verify=%.2f "
+                   "catchup=%.2f ms\n",
+                   drafts, accepted_drafts, ms(mtp_t0, mtp_t1),
+                   ms(mtp_t1, mtp_t2), ms(mtp_t2, mtp_t3));
+    }
     if (residual && !stop)
       working.DeferSample(*residual);
     sampler.CopyDrawStateFrom(working);

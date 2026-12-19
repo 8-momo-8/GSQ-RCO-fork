@@ -246,10 +246,41 @@ struct Builder {
     DenseFormat format = DenseFormat::kBF16;
     std::size_t size = 0;
     switch (info->type) {
-      case GgmlType::kF32:
+      case GgmlType::kF32: {
+        const auto* src = static_cast<const std::uint32_t*>(info->data);
+        const std::size_t count = (std::size_t)rows * cols;
+        bool bf16_exact = true;
+        for (std::size_t i = 0; i < count; ++i) {
+          if ((src[i] & 0xffffu) != 0) {
+            bf16_exact = false;
+            break;
+          }
+        }
+        if (bf16_exact && !(npu != nullptr && npu_offload)) {
+          // Values came from BF16: store the exact BF16 high halves and use
+          // the native BF16 GEMV/WMMA kernels (half the weight bytes).
+          ConvertedUpload item;
+          item.bytes.resize(count * 2);
+          auto* dst = reinterpret_cast<std::uint16_t*>(item.bytes.data());
+          for (std::size_t i = 0; i < count; ++i)
+            dst[i] = static_cast<std::uint16_t>(src[i] >> 16);
+          item.offset = Reserve(item.bytes.size());
+          const std::size_t offset = item.offset;
+          converted.push_back(std::move(item));
+          out->rows = rows;
+          out->cols = cols;
+          out->format = DenseFormat::kBF16;
+          out->npu_id = -1;
+          out->f32_bf16_exact = false;
+          fixups.push_back([out, offset](char* base) {
+            out->data = reinterpret_cast<const std::uint16_t*>(base + offset);
+          });
+          return true;
+        }
         format = DenseFormat::kF32;
         size = (std::size_t)rows * cols * 4;
         break;
+      }
       case GgmlType::kBF16:
         format = DenseFormat::kBF16;
         size = (std::size_t)rows * cols * 2;
@@ -367,6 +398,7 @@ struct Builder {
     out->cols = cols;
     out->format = format;
     out->npu_id = -1;
+    out->f32_bf16_exact = false;
     if (npu != nullptr && npu_offload) {
       std::vector<std::uint16_t> bf16((std::size_t)rows * cols);
       if (format == DenseFormat::kQ8_0Gguf) {

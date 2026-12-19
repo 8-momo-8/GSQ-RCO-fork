@@ -65,6 +65,12 @@ constexpr uint32_t kKvLayerU16 = kKvDim + kKvDim + kIndexDim;  // 640
 bool HipMatmulDense(const DenseWeight& w, const float* x, float* out,
                     uint32_t n, const char* what, std::string* error) {
   if (w.format == DenseFormat::kF32) {
+    if (w.f32_bf16_exact && n >= 32) {
+      return CheckKernel(nemo_matmul_f32_exact(
+                             reinterpret_cast<const float*>(w.data), x, out,
+                             w.rows, w.cols, n),
+                         what, error);
+    }
     return CheckKernel(nemo_matmul_f32(reinterpret_cast<const float*>(w.data),
                                        x, out, w.rows, w.cols, n),
                        what, error);
@@ -511,14 +517,6 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
           snapshot_capture == 0
               ? nullptr
               : gdp_snapshots_ + layer_snapshot_offset + kNGdpStateFloats;
-      auto t_conv = prof_begin();
-      if (!CheckKernel(nemo_gdp_conv_direct(
-                           ws.gdp_q, ws.gdp_k, ws.gdp_v, l.ssm_conv1d.data,
-                           conv_state, ws.gdp_conv, n, snap_conv,
-                           gdp_snapshot_stride_, snapshot_capture),
-                       "gdp conv direct", error))
-        return false;
-      prof_end(17, t_conv);
       auto t_ab = prof_begin();
       if (!MatmulDense(l.ssm_alpha, ws.normed, ws.gdp_alpha, n, "gdp alpha",
                        error))
@@ -529,19 +527,22 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       prof_end(18, t_ab);
       auto t_prep = prof_begin();
       if (!CheckKernel(
-              nemo_gdp_prep(ws.gdp_conv, ws.gdp_alpha, ws.gdp_beta_logits,
-                            l.ssm_dt_b.data, l.ssm_a.data, ws.gdp_q, ws.gdp_k,
-                            ws.gdp_v, ws.gdp_g, ws.gdp_beta, n, m.decay_min_,
-                            m.has_decay_min_ ? 1 : 0),
-              "gdp prep", error))
+              nemo_gdp_prep_fused(
+                  ws.gdp_q, ws.gdp_k, ws.gdp_v, l.ssm_conv1d.data, conv_state,
+                  ws.gdp_alpha, ws.gdp_beta_logits, l.ssm_dt_b.data,
+                  l.ssm_a.data, ws.gdp_q_norm, ws.gdp_k_norm, ws.gdp_v_norm,
+                  ws.gdp_g, ws.gdp_beta, n, m.decay_min_,
+                  m.has_decay_min_ ? 1 : 0, snap_conv, gdp_snapshot_stride_,
+                  snapshot_capture),
+              "gdp prep fused", error))
         return false;
-      prof_end(19, t_prep);
+      prof_end(17, t_prep);
 
       auto t_rec = prof_begin();
       if (!CheckKernel(nemo_gdp_recurrence(
-                           ws.gdp_q, ws.gdp_k, ws.gdp_v, ws.gdp_g, ws.gdp_beta,
-                           rec_state, ws.gdp_raw, n, snap_state,
-                           gdp_snapshot_stride_, snapshot_capture),
+                           ws.gdp_q_norm, ws.gdp_k_norm, ws.gdp_v_norm,
+                           ws.gdp_g, ws.gdp_beta, rec_state, ws.gdp_raw, n,
+                           snap_state, gdp_snapshot_stride_, snapshot_capture),
                        "gdp recurrence", error))
         return false;
       prof_end(14, t_rec);
@@ -838,7 +839,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                  l.experts_up_type, l.experts_up,
                                  l.experts_up_bytes, ws.moe_offsets,
                                  ws.moe_sorted, ws.iq_tiles, ws.iq_ntiles,
-                                 ws.latent16, kNTopExperts, ws.moe_up16,
+                                 slots, ws.latent16, kNTopExperts, ws.moe_up16,
                                  kExpertFF, kNLatent),
                              "moe iq up", error))
               return false;
@@ -913,7 +914,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                  l.experts_down_type, l.experts_down,
                                  l.experts_down_bytes, ws.moe_offsets,
                                  ws.moe_sorted, ws.iq_tiles, ws.iq_ntiles,
-                                 ws.moe_up16, 1, ws.moe_down16, kNLatent,
+                                 slots, ws.moe_up16, 1, ws.moe_down16, kNLatent,
                                  kExpertFF),
                              "moe iq down", error) ||
                 !CheckKernel(nemo_f16_to_f32_rows(

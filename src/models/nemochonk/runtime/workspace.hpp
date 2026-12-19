@@ -30,6 +30,9 @@ struct NemoWorkspace {
 
   float* qkv{nullptr};
   float* gdp_conv{nullptr};
+  float* gdp_q_norm{nullptr};
+  float* gdp_k_norm{nullptr};
+  float* gdp_v_norm{nullptr};
   float* gdp_q{nullptr};
   float* gdp_k{nullptr};
   float* gdp_v{nullptr};
