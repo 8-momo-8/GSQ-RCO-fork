@@ -58,6 +58,9 @@ enum class DenseFormat : uint8_t {
 
 struct DenseWeight {
   const uint16_t* data{nullptr};
+  const uint8_t* q8_qs{nullptr};   // packed Q8_0 GGUF int8 rows [rows][q8_ldq]
+  const uint16_t* q8_d{nullptr};   // packed Q8_0 GGUF F16 scales [rows][cols/32]
+  uint32_t q8_ldq{0};
   uint32_t rows{0};
   uint32_t cols{0};
   DenseFormat format{DenseFormat::kBF16};

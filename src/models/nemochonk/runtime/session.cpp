@@ -77,8 +77,8 @@ bool HipMatmulDense(const DenseWeight& w, const float* x, float* out,
   }
   if (w.format == DenseFormat::kQ8_0Gguf) {
     return CheckKernel(
-        nemo_matmul_q8_0_gguf(reinterpret_cast<const uint8_t*>(w.data), x, out,
-                              w.rows, w.cols, n),
+        nemo_matmul_q8_0_gguf_packed(w.q8_qs, w.q8_d, w.q8_ldq, x, out,
+                                     w.rows, w.cols, n),
         what, error);
   }
   if (w.format == DenseFormat::kQ6_K) {
@@ -793,12 +793,16 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                   error))
             return false;
         } else {
+          auto t_prep = prof_begin();
           if (!CheckKernel(nemo_moe_prep_routes(
                                ws.route_ids + (std::size_t)t0 * kNTopExperts,
                                slots, kNExperts, ws.moe_offsets, ws.moe_sorted,
                                ws.moe_active, ws.moe_active_count),
-                           "moe prep routes", error) ||
-              !CheckKernel(nemo_gguf_experts_grouped(
+                           "moe prep routes", error))
+            return false;
+          prof_end(8, t_prep);
+          auto t_up = prof_begin();
+          if (!CheckKernel(nemo_gguf_experts_wmma(
                                l.experts_up_type, l.experts_up,
                                l.experts_up_bytes, ws.moe_offsets,
                                ws.moe_sorted, ws.moe_active,
@@ -806,8 +810,9 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                ws.latent + (std::size_t)t0 * kNLatent,
                                kNLatent, kNTopExperts, ws.moe_up, kExpertFF,
                                kNLatent),
-                           "moe up grouped", error))
+                           "moe up wmma", error))
             return false;
+          prof_end(9, t_up);
         }
         auto t_act = prof_begin();
         if (!CheckKernel(
@@ -848,14 +853,16 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                   "moe down", error))
             return false;
         } else {
-          if (!CheckKernel(nemo_gguf_experts_grouped(
+          auto t_down = prof_begin();
+          if (!CheckKernel(nemo_gguf_experts_wmma(
                                l.experts_down_type, l.experts_down,
                                l.experts_down_bytes, ws.moe_offsets,
                                ws.moe_sorted, ws.moe_active,
                                ws.moe_active_count, slots, ws.moe_up,
                                kExpertFF, 1, ws.moe_down, kNLatent, kExpertFF),
-                           "moe down grouped", error))
+                           "moe down wmma", error))
             return false;
+          prof_end(11, t_down);
         }
         auto t_reduce = prof_begin();
         if (!CheckKernel(nemo_moe_reduce(

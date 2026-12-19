@@ -26,6 +26,10 @@ int nemo_matmul_q8_0(const uint8_t* w, const float* x, float* out,
 /* GGUF row-major Q8_0 [fp16 scale, 32 int8] blocks of 34 bytes. */
 int nemo_matmul_q8_0_gguf(const uint8_t* w, const float* x, float* out,
                           uint32_t rows, uint32_t k, uint32_t n);
+/* Packed Q8_0 GGUF: int8 rows [rows][ldq] plus F16 scales [rows][k/32]. */
+int nemo_matmul_q8_0_gguf_packed(const uint8_t* qs, const uint16_t* d,
+                                 uint32_t ldq, const float* x, float* out,
+                                 uint32_t rows, uint32_t k, uint32_t n);
 /* GGUF Q6_K output head projection. */
 int nemo_matmul_q6_k(const uint8_t* w, const float* x, float* out,
                      uint32_t rows, uint32_t k, uint32_t n);
@@ -153,6 +157,16 @@ int nemo_gguf_experts_grouped(int type, const uint8_t* w,
                               const uint32_t* active_count, uint32_t slots,
                               const float* x, uint32_t x_slot, uint32_t x_div,
                               float* y, uint32_t m, uint32_t k);
+/* F16 WMMA prefill for GGUF expert tensors: groups routes per expert and
+ * reuses each expert's weights across up to 64 routed tokens per pass.
+ * type is 39 (MXFP4) or 16/17/18 (IQ2_XXS/IQ2_XS/IQ3_XXS). */
+int nemo_gguf_experts_wmma(int type, const uint8_t* w, uint64_t expert_bytes,
+                           const int32_t* offsets,
+                           const int32_t* sorted_slots,
+                           const int32_t* active_experts,
+                           const uint32_t* active_count, uint32_t slots,
+                           const float* x, uint32_t x_slot, uint32_t x_div,
+                           float* y, uint32_t m, uint32_t k);
 
 int nemo_mxfp4_experts_grouped(
     const uint8_t* packed, const uint8_t* scales, uint64_t packed_expert_bytes,

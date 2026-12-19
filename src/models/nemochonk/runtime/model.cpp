@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -253,14 +254,90 @@ struct Builder {
         format = DenseFormat::kBF16;
         size = (std::size_t)rows * cols * 2;
         break;
-      case GgmlType::kQ8_0:
+      case GgmlType::kQ8_0: {
         if (cols % 32 != 0) {
           Fail("tensor " + name + " is not Q8_0 aligned");
           return false;
         }
-        format = DenseFormat::kQ8_0Gguf;
-        size = (std::size_t)rows * (cols / 32) * 34;
-        break;
+        const std::uint32_t blocks = cols / 32;
+        const std::size_t gguf_size = (std::size_t)rows * blocks * 34;
+        if (info->size_bytes != gguf_size) {
+          Fail("tensor " + name + " has unexpected byte size");
+          return false;
+        }
+        const auto* src = static_cast<const std::uint8_t*>(info->data);
+        // Repack to the matrix-core kernels' SoA layout: int8 rows (padded
+        // when k is a multiple of 1024 to avoid DRAM-channel aliasing) and
+        // exact F16 block scales. Values are unchanged.
+        const std::uint32_t ldq =
+            (cols % 1024 == 0) ? cols + 256 : cols;
+        const std::size_t qs_bytes = (std::size_t)rows * ldq;
+        const std::size_t d_bytes = (std::size_t)rows * blocks * 2;
+        ConvertedUpload item;
+        item.bytes.resize(qs_bytes + d_bytes);
+        std::uint8_t* dst_qs = item.bytes.data();
+        std::uint16_t* dst_d =
+            reinterpret_cast<std::uint16_t*>(item.bytes.data() + qs_bytes);
+        const unsigned nt = std::max(1u, std::thread::hardware_concurrency());
+        std::vector<std::thread> workers;
+        workers.reserve(nt);
+        for (unsigned ti = 0; ti < nt; ++ti) {
+          workers.emplace_back([&, ti]() {
+            for (std::uint32_t r = ti; r < rows; r += nt) {
+              const std::uint8_t* srow =
+                  src + (std::size_t)r * blocks * 34;
+              std::uint8_t* qrow = dst_qs + (std::size_t)r * ldq;
+              std::uint16_t* drow = dst_d + (std::size_t)r * blocks;
+              for (std::uint32_t b = 0; b < blocks; ++b) {
+                const std::uint8_t* blk = srow + (std::size_t)b * 34;
+                drow[b] = static_cast<std::uint16_t>(blk[0] | (blk[1] << 8));
+                std::memcpy(qrow + (std::size_t)b * 32, blk + 2, 32);
+              }
+            }
+          });
+        }
+        for (auto& t : workers) t.join();
+        item.offset = Reserve(item.bytes.size());
+        const std::size_t offset = item.offset;
+        converted.push_back(std::move(item));
+        out->rows = rows;
+        out->cols = cols;
+        out->format = DenseFormat::kQ8_0Gguf;
+        out->npu_id = -1;
+        out->data = nullptr;
+        out->q8_ldq = ldq;
+        if (npu != nullptr && npu_offload) {
+          std::vector<std::uint16_t> npu_bf16((std::size_t)rows * cols);
+          for (std::uint32_t r = 0; r < rows; ++r)
+            for (std::uint32_t b = 0; b < blocks; ++b) {
+              const std::uint8_t* blk =
+                  src + ((std::size_t)r * blocks + b) * 34;
+              std::uint16_t d_bits;
+              std::memcpy(&d_bits, blk, 2);
+              const float d = F16BitsToFloat(d_bits);
+              for (int j = 0; j < 32; ++j)
+                npu_bf16[(std::size_t)r * cols + b * 32 + j] =
+                    Bf16Bits(d * static_cast<float>(
+                                    static_cast<std::int8_t>(blk[2 + j])));
+            }
+          std::string npu_error;
+          const int id = npu->UploadBf16(
+              rows, cols,
+              reinterpret_cast<const std::uint8_t*>(npu_bf16.data()),
+              DenseNpu::RowOrder{}, &npu_error);
+          if (id < 0) {
+            Fail("NPU upload of " + name + " failed: " + npu_error);
+            return false;
+          }
+          out->npu_id = id;
+        }
+        fixups.push_back([out, offset, qs_bytes](char* base) {
+          out->q8_qs = reinterpret_cast<const std::uint8_t*>(base + offset);
+          out->q8_d =
+              reinterpret_cast<const std::uint16_t*>(base + offset + qs_bytes);
+        });
+        return true;
+      }
       case GgmlType::kQ5_K:
         if (cols % 256 != 0) {
           Fail("tensor " + name + " is not Q5_K aligned");
