@@ -130,7 +130,7 @@ struct NemoLayerWeights {
 
 struct NemoOptions {
   uint32_t max_context{4096};
-  uint32_t prefill_batch{2048};
+  uint32_t prefill_batch{4096};
   bool load_mtp{false};
   std::string mtp_path;
   bool dense_q8{true};

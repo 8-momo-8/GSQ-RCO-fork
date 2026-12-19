@@ -5522,7 +5522,8 @@ static int matmul_q8_packed_impl(
     // activation panel (F32) or weight panel is streamed once per sweep.
     constexpr std::uint64_t kL2Bytes = std::uint64_t{32} << 20;
     const std::uint64_t act_bytes =
-        std::uint64_t{n} * k * sizeof(float);
+        std::uint64_t{n} * k * (x_half != nullptr ? sizeof(uint16_t)
+                                                  : sizeof(float));
     const std::uint64_t weight_bytes =
         std::uint64_t{rows} * ldq + std::uint64_t{rows} * (k / 32) * 2;
     const std::uint64_t normal_cost =
