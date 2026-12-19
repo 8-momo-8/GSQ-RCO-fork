@@ -51,6 +51,9 @@ enum class DenseFormat : uint8_t {
   kBF16 = 0,
   kF32 = 1,
   kQ8_0 = 2,
+  kQ8_0Gguf = 3,
+  kQ5_K = 4,
+  kQ6_K = 5,
 };
 
 struct DenseWeight {
@@ -107,6 +110,10 @@ struct NemoLayerWeights {
   VecF32 moe_routed_norm, moe_pre_exp_norm;
   const uint8_t* experts_up{nullptr};
   const uint8_t* experts_down{nullptr};
+  uint16_t experts_up_type{39};
+  uint16_t experts_down_type{39};
+  uint64_t experts_up_bytes{0};
+  uint64_t experts_down_bytes{0};
   // Native safetensors layout: packed nibble weights separately from E8M0
   // per-32 scale bytes, both expert-major and row-major within an expert.
   const uint8_t* experts_up_scale{nullptr};

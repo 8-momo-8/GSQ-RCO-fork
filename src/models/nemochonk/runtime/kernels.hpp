@@ -23,6 +23,16 @@ int nemo_matmul_f32(const float* w, const float* x, float* out, uint32_t rows,
 /* Q8_0 weight projection: blocks of 32 [fp16 scale, 32 int8], row-major. */
 int nemo_matmul_q8_0(const uint8_t* w, const float* x, float* out,
                      uint32_t rows, uint32_t k, uint32_t n);
+/* GGUF row-major Q8_0 [fp16 scale, 32 int8] blocks of 34 bytes. */
+int nemo_matmul_q8_0_gguf(const uint8_t* w, const float* x, float* out,
+                          uint32_t rows, uint32_t k, uint32_t n);
+/* GGUF Q6_K output head projection. */
+int nemo_matmul_q6_k(const uint8_t* w, const float* x, float* out,
+                     uint32_t rows, uint32_t k, uint32_t n);
+/* GGUF Q5_K embedding row gather into the three initial streams. */
+int nemo_embed_gather_streams_q5_k(const uint8_t* table, const int32_t* tokens,
+                                   float* s0, float* s1, float* s2, uint32_t n,
+                                   uint32_t dim);
 
 /* out[r][i] = weight[i] * x[r][i] / sqrt(mean(x[r]^2) + eps). */
 int nemo_rms_norm(const float* x, const float* weight, float* out,
@@ -129,6 +139,12 @@ int nemo_moe_prep_routes(const int32_t* ids, uint32_t slots, uint32_t n_experts,
 
 /* Grouped native MXFP4 experts over the sorted slot list. x holds the input
  * row of slot / x_div; token_tile is 1, 2, 4 or 8. */
+/* GGUF IQ expert GEMV: type is GGML type 16/17/18 (IQ2_XXS/IQ2_XS/IQ3_XXS). */
+int nemo_iq_gemv_experts(int type, const uint8_t* w, uint64_t expert_bytes,
+                         const int32_t* ids, uint32_t slots, const float* x,
+                         uint32_t x_slot, uint32_t slots_per_x, float* y,
+                         uint32_t m, uint32_t k);
+
 int nemo_mxfp4_experts_grouped(
     const uint8_t* packed, const uint8_t* scales, uint64_t packed_expert_bytes,
     uint64_t scale_expert_bytes, const int32_t* offsets,

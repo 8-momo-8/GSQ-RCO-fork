@@ -107,8 +107,43 @@ struct ConvertedUpload {
   std::size_t offset;
 };
 
+std::uint16_t Bf16Bits(float value) {
+  std::uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return static_cast<std::uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >>
+                                    16);
+}
+
+float F16BitsToFloat(std::uint16_t bits) {
+  const std::uint32_t sign = (std::uint32_t)(bits & 0x8000u) << 16;
+  const std::uint32_t exp = (bits >> 10) & 0x1fu;
+  const std::uint32_t mant = bits & 0x3ffu;
+  std::uint32_t out;
+  if (exp == 0) {
+    if (mant == 0) {
+      out = sign;
+    } else {
+      int e = -1;
+      std::uint32_t m = mant;
+      do {
+        e++;
+        m <<= 1;
+      } while ((m & 0x400u) == 0);
+      out = sign | (std::uint32_t)(127 - 15 - e) << 23 | (m & 0x3ffu) << 13;
+    }
+  } else if (exp == 31) {
+    out = sign | 0x7f800000u | mant << 13;
+  } else {
+    out = sign | (exp + 127 - 15) << 23 | mant << 13;
+  }
+  float v;
+  std::memcpy(&v, &out, sizeof(v));
+  return v;
+}
+
 struct Builder {
   const GgufReader& reader;
+  DenseNpu* npu;
   std::string* error;
   bool ok{true};
   std::size_t bytes{0};
@@ -160,13 +195,51 @@ struct Builder {
   }
 
   bool BindDense(const std::string& name, DenseWeight* out, std::uint32_t rows,
-                 std::uint32_t cols) {
+                 std::uint32_t cols, bool npu_offload = false) {
     const auto* info =
-        Find(name, {cols, rows}, {GgmlType::kBF16, GgmlType::kF32});
+        Find(name, {cols, rows},
+             {GgmlType::kBF16, GgmlType::kF32, GgmlType::kQ8_0,
+              GgmlType::kQ5_K, GgmlType::kQ6_K});
     if (info == nullptr)
       return false;
-    const bool is_f32 = info->type == GgmlType::kF32;
-    const std::size_t size = (std::size_t)rows * cols * (is_f32 ? 4 : 2);
+    DenseFormat format = DenseFormat::kBF16;
+    std::size_t size = 0;
+    switch (info->type) {
+      case GgmlType::kF32:
+        format = DenseFormat::kF32;
+        size = (std::size_t)rows * cols * 4;
+        break;
+      case GgmlType::kBF16:
+        format = DenseFormat::kBF16;
+        size = (std::size_t)rows * cols * 2;
+        break;
+      case GgmlType::kQ8_0:
+        if (cols % 32 != 0) {
+          Fail("tensor " + name + " is not Q8_0 aligned");
+          return false;
+        }
+        format = DenseFormat::kQ8_0Gguf;
+        size = (std::size_t)rows * (cols / 32) * 34;
+        break;
+      case GgmlType::kQ5_K:
+        if (cols % 256 != 0) {
+          Fail("tensor " + name + " is not Q5_K aligned");
+          return false;
+        }
+        format = DenseFormat::kQ5_K;
+        size = (std::size_t)rows * (cols / 256) * 176;
+        break;
+      case GgmlType::kQ6_K:
+        if (cols % 256 != 0) {
+          Fail("tensor " + name + " is not Q6_K aligned");
+          return false;
+        }
+        format = DenseFormat::kQ6_K;
+        size = (std::size_t)rows * (cols / 256) * 210;
+        break;
+      default:
+        return false;
+    }
     if (info->size_bytes != size) {
       Fail("tensor " + name + " has unexpected byte size");
       return false;
@@ -175,7 +248,46 @@ struct Builder {
     raw.push_back({info->data, size, offset, "dense"});
     out->rows = rows;
     out->cols = cols;
-    out->format = is_f32 ? DenseFormat::kF32 : DenseFormat::kBF16;
+    out->format = format;
+    out->npu_id = -1;
+    if (npu != nullptr && npu_offload) {
+      std::vector<std::uint16_t> bf16((std::size_t)rows * cols);
+      if (format == DenseFormat::kQ8_0Gguf) {
+        const auto* bytes = static_cast<const std::uint8_t*>(info->data);
+        const std::uint32_t blocks = cols / 32;
+        for (std::uint32_t r = 0; r < rows; ++r)
+          for (std::uint32_t b = 0; b < blocks; ++b) {
+            const std::uint8_t* blk = bytes + ((std::size_t)r * blocks + b) * 34;
+            std::uint16_t d_bits;
+            std::memcpy(&d_bits, blk, 2);
+            const float d = F16BitsToFloat(d_bits);
+            for (int j = 0; j < 32; ++j) {
+              const float q = static_cast<float>(
+                  static_cast<std::int8_t>(blk[2 + j]));
+              bf16[(std::size_t)r * cols + b * 32 + j] =
+                  Bf16Bits(d * q);
+            }
+          }
+      } else if (format == DenseFormat::kF32) {
+        const auto* src = static_cast<const float*>(info->data);
+        for (std::size_t i = 0; i < bf16.size(); ++i)
+          bf16[i] = Bf16Bits(src[i]);
+      } else if (format == DenseFormat::kBF16) {
+        std::memcpy(bf16.data(), info->data, bf16.size() * 2);
+      } else {
+        Fail("NPU upload of " + name + " does not support this format");
+        return false;
+      }
+      std::string npu_error;
+      const int id = npu->UploadBf16(
+          rows, cols, reinterpret_cast<const std::uint8_t*>(bf16.data()),
+          DenseNpu::RowOrder{}, &npu_error);
+      if (id < 0) {
+        Fail("NPU upload of " + name + " failed: " + npu_error);
+        return false;
+      }
+      out->npu_id = id;
+    }
     fixups.push_back([out, offset](char* base) {
       out->data = reinterpret_cast<const std::uint16_t*>(base + offset);
     });
@@ -252,20 +364,54 @@ struct Builder {
 
   bool BindExperts(const std::string& name, const uint8_t** out,
                    std::uint32_t cols, std::uint32_t rows,
-                   std::uint32_t experts) {
-    const auto* info = Find(name, {cols, rows, experts}, {GgmlType::kMXFP4});
+                   std::uint32_t experts, uint16_t* out_type,
+                   uint64_t* out_bytes) {
+    const auto* info = Find(
+        name, {cols, rows, experts},
+        {GgmlType::kMXFP4, GgmlType::kIQ2_XXS, GgmlType::kIQ2_XS,
+         GgmlType::kIQ3_XXS});
     if (info == nullptr)
       return false;
-    const std::uint64_t expected =
-        (std::uint64_t)experts * rows * (cols / 32) * 17;
+    std::uint32_t qk = 32;
+    std::uint32_t block_bytes = 17;
+    switch (info->type) {
+      case GgmlType::kMXFP4:
+        qk = 32;
+        block_bytes = 17;
+        break;
+      case GgmlType::kIQ2_XXS:
+        qk = 256;
+        block_bytes = 66;
+        break;
+      case GgmlType::kIQ2_XS:
+        qk = 256;
+        block_bytes = 74;
+        break;
+      case GgmlType::kIQ3_XXS:
+        qk = 256;
+        block_bytes = 98;
+        break;
+      default:
+        return false;
+    }
+    if (cols % qk != 0) {
+      Fail("tensor " + name + " is not aligned for its expert format");
+      return false;
+    }
+    const std::uint64_t expected = (std::uint64_t)experts * rows * (cols / qk) *
+                                   block_bytes;
     if (info->size_bytes != expected) {
-      Fail("tensor " + name + " has unexpected MXFP4 byte size");
+      Fail("tensor " + name + " has unexpected expert byte size");
       return false;
     }
     const std::size_t offset = Reserve(info->size_bytes);
     raw.push_back({info->data, info->size_bytes, offset, "experts"});
+    if (out_type != nullptr)
+      *out_type = static_cast<uint16_t>(info->type);
+    if (out_bytes != nullptr)
+      *out_bytes = info->size_bytes / experts;
     fixups.push_back([out, offset](char* base) {
-      *out = reinterpret_cast<const std::uint8_t*>(base + offset);
+      *out = reinterpret_cast<const uint8_t*>(base + offset);
     });
     return true;
   }
@@ -288,9 +434,13 @@ NemoModel::~NemoModel() = default;
 
 bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
   if (options_.npu) {
-    if (error)
-      *error = "NemoChonk --npu requires the safetensors model directory";
-    return false;
+    std::string npu_error;
+    npu_ = DenseNpu::Create(&npu_error);
+    if (!npu_) {
+      if (error)
+        *error = "NemoChonk NPU unavailable: " + npu_error;
+      return false;
+    }
   }
   std::string why;
   auto reader = GgufReader::OpenFile(path, &why);
@@ -338,7 +488,7 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
     return false;
   }
 
-  Builder b{*reader, error};
+  Builder b{*reader, npu_.get(), error};
   auto& layers = layers_;
   n_gdp_layers_ = 0;
   n_attention_layers_ = 0;
@@ -368,11 +518,12 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
     b.BindVec(p + "attn_norm.weight", &l.attn_norm, kNEmbd);
     bind_hc(i, l, false);
     if (is_gdp) {
-      b.BindDense(p + "attn_q.weight", &l.gdp_wq, kNGdpHeads * kNGdpD, kNEmbd);
+      b.BindDense(p + "attn_q.weight", &l.gdp_wq, kNGdpHeads * kNGdpD, kNEmbd,
+                  true);
       b.BindDense(p + "attn_k.weight", &l.gdp_wk, kNGdpHeads * kNGdpR * kNGdpD,
-                  kNEmbd);
+                  kNEmbd, true);
       b.BindDense(p + "attn_v.weight", &l.gdp_wv, kNGdpHeads * kNGdpR * kNGdpV,
-                  kNEmbd);
+                  kNEmbd, true);
       b.BindDense(p + "attn_output.weight", &l.gdp_wo, kNEmbd,
                   kNGdpHeads * kNGdpV);
       b.BindDense(p + "attn_gate.weight", &l.gdp_wg, kNGdpHeads * kNGdpV,
@@ -431,9 +582,11 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
         b.BindDense(p + "ffn_down_shexp.weight", &l.moe_shared_down, kNEmbd,
                     kExpertFF);
         b.BindExperts(p + "ffn_up_exps.weight", &l.experts_up, kNLatent,
-                      kExpertFF, kNExperts);
+                      kExpertFF, kNExperts, &l.experts_up_type,
+                      &l.experts_up_bytes);
         b.BindExperts(p + "ffn_down_exps.weight", &l.experts_down, kExpertFF,
-                      kNLatent, kNExperts);
+                      kNLatent, kNExperts, &l.experts_down_type,
+                      &l.experts_down_bytes);
       } else if (reader->FindTensor(p + "ffn_up.weight") != nullptr) {
         b.BindDense(p + "ffn_up.weight", &l.ffn_up, 12288, kNEmbd);
         b.BindDense(p + "ffn_down.weight", &l.ffn_down, kNEmbd, 12288);
@@ -477,9 +630,10 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
     b.BindDense(p + "ffn_down_shexp.weight", &l.moe_shared_down, kNEmbd,
                 kExpertFF);
     b.BindExperts(p + "ffn_up_exps.weight", &l.experts_up, kNLatent, kExpertFF,
-                  kNExperts);
+                  kNExperts, &l.experts_up_type, &l.experts_up_bytes);
     b.BindExperts(p + "ffn_down_exps.weight", &l.experts_down, kExpertFF,
-                  kNLatent, kNExperts);
+                  kNLatent, kNExperts, &l.experts_down_type,
+                  &l.experts_down_bytes);
   }
 
   // Global tensors.
@@ -556,6 +710,14 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
   output_ = output;
   output_norm_ = output_norm;
   hc_head_read_ = hc_head_read;
+  if (npu_) {
+    std::string npu_error;
+    if (!npu_->Warmup(&npu_error)) {
+      if (error)
+        *error = "NemoChonk NPU warmup failed: " + npu_error;
+      return false;
+    }
+  }
   return true;
 }
 

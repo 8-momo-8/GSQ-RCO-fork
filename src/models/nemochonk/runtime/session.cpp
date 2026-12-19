@@ -75,8 +75,38 @@ bool HipMatmulDense(const DenseWeight& w, const float* x, float* out,
                          w.rows, w.cols, n),
         what, error);
   }
+  if (w.format == DenseFormat::kQ8_0Gguf) {
+    return CheckKernel(
+        nemo_matmul_q8_0_gguf(reinterpret_cast<const uint8_t*>(w.data), x, out,
+                              w.rows, w.cols, n),
+        what, error);
+  }
+  if (w.format == DenseFormat::kQ6_K) {
+    return CheckKernel(nemo_matmul_q6_k(
+                           reinterpret_cast<const uint8_t*>(w.data), x, out,
+                           w.rows, w.cols, n),
+                       what, error);
+  }
+  if (w.format == DenseFormat::kQ5_K)
+    return false;
   return CheckKernel(nemo_matmul_bf16(w.data, x, out, w.rows, w.cols, n), what,
                      error);
+}
+
+bool LaunchGgufExperts(uint16_t type, const uint8_t* w, uint64_t expert_bytes,
+                       const int32_t* ids, uint32_t slots, const float* x,
+                       uint32_t x_slot, uint32_t slots_per_x, float* y,
+                       uint32_t m, uint32_t k, const char* what,
+                       std::string* error) {
+  if (type == 39u) {
+    return CheckKernel(nemo_mxfp4_gemv_experts(w, expert_bytes, ids, slots, x,
+                                               x_slot, slots_per_x, y, m, k),
+                       what, error);
+  }
+  return CheckKernel(nemo_iq_gemv_experts(static_cast<int>(type), w,
+                                          expert_bytes, ids, slots, x, x_slot,
+                                          slots_per_x, y, m, k),
+                     what, error);
 }
 
 // BfpGemm's fixed dispatch overhead only pays off on prefill-sized batches;
@@ -368,7 +398,13 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
   };
 
   auto t_emb = prof_begin();
-  if (m.token_embd_.is_q8()) {
+  if (m.token_embd_.format == DenseFormat::kQ5_K) {
+    if (!CheckKernel(nemo_embed_gather_streams_q5_k(
+                         reinterpret_cast<const uint8_t*>(m.token_embd_.data),
+                         ws.token_ids, ws.s0, ws.s1, ws.s2, n, kNEmbd),
+                     "embed gather q5_k", error))
+      return false;
+  } else if (m.token_embd_.is_q8()) {
     if (!CheckKernel(nemo_embed_gather_streams_q8(
                          reinterpret_cast<const uint8_t*>(m.token_embd_.data),
                          ws.token_ids, ws.s0, ws.s1, ws.s2, n, kNEmbd),
@@ -748,13 +784,12 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
             return false;
           }
           prof_end(9, t_up);
-        } else if (!CheckKernel(
-                       nemo_mxfp4_gemv_experts(
-                           l.experts_up, kNExpertBytesPerUp,
-                           ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
-                           ws.latent + (std::size_t)t0 * kNLatent, kNLatent,
-                           kNTopExperts, ws.moe_up, kExpertFF, kNLatent),
-                       "moe up", error)) {
+        } else if (!LaunchGgufExperts(
+                       l.experts_up_type, l.experts_up, l.experts_up_bytes,
+                       ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
+                       ws.latent + (std::size_t)t0 * kNLatent, kNLatent,
+                       kNTopExperts, ws.moe_up, kExpertFF, kNLatent, "moe up",
+                       error)) {
           return false;
         }
         auto t_act = prof_begin();
@@ -787,12 +822,11 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
             return false;
           }
           prof_end(11, t_down);
-        } else if (!CheckKernel(
-                       nemo_mxfp4_gemv_experts(
-                           l.experts_down, kNExpertBytesPerDown,
-                           ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
-                           ws.moe_up, kExpertFF, 1, ws.moe_down, kNLatent,
-                           kExpertFF),
+        } else if (!LaunchGgufExperts(
+                       l.experts_down_type, l.experts_down,
+                       l.experts_down_bytes,
+                       ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
+                       ws.moe_up, kExpertFF, 1, ws.moe_down, kNLatent, kExpertFF,
                        "moe down", error)) {
           return false;
         }
@@ -1249,11 +1283,10 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
                 kNTopExperts, ws.moe_up, kExpertFF, kNLatent),
             "mtp draft moe up", error))
       return false;
-  } else if (!CheckKernel(nemo_mxfp4_gemv_experts(
-                              l.experts_up, kNExpertBytesPerUp, ws.route_ids,
-                              kSlots, ws.latent, kNLatent, kNTopExperts,
-                              ws.moe_up, kExpertFF, kNLatent),
-                          "mtp draft moe up", error)) {
+  } else if (!LaunchGgufExperts(
+                 l.experts_up_type, l.experts_up, l.experts_up_bytes,
+                 ws.route_ids, kSlots, ws.latent, kNLatent, kNTopExperts,
+                 ws.moe_up, kExpertFF, kNLatent, "mtp draft moe up", error)) {
     return false;
   }
   if (!CheckKernel(nemo_relu_sqr_clamp(
@@ -1268,11 +1301,10 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
                 kExpertFF, 1, ws.moe_down, kNLatent, kExpertFF),
             "mtp draft moe down", error))
       return false;
-  } else if (!CheckKernel(
-                 nemo_mxfp4_gemv_experts(
-                     l.experts_down, kNExpertBytesPerDown, ws.route_ids, kSlots,
-                     ws.moe_up, kExpertFF, 1, ws.moe_down, kNLatent, kExpertFF),
-                 "mtp draft moe down", error)) {
+  } else if (!LaunchGgufExperts(
+                 l.experts_down_type, l.experts_down, l.experts_down_bytes,
+                 ws.route_ids, kSlots, ws.moe_up, kExpertFF, 1, ws.moe_down,
+                 kNLatent, kExpertFF, "mtp draft moe down", error)) {
     return false;
   }
   if (!CheckKernel(nemo_moe_reduce(ws.moe_down, ws.route_weights, ws.latent, 1,

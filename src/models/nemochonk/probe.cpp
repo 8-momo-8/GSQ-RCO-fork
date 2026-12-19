@@ -42,8 +42,26 @@ bool ProbeMistralSafetensorsDirectory(const std::filesystem::path& root) {
 }  // namespace
 
 bool ProbeNemoChonkNativeGguf(const core::GgufReader& reader) {
-  return reader.GetMetadataString("general.architecture").value_or("") ==
-         "nemochonk";
+  if (reader.GetMetadataString("general.architecture").value_or("") !=
+      "nemochonk")
+    return false;
+  // Upstream nemochonk-nano serves the standard Q8_0-dense + MXFP4-expert
+  // Unsloth files; this extension takes the mixed-precision builds with IQ
+  // experts or K-quant embeddings/heads (and BF16 dense checkpoints).
+  for (const auto& tensor : reader.GetTensors()) {
+    switch (tensor.type) {
+      case core::GgmlType::kIQ2_XXS:
+      case core::GgmlType::kIQ2_XS:
+      case core::GgmlType::kIQ3_XXS:
+      case core::GgmlType::kQ5_K:
+      case core::GgmlType::kQ6_K:
+      case core::GgmlType::kBF16:
+        return true;
+      default:
+        break;
+    }
+  }
+  return false;
 }
 
 std::optional<sampling::TextSamplingDefaults> NemoChonkSamplingDefaults() {
