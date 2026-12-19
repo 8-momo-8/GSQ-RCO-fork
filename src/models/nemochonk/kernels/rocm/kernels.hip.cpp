@@ -3256,6 +3256,104 @@ __global__ __launch_bounds__(256) void matmul_q6_k_kernel(
   }
 }
 
+template<uint32_t kTT, uint32_t kRows = 8>
+__global__ __launch_bounds__(256) void matmul_q6_k_shared_tokens_kernel(
+    const uint8_t* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ out, uint32_t rows, uint32_t k, uint32_t n) {
+  __shared__ float xsh[kTT][8][32];
+  const uint32_t warp = threadIdx.x / warpSize;
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t row_base = (blockIdx.x * 8 + warp) * kRows;
+  if (row_base >= rows)
+    return;
+  const uint32_t row_count = min(kRows, rows - row_base);
+  const uint32_t t0 = blockIdx.y * kTT;
+  const uint32_t tn = min(kTT, n - t0);
+  const uint32_t blocks = k / 256;
+  const uint64_t row_bytes = (uint64_t)blocks * 210;
+  const uint32_t within = lane * 8;
+  const uint32_t half = within / 128;
+  const uint32_t w_within = within % 128;
+  const uint32_t segment = w_within / 32;
+  const uint32_t lane32_base = w_within % 32;
+  const uint32_t ql_base = half * 64;
+  const uint32_t ql_off = ql_base + ((segment & 1u) ? 32u : 0u) + lane32_base;
+  const uint32_t qh_off = 128u + half * 32 + lane32_base;
+  const uint32_t scale_index =
+      (half * 8) + (lane32_base / 16) + (segment * 2);
+  const bool high_nibble = (segment & 2u) != 0;
+  const uint32_t qh_shift = 2 * (segment & 3u);
+  const uint8_t* rp[kRows];
+#pragma unroll
+  for (uint32_t r = 0; r < kRows; r++)
+    if (r < row_count)
+      rp[r] = w + (uint64_t)(row_base + r) * row_bytes;
+  float acc[kRows][kTT] = {};
+  for (uint32_t b = 0; b < blocks; b++) {
+    // Stage this 256-element K block for all tokens once per row block.
+    for (uint32_t t = 0; t < tn; t++) {
+      const uint32_t d = threadIdx.x;
+      const float v = x[(uint64_t)(t0 + t) * k + (uint64_t)b * 256 + d];
+      xsh[t][d & 7][d >> 3] = v;
+    }
+    __syncthreads();
+    float xv[kTT][8];
+#pragma unroll
+    for (uint32_t t = 0; t < kTT; t++)
+#pragma unroll
+      for (uint32_t j = 0; j < 8; j++)
+        xv[t][j] = t < tn ? xsh[t][j][lane] : 0.0f;
+#pragma unroll
+    for (uint32_t r = 0; r < kRows; r++) {
+      if (r >= row_count)
+        continue;
+      const uint8_t* blk = rp[r] + (uint64_t)b * 210;
+      const float d =
+          f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
+      const float sc = (float)static_cast<std::int8_t>(blk[192 + scale_index]);
+      uint2 ql2, qh2;
+      __builtin_memcpy(&ql2, blk + ql_off, 8);
+      __builtin_memcpy(&qh2, blk + qh_off, 8);
+      const uint32_t qlw[2] = {ql2.x, ql2.y};
+      const uint32_t qhw[2] = {qh2.x, qh2.y};
+      const float dsc = d * sc;
+      float qv[8];
+#pragma unroll
+      for (uint32_t j = 0; j < 8; j++) {
+        const uint8_t qlb = (uint8_t)(qlw[j / 4] >> (8 * (j & 3)));
+        const uint8_t qhb = (uint8_t)(qhw[j / 4] >> (8 * (j & 3)));
+        const uint8_t low = high_nibble ? (qlb >> 4) : (qlb & 0x0f);
+        const uint32_t high = (qhb >> qh_shift) & 0x03u;
+        qv[j] = dsc * ((float)(int)((high << 4) | low) - 32.0f);
+      }
+#pragma unroll
+      for (uint32_t t = 0; t < kTT; t++) {
+        if (t >= tn)
+          continue;
+        float sum = 0.0f;
+#pragma unroll
+        for (uint32_t j = 0; j < 8; j++)
+          sum = __fmaf_rn(qv[j], xv[t][j], sum);
+        acc[r][t] += sum;
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (uint32_t r = 0; r < kRows; r++) {
+    if (r >= row_count)
+      continue;
+#pragma unroll
+    for (uint32_t t = 0; t < kTT; t++) {
+      if (t >= tn)
+        continue;
+      const float v = warp_sum(acc[r][t]);
+      if (lane == 0)
+        out[(uint64_t)(t0 + t) * rows + row_base + r] = v;
+    }
+  }
+}
+
 __global__ __launch_bounds__(256) void matmul_q6_k_rows4_kernel(
     const uint8_t* __restrict__ w, const float* __restrict__ x,
     float* __restrict__ out, uint32_t rows, uint32_t k) {
@@ -5647,23 +5745,18 @@ extern "C" int nemo_matmul_q6_k(const uint8_t* w, const float* x, float* out,
     matmul_q6_k_rows4_kernel<<<g, kThreads>>>(w, x, out, rows, k);
     return launch_ok("q6_k matmul rows4");
   }
-  const uint32_t token_tile = n <= 1 ? 1 : n <= 2 ? 2 : n <= 4 ? 4 : 8;
-  const dim3 grid((rows + rows_per_block - 1) / rows_per_block,
+  const uint32_t token_tile = n <= 2 ? 2 : n <= 4 ? 4 : 8;
+  const dim3 grid((rows + rows_per_block * 8 - 1) / (rows_per_block * 8),
                   (n + token_tile - 1) / token_tile);
-  switch (token_tile) {
-    case 1:
-      matmul_q6_k_kernel<1><<<grid, kThreads>>>(w, x, out, rows, k, n);
-      break;
-    case 2:
-      matmul_q6_k_kernel<2><<<grid, kThreads>>>(w, x, out, rows, k, n);
-      break;
-    case 4:
-      matmul_q6_k_kernel<4><<<grid, kThreads>>>(w, x, out, rows, k, n);
-      break;
-    default:
-      matmul_q6_k_kernel<8><<<grid, kThreads>>>(w, x, out, rows, k, n);
-      break;
-  }
+  if (token_tile == 2)
+    matmul_q6_k_shared_tokens_kernel<2><<<grid, kThreads>>>(w, x, out, rows,
+                                                             k, n);
+  else if (token_tile == 4)
+    matmul_q6_k_shared_tokens_kernel<4><<<grid, kThreads>>>(w, x, out, rows,
+                                                             k, n);
+  else
+    matmul_q6_k_shared_tokens_kernel<8><<<grid, kThreads>>>(w, x, out, rows,
+                                                             k, n);
   return launch_ok("q6_k matmul");
 }
 
