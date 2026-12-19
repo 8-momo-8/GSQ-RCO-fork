@@ -34,8 +34,9 @@ __device__ float BlockMax(float v, float* shared) {
 template<unsigned MaxExperts>
 __device__ __forceinline__ void RouterTopKToken(
     const float* logits, std::uint32_t stride, std::int32_t* ids,
-    float* weights, std::uint32_t n_experts, std::uint32_t k, std::uint32_t t,
-    float* probs, float* shared, std::uint32_t* chosen, float* chosen_p) {
+    float* weights, std::uint32_t n_experts, std::uint32_t k,
+    std::uint32_t k_ref, std::uint32_t t, float* probs, float* shared,
+    std::uint32_t* chosen, float* chosen_p) {
   const float* src = logits + static_cast<std::size_t>(t) * stride;
   float local_max = -INFINITY;
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
@@ -62,7 +63,9 @@ __device__ __forceinline__ void RouterTopKToken(
     unsigned e = threadIdx.x + j * 32;
     values[j] = e < n_experts ? probs[e] : -1.0f;
   }
-  for (unsigned slot = 0; slot < k; ++slot) {
+  const std::uint32_t select = k_ref > k ? k_ref : k;
+  float ref_sum = 0.0f;
+  for (unsigned slot = 0; slot < select; ++slot) {
     float best = -1.0f;
     unsigned index = 0xffffffffu;
 #pragma unroll
@@ -83,8 +86,12 @@ __device__ __forceinline__ void RouterTopKToken(
       }
     }
     if (threadIdx.x == 0) {
-      chosen[slot] = index;
-      chosen_p[slot] = best;
+      if (slot < k) {
+        chosen[slot] = index;
+        chosen_p[slot] = best;
+      }
+      if (slot < k_ref)
+        ref_sum += best;
     }
 #pragma unroll
     for (unsigned j = 0; j < Items; ++j) {
@@ -93,11 +100,7 @@ __device__ __forceinline__ void RouterTopKToken(
     }
   }
   if (threadIdx.x == 0) {
-    float sum = 0.0f;
-    for (std::uint32_t slot = 0; slot < k; ++slot) {
-      sum += chosen_p[slot];
-    }
-    sum = fmaxf(sum, 6.103515625e-5f);
+    const float sum = fmaxf(ref_sum, 6.103515625e-5f);
     for (std::uint32_t slot = 0; slot < k; ++slot) {
       ids[t * k + slot] = static_cast<std::int32_t>(chosen[slot]);
       weights[t * k + slot] = chosen_p[slot] / sum;
@@ -108,12 +111,13 @@ __device__ __forceinline__ void RouterTopKToken(
 template<unsigned MaxExperts>
 __global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
                                  std::int32_t* ids, float* weights,
-                                 std::uint32_t n_experts, std::uint32_t k) {
+                                 std::uint32_t n_experts, std::uint32_t k,
+                                 std::uint32_t k_ref) {
   __shared__ float probs[1024];
   __shared__ float shared[32];
   __shared__ std::uint32_t chosen[32];
   __shared__ float chosen_p[32];
-  RouterTopKToken<MaxExperts>(logits, stride, ids, weights, n_experts, k,
+  RouterTopKToken<MaxExperts>(logits, stride, ids, weights, n_experts, k, k_ref,
                               blockIdx.x, probs, shared, chosen, chosen_p);
 }
 
@@ -709,8 +713,8 @@ __launch_bounds__(kThreads) __global__
     void RouterFusedKernel(const void* w, const float* x, float* logits,
                            std::uint32_t m, std::uint32_t k, std::int32_t* ids,
                            float* weights, std::uint32_t n_experts,
-                           std::uint32_t top_k, RouterFusedState* st,
-                           std::uint32_t* counts) {
+                           std::uint32_t top_k, std::uint32_t top_ref,
+                           RouterFusedState* st, std::uint32_t* counts) {
   __shared__ float probs[1024];
   __shared__ float shared[32];
   __shared__ std::uint32_t chosen[32];
@@ -734,8 +738,8 @@ __launch_bounds__(kThreads) __global__
   }
   FusedWait(&st->done, gemm_blocks);
   RouterTopKToken<MaxExperts>(logits, m, ids, weights, n_experts, top_k,
-                              blockIdx.x - gemm_blocks, probs, shared, chosen,
-                              chosen_p);
+                              top_ref, blockIdx.x - gemm_blocks, probs, shared,
+                              chosen, chosen_p);
   __syncthreads();
   if (counts != nullptr && threadIdx.x < top_k)
     atomicAdd(counts + chosen[threadIdx.x], 1u);
@@ -782,13 +786,15 @@ __global__ void ExpertCountsSmallKernel(const std::int32_t* ids,
 
 void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
-                std::uint32_t k, hipStream_t stream) {
+                std::uint32_t k, std::uint32_t k_ref, hipStream_t stream) {
   if (n_experts <= 512) {
     hipLaunchKernelGGL((RouterTopKKernel<512>), dim3(n_tokens), dim3(kThreads),
-                       0, stream, logits, stride, ids, weights, n_experts, k);
+                       0, stream, logits, stride, ids, weights, n_experts, k,
+                       k_ref);
   } else {
     hipLaunchKernelGGL((RouterTopKKernel<1024>), dim3(n_tokens), dim3(kThreads),
-                       0, stream, logits, stride, ids, weights, n_experts, k);
+                       0, stream, logits, stride, ids, weights, n_experts, k,
+                       k_ref);
   }
 }
 
@@ -798,13 +804,13 @@ template<WeightType type, unsigned tokens>
 void LaunchRouterFused(const void* w, const float* x, float* logits,
                        std::uint32_t m, std::uint32_t k, std::int32_t* ids,
                        float* weights, std::uint32_t n_experts,
-                       std::uint32_t top_k, void* state, hipStream_t stream,
-                       std::uint32_t* counts) {
+                       std::uint32_t top_k, std::uint32_t top_ref, void* state,
+                       hipStream_t stream, std::uint32_t* counts) {
   constexpr std::uint32_t kRows = kThreads / 32;
   hipLaunchKernelGGL((RouterFusedKernel<type, tokens, 512>),
                      dim3((m + kRows - 1) / kRows + tokens), dim3(kThreads), 0,
                      stream, w, x, logits, m, k, ids, weights, n_experts, top_k,
-                     static_cast<RouterFusedState*>(state), counts);
+                     top_ref, static_cast<RouterFusedState*>(state), counts);
 }
 
 template<WeightType type>
@@ -812,13 +818,14 @@ void RouterFusedForType(const void* w, const float* x, float* logits,
                         std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
                         std::int32_t* ids, float* weights,
                         std::uint32_t n_experts, std::uint32_t top_k,
-                        void* state, hipStream_t stream,
+                        std::uint32_t top_ref, void* state, hipStream_t stream,
                         std::uint32_t* counts) {
   switch (tokens) {
 #define GUFO_ROUTER_FUSED(n)                                            \
   case n:                                                               \
     return LaunchRouterFused<type, n>(w, x, logits, m, k, ids, weights, \
-                                      n_experts, top_k, state, stream, counts)
+                                      n_experts, top_k, top_ref, state, \
+                                      stream, counts)
     GUFO_ROUTER_FUSED(1);
     GUFO_ROUTER_FUSED(2);
     GUFO_ROUTER_FUSED(3);
@@ -838,8 +845,8 @@ void RouterFusedForType(const void* w, const float* x, float* logits,
 bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
                  std::int32_t* ids, float* weights, std::uint32_t n_tokens,
                  std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
-                 std::uint32_t top_k, void* state, hipStream_t stream,
-                 std::uint32_t* counts) {
+                 std::uint32_t top_k, std::uint32_t top_ref, void* state,
+                 hipStream_t stream, std::uint32_t* counts) {
   // The shapes LaunchSmallGemm gives its whole-pass rows, at the widths
   // RouterTopKKernel<512> selects from.
   const bool aligned = (reinterpret_cast<std::uintptr_t>(w) |
@@ -852,18 +859,18 @@ bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
   switch (type) {
     case WeightType::kF32:
       RouterFusedForType<WeightType::kF32>(w, x, logits, n_tokens, m, k, ids,
-                                           weights, n_experts, top_k, state,
-                                           stream, counts);
+                                           weights, n_experts, top_k, top_ref,
+                                           state, stream, counts);
       return true;
     case WeightType::kBF16:
       RouterFusedForType<WeightType::kBF16>(w, x, logits, n_tokens, m, k, ids,
-                                            weights, n_experts, top_k, state,
-                                            stream, counts);
+                                            weights, n_experts, top_k, top_ref,
+                                            state, stream, counts);
       return true;
     case WeightType::kF16:
       RouterFusedForType<WeightType::kF16>(w, x, logits, n_tokens, m, k, ids,
-                                           weights, n_experts, top_k, state,
-                                           stream, counts);
+                                           weights, n_experts, top_k, top_ref,
+                                           state, stream, counts);
       return true;
     default:
       return false;
@@ -894,9 +901,9 @@ __launch_bounds__(kThreads) __global__
     void RouterBatchKernel(const void* w, const float* x, float* logits,
                            std::uint32_t m, std::uint32_t k, std::int32_t* ids,
                            float* weights, std::uint32_t n_experts,
-                           std::uint32_t top_k, std::uint32_t tokens,
-                           RouterBatchState* st, std::int32_t* groups,
-                           std::int32_t* order) {
+                           std::uint32_t top_k, std::uint32_t top_ref,
+                           std::uint32_t tokens, RouterBatchState* st,
+                           std::int32_t* groups, std::int32_t* order) {
   __shared__ float probs[1024];
   __shared__ float shared[32];
   __shared__ std::uint32_t chosen[32];
@@ -932,7 +939,7 @@ __launch_bounds__(kThreads) __global__
   }
   if (b < gemm_blocks + tokens) {
     FusedWait(&st->gemm, gemm_blocks);
-    RouterTopKToken<512>(logits, m, ids, weights, n_experts, top_k,
+    RouterTopKToken<512>(logits, m, ids, weights, n_experts, top_k, top_ref,
                          b - gemm_blocks, probs, shared, chosen, chosen_p);
     FusedDone(&st->topk);
   } else {
@@ -969,8 +976,8 @@ void LaunchRouterBatch(const void* w, const float* x, float* logits,
                        std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
                        std::int32_t* ids, float* weights,
                        std::uint32_t n_experts, std::uint32_t top_k,
-                       void* state, std::int32_t* groups, std::int32_t* order,
-                       hipStream_t stream) {
+                       std::uint32_t top_ref, void* state, std::int32_t* groups,
+                       std::int32_t* order, hipStream_t stream) {
   constexpr std::uint32_t kRows = kThreads / 32;
   const std::uint32_t gemm_blocks =
       (m + kRows - 1) / kRows * ((tokens + group - 1) / group);
@@ -978,7 +985,7 @@ void LaunchRouterBatch(const void* w, const float* x, float* logits,
   hipLaunchKernelGGL((RouterBatchKernel<type, group>),
                      dim3(gemm_blocks + tokens + split_blocks + 1),
                      dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
-                     weights, n_experts, top_k, tokens,
+                     weights, n_experts, top_k, top_ref, tokens,
                      static_cast<RouterBatchState*>(state), groups, order);
 }
 
@@ -991,8 +998,9 @@ std::size_t RouterBatchStateBytes() {
 bool RouterBatch(const void* w, WeightType type, const float* x, float* logits,
                  std::int32_t* ids, float* weights, std::uint32_t n_tokens,
                  std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
-                 std::uint32_t top_k, void* state, std::int32_t* groups,
-                 std::int32_t* order, hipStream_t stream) {
+                 std::uint32_t top_k, std::uint32_t top_ref, void* state,
+                 std::int32_t* groups, std::int32_t* order,
+                 hipStream_t stream) {
   // SmallGemmWholeRows' shapes in two-row groups (kernels_small_gemm),
   // RouterTopKKernel<512>'s widths, and the routings' slot limits.
   const bool aligned = (reinterpret_cast<std::uintptr_t>(w) |
@@ -1007,22 +1015,267 @@ bool RouterBatch(const void* w, WeightType type, const float* x, float* logits,
   switch (type) {
     case WeightType::kF32:
       LaunchRouterBatch<WeightType::kF32, 2>(w, x, logits, n_tokens, m, k, ids,
-                                             weights, n_experts, top_k, state,
-                                             groups, order, stream);
+                                             weights, n_experts, top_k, top_ref,
+                                             state, groups, order, stream);
       return true;
     case WeightType::kBF16:
-      LaunchRouterBatch<WeightType::kBF16, 2>(w, x, logits, n_tokens, m, k, ids,
-                                              weights, n_experts, top_k, state,
-                                              groups, order, stream);
+      LaunchRouterBatch<WeightType::kBF16, 2>(
+          w, x, logits, n_tokens, m, k, ids, weights, n_experts, top_k, top_ref,
+          state, groups, order, stream);
       return true;
     case WeightType::kF16:
       LaunchRouterBatch<WeightType::kF16, 2>(w, x, logits, n_tokens, m, k, ids,
-                                             weights, n_experts, top_k, state,
-                                             groups, order, stream);
+                                             weights, n_experts, top_k, top_ref,
+                                             state, groups, order, stream);
       return true;
     default:
       return false;
   }
+}
+
+template<typename ExpertT>
+__global__ void ExpertReapNormKernel(const ExpertT* down, float* norms,
+                                     std::uint32_t slots, std::uint32_t hidden) {
+  const std::uint32_t slot = blockIdx.x;
+  if (slot >= slots)
+    return;
+  const ExpertT* row = down + static_cast<std::size_t>(slot) * hidden;
+  double sq = 0.0;
+  for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
+    const double value = static_cast<double>(ExpertT(row[h]));
+    sq += value * value;
+  }
+  __shared__ double shared[256];
+  shared[threadIdx.x] = sq;
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x / 2; stride > 0; stride /= 2) {
+    if (threadIdx.x < stride)
+      shared[threadIdx.x] += shared[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0)
+    norms[slot] = static_cast<float>(sqrt(shared[0]));
+}
+
+__global__ void ExpertReapAggregateKernel(
+    const std::int32_t* ids, const float* weights, const float* norms,
+    std::uint32_t slots, std::uint32_t num_experts, double* counts,
+    double* reap, double* reap_sq) {
+  const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
+  if (slot >= slots)
+    return;
+  const std::uint32_t expert = static_cast<std::uint32_t>(ids[slot]);
+  if (expert >= num_experts)
+    return;
+  const double wn =
+      static_cast<double>(weights[slot]) * static_cast<double>(norms[slot]);
+  atomicAdd(&counts[expert], 1.0);
+  atomicAdd(&reap[expert], wn);
+  atomicAdd(&reap_sq[expert], wn * wn);
+}
+
+template<typename ExpertT>
+__global__ void ExpertRazorKernel(const std::int32_t* ids,
+                                  const float* weights, const ExpertT* down,
+                                  std::uint32_t tokens, std::uint32_t hidden,
+                                  std::uint32_t num_experts, double* rcs_sq) {
+  constexpr int K = 8;
+  const std::uint32_t token = blockIdx.x;
+  if (token >= tokens)
+    return;
+  const std::size_t base = static_cast<std::size_t>(token) * K;
+  double local[K];
+#pragma unroll
+  for (int s = 0; s < K; ++s)
+    local[s] = 0.0;
+  for (std::uint32_t h = threadIdx.x; h < hidden; h += blockDim.x) {
+    float f[K];
+    double c = 0.0;
+#pragma unroll
+    for (int s = 0; s < K; ++s) {
+      const float val = static_cast<float>(
+          ExpertT(down[(static_cast<std::size_t>(base) + s) * hidden + h]));
+      f[s] = val;
+      c += static_cast<double>(weights[base + s]) * val;
+    }
+#pragma unroll
+    for (int s = 0; s < K; ++s) {
+      const double diff = static_cast<double>(f[s]) - c;
+      local[s] += diff * diff;
+    }
+  }
+  __shared__ double shared[256];
+  for (int s = 0; s < K; ++s) {
+    shared[threadIdx.x] = local[s];
+    __syncthreads();
+    for (std::uint32_t stride = blockDim.x / 2; stride > 0; stride /= 2) {
+      if (threadIdx.x < stride)
+        shared[threadIdx.x] += shared[threadIdx.x + stride];
+      __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+      const double w = static_cast<double>(weights[base + s]);
+      const std::uint32_t expert = static_cast<std::uint32_t>(ids[base + s]);
+      if (expert < num_experts && w < 0.999999) {
+        const double factor = w / (1.0 - w);
+        atomicAdd(&rcs_sq[expert], factor * factor * shared[0]);
+      }
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void ExpertHopePairKernel(
+    const std::int32_t* ids, const float* weights, const float* norms,
+    std::uint32_t used, std::uint32_t num_experts, double* pair_sum,
+    double* pair_count) {
+  const std::uint32_t token = blockIdx.x;
+  const std::uint32_t a = threadIdx.x;
+  if (a >= used)
+    return;
+  const std::size_t base = static_cast<std::size_t>(token) * used;
+  const std::uint32_t ea = static_cast<std::uint32_t>(ids[base + a]);
+  if (ea >= num_experts)
+    return;
+  const double wa_na =
+      static_cast<double>(weights[base + a]) * static_cast<double>(norms[base + a]);
+  for (std::uint32_t b = a; b < used; ++b) {
+    const std::uint32_t eb = static_cast<std::uint32_t>(ids[base + b]);
+    if (eb >= num_experts)
+      continue;
+    const double wb_nb =
+        static_cast<double>(weights[base + b]) * static_cast<double>(norms[base + b]);
+    const std::size_t lo = std::min(ea, eb);
+    const std::size_t hi = std::max(ea, eb);
+    const std::size_t index = lo * num_experts + hi;
+    atomicAdd(&pair_sum[index], wa_na * wb_nb);
+    atomicAdd(&pair_count[index], 1.0);
+  }
+}
+
+bool CollectExpertReapStats(const std::int32_t* ids, const float* weights,
+                            const void* down, bool half_rows,
+                            std::uint32_t slots, std::uint32_t used,
+                            std::uint32_t hidden, std::uint32_t num_experts,
+                            double* counts, double* reap, double* reap_sq,
+                            double* pair_sum, double* pair_count,
+                            double* rcs_sq, hipStream_t stream) {
+  if (ids == nullptr || weights == nullptr || down == nullptr ||
+      counts == nullptr || reap == nullptr || reap_sq == nullptr ||
+      pair_sum == nullptr || pair_count == nullptr || rcs_sq == nullptr ||
+      num_experts == 0 || num_experts > kExpertReapMaxExperts || slots == 0 ||
+      used == 0 || used > 32)
+    return false;
+
+  const std::size_t tokens = slots / used;
+  const std::size_t matrix = static_cast<std::size_t>(num_experts) * num_experts;
+  float* d_norms = nullptr;
+  double* d_counts = nullptr;
+  double* d_reap = nullptr;
+  double* d_reap_sq = nullptr;
+  double* d_pair_sum = nullptr;
+  double* d_pair_count = nullptr;
+  double* d_rcs_sq = nullptr;
+  auto alloc = [](void** p, std::size_t bytes) {
+    return hipMalloc(p, bytes) == hipSuccess;
+  };
+  bool ok = alloc(reinterpret_cast<void**>(&d_norms), slots * sizeof(float)) &&
+            alloc(reinterpret_cast<void**>(&d_counts), num_experts * sizeof(double)) &&
+            alloc(reinterpret_cast<void**>(&d_reap), num_experts * sizeof(double)) &&
+            alloc(reinterpret_cast<void**>(&d_reap_sq), num_experts * sizeof(double)) &&
+            alloc(reinterpret_cast<void**>(&d_pair_sum), matrix * sizeof(double)) &&
+            alloc(reinterpret_cast<void**>(&d_pair_count), matrix * sizeof(double)) &&
+            alloc(reinterpret_cast<void**>(&d_rcs_sq), num_experts * sizeof(double));
+  if (ok) {
+    ok = hipMemsetAsync(d_counts, 0, num_experts * sizeof(double), stream) == hipSuccess &&
+         hipMemsetAsync(d_reap, 0, num_experts * sizeof(double), stream) == hipSuccess &&
+         hipMemsetAsync(d_reap_sq, 0, num_experts * sizeof(double), stream) == hipSuccess &&
+         hipMemsetAsync(d_pair_sum, 0, matrix * sizeof(double), stream) == hipSuccess &&
+         hipMemsetAsync(d_pair_count, 0, matrix * sizeof(double), stream) == hipSuccess &&
+         hipMemsetAsync(d_rcs_sq, 0, num_experts * sizeof(double), stream) == hipSuccess;
+  }
+  if (ok) {
+    if (half_rows) {
+      hipLaunchKernelGGL(ExpertReapNormKernel<__half>, dim3(slots), dim3(256),
+                         0, stream, static_cast<const __half*>(down), d_norms,
+                         slots, hidden);
+    } else {
+      hipLaunchKernelGGL(ExpertReapNormKernel<float>, dim3(slots), dim3(256),
+                         0, stream, static_cast<const float*>(down), d_norms,
+                         slots, hidden);
+    }
+    hipLaunchKernelGGL(ExpertReapAggregateKernel, dim3(Blocks(slots)),
+                       dim3(kThreads), 0, stream, ids, weights, d_norms, slots,
+                       num_experts, d_counts, d_reap, d_reap_sq);
+    if (tokens > 0) {
+      hipLaunchKernelGGL(ExpertHopePairKernel, dim3(tokens), dim3(32), 0,
+                         stream, ids, weights, d_norms, used, num_experts,
+                         d_pair_sum, d_pair_count);
+      if (used == 8) {
+        if (half_rows) {
+          hipLaunchKernelGGL(ExpertRazorKernel<__half>, dim3(tokens),
+                             dim3(256), 0, stream, ids, weights,
+                             static_cast<const __half*>(down), tokens, hidden,
+                             num_experts, d_rcs_sq);
+        } else {
+          hipLaunchKernelGGL(ExpertRazorKernel<float>, dim3(tokens),
+                             dim3(256), 0, stream, ids, weights,
+                             static_cast<const float*>(down), tokens, hidden,
+                             num_experts, d_rcs_sq);
+        }
+      }
+    }
+    ok = hipStreamSynchronize(stream) == hipSuccess;
+  }
+
+  std::vector<double> h_counts(num_experts), h_reap(num_experts),
+      h_reap_sq(num_experts), h_pair_sum(matrix), h_pair_count(matrix),
+      h_rcs_sq(num_experts);
+  if (ok) {
+    ok = hipMemcpy(h_counts.data(), d_counts, num_experts * sizeof(double),
+                   hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(h_reap.data(), d_reap, num_experts * sizeof(double),
+                   hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(h_reap_sq.data(), d_reap_sq, num_experts * sizeof(double),
+                   hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(h_pair_sum.data(), d_pair_sum, matrix * sizeof(double),
+                   hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(h_pair_count.data(), d_pair_count, matrix * sizeof(double),
+                   hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(h_rcs_sq.data(), d_rcs_sq, num_experts * sizeof(double),
+                   hipMemcpyDeviceToHost) == hipSuccess;
+  }
+  if (d_norms) hipFree(d_norms);
+  if (d_counts) hipFree(d_counts);
+  if (d_reap) hipFree(d_reap);
+  if (d_reap_sq) hipFree(d_reap_sq);
+  if (d_pair_sum) hipFree(d_pair_sum);
+  if (d_pair_count) hipFree(d_pair_count);
+  if (d_rcs_sq) hipFree(d_rcs_sq);
+  if (!ok)
+    return false;
+
+  for (std::uint32_t e = 0; e < num_experts; ++e) {
+    counts[e] += h_counts[e];
+    reap[e] += h_reap[e];
+    reap_sq[e] += h_reap_sq[e];
+    rcs_sq[e] += h_rcs_sq[e];
+  }
+  for (std::uint32_t i = 0; i < num_experts; ++i) {
+    for (std::uint32_t j = i; j < num_experts; ++j) {
+      const std::size_t idx = static_cast<std::size_t>(i) * num_experts + j;
+      const std::size_t mirror = static_cast<std::size_t>(j) * num_experts + i;
+      const double sum = h_pair_sum[idx];
+      const double count = h_pair_count[idx];
+      pair_sum[idx] += sum;
+      pair_count[idx] += count;
+      if (i != j) {
+        pair_sum[mirror] += sum;
+        pair_count[mirror] += count;
+      }
+    }
+  }
+  return true;
 }
 
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,

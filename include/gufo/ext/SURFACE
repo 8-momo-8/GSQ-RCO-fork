@@ -261,4 +261,5 @@ src/runtime/sched/cancellable_gate.hpp
 src/runtime/sched/profile.hpp
 src/runtime/speculative/draft_backend.hpp
 src/runtime/speculative/prompt_lookup.hpp
+src/runtime/speculative/sam_lookup.hpp
 src/runtime/speculative/speculative_verifier.hpp

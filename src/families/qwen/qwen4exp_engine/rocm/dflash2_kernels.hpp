@@ -137,6 +137,16 @@ void TopK(hipStream_t s, const float* logits, int ld, int n, int rows,
 inline std::size_t TopKWorkspace(int rows, int n) {
   return static_cast<std::size_t>(rows) * ((n + 31) / 32);
 }
+/// out[r] = log(sum_{c < n} exp(x[r][c])) for rows [0, rows) of ld-strided
+/// logits (stable two-pass block reduction).
+void LogSumExp(hipStream_t s, const float* x, int ld, int n, int rows,
+               float* out);
+/// Per-row metrics against teacher top-k targets: out[row*3 + 0..2] =
+/// aggregated-tail KL, NLL of `targets[row]`, and teacher-top1 agreement.
+/// t_ids/t_vals are [rows][k] (teacher top-k descending); t_lse is [rows].
+void TopkEval(hipStream_t s, const float* x, int ld, int n, int rows,
+              const int* t_ids, const float* t_vals, const float* t_lse,
+              const int* targets, int k, float* out);
 /// out[r][c] = Q8_0 head row ids[r][c] . h[r] (F16 [rows][embd]), c <
 /// kShortlist.
 void Rescore(hipStream_t s, const Shape& sh, const void* head,

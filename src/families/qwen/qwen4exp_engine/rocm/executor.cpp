@@ -588,6 +588,8 @@ void Session::Reset(bool reuse_scratch) {
   }
 }
 
+const float* Executor::DeviceLogits() const noexcept { return s_.logits; }
+
 Executor::~Executor() {
   // Readers write pinned staging memory; drain them before freeing it,
   // including when a forward failed before reaching PLE.

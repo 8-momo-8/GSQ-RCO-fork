@@ -100,6 +100,12 @@ public:
   [[nodiscard]] const qwen4exp::Geometry& geometry() const noexcept override {
     return qwen4exp::kQwen4_35B_A3BGeometry;
   }
+  [[nodiscard]] bool AcceptsConfig(const qwen4exp::Config& config,
+                                   std::string* error) const override {
+    if (config.MatchGeometry() == qwen4exp::kQwen4_15B_A2BGeometry)
+      return true;
+    return qwen4exp::ModelTraits::AcceptsConfig(config, error);
+  }
   [[nodiscard]] std::string_view display_name() const noexcept override {
     return "Qwen4-35B-A3B";
   }

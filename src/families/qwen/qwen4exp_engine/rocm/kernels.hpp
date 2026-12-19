@@ -976,7 +976,7 @@ void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
 /// selection, renormalized weights. ids [t][k] int32, weights [t][k] f32.
 void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,
-                std::uint32_t k, hipStream_t stream);
+                std::uint32_t k, std::uint32_t k_ref, hipStream_t stream);
 
 /// Bytes of the zeroed device state IndexerDecodeFused takes.
 std::size_t IndexerFusedStateBytes();
@@ -1021,8 +1021,8 @@ std::size_t RouterBatchStateBytes();
 bool RouterBatch(const void* w, WeightType type, const float* x, float* logits,
                  std::int32_t* ids, float* weights, std::uint32_t n_tokens,
                  std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
-                 std::uint32_t top_k, void* state, std::int32_t* groups,
-                 std::int32_t* order, hipStream_t stream);
+                 std::uint32_t top_k, std::uint32_t top_ref, void* state,
+                 std::int32_t* groups, std::int32_t* order, hipStream_t stream);
 /// Bytes of the zeroed device state RouterFused takes.
 std::size_t RouterFusedStateBytes();
 
@@ -1033,8 +1033,8 @@ std::size_t RouterFusedStateBytes();
 bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
                  std::int32_t* ids, float* weights, std::uint32_t n_tokens,
                  std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
-                 std::uint32_t top_k, void* state, hipStream_t stream,
-                 std::uint32_t* counts = nullptr);
+                 std::uint32_t top_k, std::uint32_t top_ref, void* state,
+                 hipStream_t stream, std::uint32_t* counts = nullptr);
 
 /// out[t][i] = sum_s weights[t][s] * expert_out[t*k + s][i]
 ///           + sigmoid(gate[t * gate_stride]) * shared[t][i].
@@ -1042,6 +1042,27 @@ void MoeEpilogue(const float* expert_out, const float* weights,
                  const float* shared, const float* gate,
                  std::uint32_t gate_stride, float* out, std::uint32_t n_tokens,
                  std::uint32_t k, std::uint32_t dim, hipStream_t stream);
+
+/// Calibration expert statistics for one MoE layer: REAP sums and the HOPE
+/// interaction matrix.  `down` holds either F32 or F16 rows in (token, slot)
+/// order.  Host arrays are accumulated into, not overwritten:
+///   counts[e]      += routed token count
+///   reap[e]        += sum(weight * ||expert_output||_2)
+///   reap_sq[e]     += sum((weight * ||expert_output||_2)^2)
+///   pair_sum[i,j]  += sum over co-selected tokens of
+///                     (weight_i * ||f_i||) * (weight_j * ||f_j||)
+///   pair_count[i,j]+= co-selection count
+///   rcs_sq[e]      += sum((w_e/(1-w_e))^2 * ||f_e - consensus||^2)  (RAZOR-LOO)
+/// At most kExpertReapMaxExperts experts.
+inline constexpr std::uint32_t kExpertReapMaxExperts = 512;
+bool CollectExpertReapStats(const std::int32_t* ids, const float* weights,
+                            const void* down, bool half_rows,
+                            std::uint32_t slots, std::uint32_t used,
+                            std::uint32_t hidden, std::uint32_t num_experts,
+                            double* counts, double* reap, double* reap_sq,
+                            double* pair_sum, double* pair_count,
+                            double* rcs_sq, hipStream_t stream);
+
 /// Same contract, four adjacent lanes per thread (`dim % 4 == 0`, else the
 /// scalar kernel runs).
 void MoeEpilogueVec4(const float* expert_out, const float* weights,

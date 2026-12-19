@@ -1,6 +1,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
@@ -12,6 +16,109 @@ namespace gufo::models::qwen4exp::rocm {
 // hyper-connection mixers, PLE, linear and full attention, and MoE.
 
 namespace {
+
+/// Number of trunk layers whose expert statistics are retained for the
+/// 28-layer student study.  Enabled by GUFO_REAP_STATS=<binary snapshot>.
+inline constexpr std::uint32_t kReapStudyLayers = 40;
+
+struct ReapStatsCollector {
+  ReapStatsCollector() {
+    const char* path = std::getenv("GUFO_REAP_STATS");
+    if (path != nullptr && path[0] != '\0') {
+      enabled = true;
+      this->path = path;
+    }
+  }
+
+  void Reserve(std::uint32_t n_experts) {
+    if (!counts.empty() || n_experts == 0 || n_experts > kExpertReapMaxExperts)
+      return;
+    experts = n_experts;
+    const std::size_t one = std::size_t{kReapStudyLayers} * n_experts;
+    const std::size_t matrix =
+        std::size_t{kReapStudyLayers} * n_experts * n_experts;
+    counts.assign(one, 0.0);
+    reap.assign(one, 0.0);
+    reap_sq.assign(one, 0.0);
+    rcs_sq.assign(one, 0.0);
+    pair_sum.assign(matrix, 0.0);
+    pair_count.assign(matrix, 0.0);
+  }
+
+  void Collect(std::uint32_t layer, const std::int32_t* ids,
+               const float* weights, const void* down, bool half_rows,
+               std::uint32_t slots, std::uint32_t used, std::uint32_t hidden,
+               std::uint32_t num_experts, hipStream_t stream) {
+    if (!enabled || layer >= kReapStudyLayers)
+      return;
+    std::scoped_lock lock{mutex};
+    Reserve(num_experts);
+    if (experts != num_experts)
+      return;
+    const std::size_t offset = std::size_t{layer} * experts;
+    const std::size_t matrix_offset = std::size_t{layer} * experts * experts;
+    if (!CollectExpertReapStats(
+            ids, weights, down, half_rows, slots, used, hidden, num_experts,
+            counts.data() + offset, reap.data() + offset,
+            reap_sq.data() + offset, pair_sum.data() + matrix_offset,
+            pair_count.data() + matrix_offset, rcs_sq.data() + offset, stream))
+      return;
+    const auto now = std::chrono::steady_clock::now();
+    if (!have_snapshot || now - last_snapshot >= std::chrono::seconds(2)) {
+      WriteSnapshot();
+      last_snapshot = now;
+      have_snapshot = true;
+    }
+  }
+
+  void WriteSnapshot() {
+    if (!enabled || experts == 0)
+      return;
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr)
+      return;
+    static constexpr char kMagic[8] = {'G', 'U', 'F', 'O', 'R', 'A', 'P', '2'};
+    const std::uint32_t layers = kReapStudyLayers;
+    bool ok = std::fwrite(kMagic, 1, sizeof(kMagic), f) == sizeof(kMagic) &&
+              std::fwrite(&layers, sizeof(layers), 1, f) == 1 &&
+              std::fwrite(&experts, sizeof(experts), 1, f) == 1;
+    auto write_all = [&](const std::vector<double>& data) {
+      if (ok && !data.empty())
+        ok = std::fwrite(data.data(), sizeof(double), data.size(), f) ==
+             data.size();
+    };
+    write_all(counts);
+    write_all(reap);
+    write_all(reap_sq);
+    write_all(pair_sum);
+    write_all(pair_count);
+    write_all(rcs_sq);
+    ok = std::fclose(f) == 0 && ok;
+    if (ok)
+      std::rename(tmp.c_str(), path.c_str());
+    else
+      std::remove(tmp.c_str());
+  }
+
+  std::mutex mutex;
+  bool enabled{false};
+  std::string path;
+  std::uint32_t experts{0};
+  std::vector<double> counts;
+  std::vector<double> reap;
+  std::vector<double> reap_sq;
+  std::vector<double> rcs_sq;
+  std::vector<double> pair_sum;
+  std::vector<double> pair_count;
+  std::chrono::steady_clock::time_point last_snapshot{};
+  bool have_snapshot{false};
+};
+
+ReapStatsCollector& ReapStats() {
+  static ReapStatsCollector collector;
+  return collector;
+}
 
 /// GSQ-RCO: GUFO_STAGE_TIMES splits a wide pass's MoE region into its route
 /// prologue and its two routed GEMMs, and a full-attention layer into its four
@@ -2437,14 +2544,14 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
        l.router.type == GgmlType::kBF16) &&
       RouterFused(l.router.data, SmallType(l.router.type), x, s_.router, s_.ids,
                   s_.weights, n_tokens, l.router.rows, l.router.cols,
-                  c.num_experts, used, router_fused_state_, stream_,
-                  s_.expert_counts);
+                  c.num_experts, used, c.num_experts_ref, router_fused_state_,
+                  stream_, s_.expert_counts);
   if (!fused) {
     if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
       return false;
     }
     RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
-               c.num_experts, used, stream_);
+               c.num_experts, used, c.num_experts_ref, stream_);
   }
   // Keep the counts fresh on device for EVERY pass: narrow passes never
   // download them, but extension stages (CompactRoutes) still build their
@@ -3160,6 +3267,14 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   // The epilogue reads the shared expert's output.
   if (!JoinSide(error_msg))
     return false;
+  if (n_tokens > 1 && !capturing_) {
+    if (const auto layer_index = LayerHandle(l).index();
+        layer_index != ext::qwen::qwen4exp::Layer::kMtp) {
+      ReapStats().Collect(layer_index, s_.ids, s_.weights, s_.down_e,
+                          wmma_experts, slots, used, c.hidden_size,
+                          c.num_experts, stream_);
+    }
+  }
   MoeEpilogueRows(out, n_tokens, wmma_experts);
   return true;
 }

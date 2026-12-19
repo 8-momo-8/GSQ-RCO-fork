@@ -1002,13 +1002,13 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
        l.router.type == core::GgmlType::kBF16) &&
       RouterBatch(l.router.data, *EmbeddingType(l.router.type), x, base.router,
                   base.ids, base.weights, rows, l.router.rows, l.router.cols,
-                  c.num_experts, c.num_experts_used, router_batch_state_,
-                  route_groups_, route_order_, stream_);
+                  c.num_experts, c.num_experts_used, c.num_experts_ref,
+                  router_batch_state_, route_groups_, route_order_, stream_);
   if (!routed) {
     if (!DenseBatch(l.router, x, base.router, rows, error))
       return false;
     RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
-               c.num_experts, c.num_experts_used, stream_);
+               c.num_experts, c.num_experts_used, c.num_experts_ref, stream_);
   }
   // The Q8_0 shared expert runs on side_stream_ beside the routed experts,
   // as in wide and prefill passes (DefaultMoeFfn); batched passes are never

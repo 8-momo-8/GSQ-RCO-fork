@@ -4,7 +4,8 @@ namespace gufo::models::qwen4exp::d2 {
 
 inline constexpr int kHead = 128, kBlock = 8, kTopK = 16, kMaxTopK = 32,
                      kRank = 256, kFeatures = 5,  // target layers
-    kShortlist = 64;                 // head rows rescored exactly per draft row
+    kShortlist = 64,  // head rows rescored exactly per draft row
+    kShortlist128 = 128;  // offline teacher-KD top-k dump support
 
 /// A drafter's widths. The kernels are compiled for each of kShapes, and a
 /// launch takes its drafter's Shape.

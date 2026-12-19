@@ -17,12 +17,19 @@
 // Independent predictor oracle: --mtp-model MTP.gguf --mtp-audit
 // MTP cost calibration: --mtp-model MTP.gguf --cost-audit C (0 = all)
 //                      [--depth N] (default: 0, 4096, 32768)
+// Top-k teacher targets: --tokens-file T --topk-dump D [--topk K]
+//                      (T: u32 count, then per prompt u32 len + i32 ids;
+//                       D: magic Q4TOPK1, u32 K, then per scored position
+//                       f32 lse, i32 ids[K], f32 logits[K] descending)
+// Top-k student eval: --tokens-file T --topk-eval D --topk-eval-out O
+//                      (writes f32 [kl, nll, top1_agree] per position)
 // Matched-token decode: --prompt-file P --decode-file C --dump rows.bin
 //                       [--decode-ids ids.bin] (prefill P, then feed C's
 //                       tokens one at a time; row i predicts the token
 //                       after ids[i], so score row i against ids[i + 1])
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +45,7 @@
 
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/dflash2_kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
@@ -108,6 +116,11 @@ int main(int argc, char** argv) {
   std::string kld_base;  ///< llama-perplexity --kl-divergence-base file
   std::string kld_out;
   std::string mtp_path;
+  std::string topk_dump_path;
+  std::string topk_eval_path;
+  std::string topk_eval_out;
+  std::string tokens_file_path;
+  std::uint32_t topk_k = 64;
   std::string decode_text;
   std::string decode_ids_path;
   bool decode = false;
@@ -167,6 +180,24 @@ int main(int argc, char** argv) {
       cost_depth = depth;
     } else if (arg == "--prompt") {
       prompt = next();
+    } else if (arg == "--topk-dump") {
+      topk_dump_path = next();
+    } else if (arg == "--topk-eval") {
+      topk_eval_path = next();
+    } else if (arg == "--topk-eval-out") {
+      topk_eval_out = next();
+    } else if (arg == "--tokens-file") {
+      tokens_file_path = next();
+    } else if (arg == "--topk") {
+      const auto value = next();
+      std::uint32_t k = 0;
+      const auto [end, ec] =
+          std::from_chars(value.data(), value.data() + value.size(), k);
+      if (ec != std::errc{} || end != value.data() + value.size() || k == 0) {
+        std::fprintf(stderr, "--topk requires a positive integer\n");
+        return 2;
+      }
+      topk_k = k;
     } else if (arg == "--prompt-file" || arg == "--decode-file") {
       const auto path = next();
       std::ifstream in(path, std::ios::binary);
@@ -267,6 +298,34 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "--cost-audit cannot be combined with other probes\n");
     return 2;
   }
+  if (!topk_dump_path.empty() &&
+      (tokens_file_path.empty() || decode || reference || mtp_audit ||
+       cost_audit || !kld_base.empty() || !dump_path.empty() ||
+       !nll_path.empty() || every_pass_rows != 0)) {
+    std::fprintf(stderr,
+                 "--topk-dump needs --tokens-file and cannot be combined with "
+                 "other probe modes\n");
+    return 2;
+  }
+  if (!topk_eval_path.empty() &&
+      (tokens_file_path.empty() || topk_eval_out.empty() ||
+       !topk_dump_path.empty() || decode || reference || mtp_audit ||
+       cost_audit || !kld_base.empty() || !dump_path.empty() ||
+       !nll_path.empty() || every_pass_rows != 0)) {
+    std::fprintf(stderr,
+                 "--topk-eval needs --tokens-file, --topk-eval-out and no other "
+                 "probe modes\n");
+    return 2;
+  }
+  if (!topk_eval_out.empty() && topk_eval_path.empty()) {
+    std::fprintf(stderr, "--topk-eval-out requires --topk-eval\n");
+    return 2;
+  }
+  if (!tokens_file_path.empty() && topk_dump_path.empty() &&
+      topk_eval_path.empty()) {
+    std::fprintf(stderr, "--tokens-file requires --topk-dump or --topk-eval\n");
+    return 2;
+  }
   if ((cost_depth || sampled_head) && !cost_audit) {
     std::fprintf(stderr, "--depth and --sampled-head require --cost-audit\n");
     return 2;
@@ -351,7 +410,8 @@ int main(int argc, char** argv) {
   options.max_batch = batch;
   options.max_context = context;
   options.max_logit_rows =
-      !nll_path.empty() || !kld_base.empty()
+      !nll_path.empty() || !kld_base.empty() || !topk_dump_path.empty() ||
+              !topk_eval_path.empty()
           ? batch
           : std::min<std::uint32_t>(
                 batch, every_pass_rows != 0 ? every_pass_rows : 64);
@@ -397,6 +457,320 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "MTP oracle failed: %s\n", e.what());
       return 1;
     }
+  }
+  if (!topk_eval_path.empty()) {
+    std::ifstream tf(tokens_file_path, std::ios::binary);
+    std::uint32_t prompt_count = 0;
+    if (!tf || !tf.read(reinterpret_cast<char*>(&prompt_count), 4)) {
+      std::fprintf(stderr, "cannot read tokens file %s\n",
+                   tokens_file_path.c_str());
+      return 2;
+    }
+    std::ifstream kf(topk_eval_path, std::ios::binary);
+    char kmagic[8] = {};
+    std::uint32_t tk = 0;
+    if (!kf || !kf.read(kmagic, 8) || !kf.read(reinterpret_cast<char*>(&tk), 4) ||
+        std::memcmp(kmagic, "Q4TOPK1\0", 8) != 0 ||
+        (int(tk) != gufo::models::qwen4exp::d2::kShortlist &&
+         int(tk) != gufo::models::qwen4exp::d2::kShortlist128)) {
+      std::fprintf(stderr, "bad teacher topk file %s\n",
+                   topk_eval_path.c_str());
+      return 2;
+    }
+    const std::uint32_t k = tk;
+    const std::size_t rec_bytes = 4 + 8 * static_cast<std::size_t>(k);
+    std::ofstream out(topk_eval_out, std::ios::binary);
+    if (!out) {
+      std::fprintf(stderr, "cannot open topk eval out %s\n",
+                   topk_eval_out.c_str());
+      return 1;
+    }
+    std::int32_t* ids_gpu = nullptr;
+    float* vals_gpu = nullptr;
+    float* lse_gpu = nullptr;
+    std::int32_t* tgt_gpu = nullptr;
+    float* met_gpu = nullptr;
+    const auto fail_alloc = [&]() {
+      std::fprintf(stderr, "topk eval GPU allocation failed\n");
+      if (ids_gpu) hipFree(ids_gpu);
+      if (vals_gpu) hipFree(vals_gpu);
+      if (lse_gpu) hipFree(lse_gpu);
+      if (tgt_gpu) hipFree(tgt_gpu);
+      if (met_gpu) hipFree(met_gpu);
+      return 1;
+    };
+    if (hipMalloc(&ids_gpu, static_cast<std::size_t>(batch) * k * 4) !=
+            hipSuccess ||
+        hipMalloc(&vals_gpu, static_cast<std::size_t>(batch) * k * 4) !=
+            hipSuccess ||
+        hipMalloc(&lse_gpu, static_cast<std::size_t>(batch) * 4) !=
+            hipSuccess ||
+        hipMalloc(&tgt_gpu, static_cast<std::size_t>(batch) * 4) !=
+            hipSuccess ||
+        hipMalloc(&met_gpu, static_cast<std::size_t>(batch) * 3 * 4) !=
+            hipSuccess)
+      return fail_alloc();
+    std::vector<std::int32_t> tokens;
+    std::vector<std::int32_t> ids_h(static_cast<std::size_t>(batch) * k);
+    std::vector<float> vals_h(static_cast<std::size_t>(batch) * k);
+    std::vector<float> lse_h(batch);
+    std::vector<std::int32_t> tgt_h(batch);
+    std::vector<float> met_h(static_cast<std::size_t>(batch) * 3);
+    std::vector<char> recs;
+    std::uint64_t total_rows = 0;
+    for (std::uint32_t pi = 0; pi < prompt_count; ++pi) {
+      std::uint32_t len = 0;
+      if (!tf.read(reinterpret_cast<char*>(&len), 4)) {
+        std::fprintf(stderr, "short tokens file at prompt %u\n", pi);
+        return 2;
+      }
+      tokens.resize(len);
+      if (!tf.read(reinterpret_cast<char*>(tokens.data()),
+                   static_cast<std::streamsize>(len) * 4)) {
+        std::fprintf(stderr, "short tokens at prompt %u\n", pi);
+        return 2;
+      }
+      if (len < 2 || len > context) {
+        std::fprintf(stderr, "prompt %u length %u outside 2..%u\n", pi, len,
+                     context);
+        return 2;
+      }
+      auto s = executor->CreateSession(gufo::core::SessionMode::kAutoregressive,
+                                       context, &error);
+      if (!s) {
+        std::fprintf(stderr, "topk eval session %u failed: %s\n", pi,
+                     error.c_str());
+        return 1;
+      }
+      for (std::size_t off = 0; off < len; off += batch) {
+        const std::size_t n = std::min<std::size_t>(batch, len - off);
+        const std::size_t next =
+            std::min<std::size_t>(batch, len - off - n);
+        const std::size_t scored = (off + n == len) ? n - 1 : n;
+        if (!executor->Forward(
+                *s, std::span<const std::int32_t>(tokens.data() + off, n),
+                static_cast<std::uint32_t>(n), nullptr,
+                q::rocm::Executor::ForwardMode::kPrefill, &error, {},
+                std::span<const std::int32_t>(tokens.data() + off + n, next))) {
+          std::fprintf(stderr, "topk eval prefill failed prompt %u: %s\n", pi,
+                       error.c_str());
+          return 1;
+        }
+        if (scored == 0)
+          continue;
+        recs.resize(scored * rec_bytes);
+        if (!kf.read(recs.data(), static_cast<std::streamsize>(recs.size()))) {
+          std::fprintf(stderr, "short teacher topk file at prompt %u\n", pi);
+          return 2;
+        }
+        for (std::size_t r = 0; r < scored; ++r) {
+          const char* src = recs.data() + r * rec_bytes;
+          std::memcpy(lse_h.data() + r, src, 4);
+          std::memcpy(ids_h.data() + r * k, src + 4, k * 4);
+          std::memcpy(vals_h.data() + r * k, src + 4 + k * 4, k * 4);
+          tgt_h[r] = tokens[off + r + 1];
+        }
+        if (hipMemcpy(ids_gpu, ids_h.data(), scored * k * 4,
+                      hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(vals_gpu, vals_h.data(), scored * k * 4,
+                      hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(lse_gpu, lse_h.data(), scored * 4,
+                      hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(tgt_gpu, tgt_h.data(), scored * 4,
+                      hipMemcpyHostToDevice) != hipSuccess) {
+          std::fprintf(stderr, "topk eval upload failed prompt %u\n", pi);
+          return 1;
+        }
+        try {
+          gufo::models::qwen4exp::d2::TopkEval(
+              executor->stream(), executor->DeviceLogits(), c.vocab_size,
+              c.vocab_size, static_cast<int>(scored), ids_gpu, vals_gpu,
+              lse_gpu, tgt_gpu, static_cast<int>(k), met_gpu);
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "topk eval kernel failed prompt %u: %s\n", pi,
+                       e.what());
+          return 1;
+        }
+        if (hipStreamSynchronize(executor->stream()) != hipSuccess ||
+            hipMemcpy(met_h.data(), met_gpu, scored * 3 * 4,
+                      hipMemcpyDeviceToHost) != hipSuccess) {
+          std::fprintf(stderr, "topk eval copy failed prompt %u\n", pi);
+          return 1;
+        }
+        out.write(reinterpret_cast<const char*>(met_h.data()),
+                  static_cast<std::streamsize>(scored * 3 * 4));
+        total_rows += scored;
+      }
+      if ((pi + 1) % 16 == 0 || pi + 1 == prompt_count) {
+        std::printf("topk eval prompts %u/%u rows %llu\n", pi + 1, prompt_count,
+                    static_cast<unsigned long long>(total_rows));
+        std::fflush(stdout);
+      }
+    }
+    out.close();
+    hipFree(ids_gpu);
+    hipFree(vals_gpu);
+    hipFree(lse_gpu);
+    hipFree(tgt_gpu);
+    hipFree(met_gpu);
+    if (!out) {
+      std::fprintf(stderr, "cannot write topk eval out\n");
+      return 1;
+    }
+    std::printf("topk eval done prompts %u rows %llu\n", prompt_count,
+                static_cast<unsigned long long>(total_rows));
+    return 0;
+  }
+  if (!topk_dump_path.empty()) {
+    if (topk_k != gufo::models::qwen4exp::d2::kShortlist &&
+        topk_k != gufo::models::qwen4exp::d2::kShortlist128) {
+      std::fprintf(stderr, "--topk only supports %d or %d columns\n",
+                   gufo::models::qwen4exp::d2::kShortlist,
+                   gufo::models::qwen4exp::d2::kShortlist128);
+      return 2;
+    }
+    std::ifstream tf(tokens_file_path, std::ios::binary);
+    std::uint32_t prompt_count = 0;
+    if (!tf || !tf.read(reinterpret_cast<char*>(&prompt_count), 4)) {
+      std::fprintf(stderr, "cannot read tokens file %s\n",
+                   tokens_file_path.c_str());
+      return 2;
+    }
+    std::ofstream out(topk_dump_path, std::ios::binary);
+    const char magic[8] = {'Q', '4', 'T', 'O', 'P', 'K', '1', '\0'};
+    const std::uint32_t k = topk_k;
+    if (!out) {
+      std::fprintf(stderr, "cannot open topk dump %s\n", topk_dump_path.c_str());
+      return 1;
+    }
+    out.write(magic, 8);
+    out.write(reinterpret_cast<const char*>(&k), 4);
+    const std::size_t rec_bytes = 4 + 8 * static_cast<std::size_t>(k);
+    const std::size_t ws_floats =
+        gufo::models::qwen4exp::d2::TopKWorkspace(batch, c.vocab_size);
+    float* ws_gpu = nullptr;
+    float* vals_gpu = nullptr;
+    std::int32_t* ids_gpu = nullptr;
+    float* lse_gpu = nullptr;
+    const auto fail_alloc = [&]() {
+      std::fprintf(stderr, "topk GPU allocation failed\n");
+      if (ws_gpu) hipFree(ws_gpu);
+      if (vals_gpu) hipFree(vals_gpu);
+      if (ids_gpu) hipFree(ids_gpu);
+      if (lse_gpu) hipFree(lse_gpu);
+      return 1;
+    };
+    if (hipMalloc(&ws_gpu, ws_floats * sizeof(float)) != hipSuccess ||
+        hipMalloc(&vals_gpu, static_cast<std::size_t>(batch) * k * sizeof(float)) !=
+            hipSuccess ||
+        hipMalloc(&ids_gpu, static_cast<std::size_t>(batch) * k * sizeof(std::int32_t)) !=
+            hipSuccess ||
+        hipMalloc(&lse_gpu, static_cast<std::size_t>(batch) * sizeof(float)) != hipSuccess)
+      return fail_alloc();
+    std::vector<std::int32_t> tokens;
+    std::vector<float> vals_host(static_cast<std::size_t>(batch) * k);
+    std::vector<std::int32_t> ids_host(static_cast<std::size_t>(batch) * k);
+    std::vector<float> lse_host(batch);
+    std::vector<char> recs;
+    std::uint64_t total_rows = 0;
+    for (std::uint32_t pi = 0; pi < prompt_count; ++pi) {
+      std::uint32_t len = 0;
+      if (!tf.read(reinterpret_cast<char*>(&len), 4)) {
+        std::fprintf(stderr, "short tokens file at prompt %u\n", pi);
+        return 2;
+      }
+      tokens.resize(len);
+      if (!tf.read(reinterpret_cast<char*>(tokens.data()),
+                   static_cast<std::streamsize>(len) * 4)) {
+        std::fprintf(stderr, "short tokens at prompt %u\n", pi);
+        return 2;
+      }
+      if (len < 2 || len > context) {
+        std::fprintf(stderr, "prompt %u length %u outside 2..%u\n", pi, len,
+                     context);
+        return 2;
+      }
+      auto s = executor->CreateSession(gufo::core::SessionMode::kAutoregressive,
+                                       context, &error);
+      if (!s) {
+        std::fprintf(stderr, "topk session %u failed: %s\n", pi, error.c_str());
+        return 1;
+      }
+      for (std::size_t off = 0; off < len; off += batch) {
+        const std::size_t n = std::min<std::size_t>(batch, len - off);
+        const std::size_t next =
+            std::min<std::size_t>(batch, len - off - n);
+        if (!executor->Forward(
+                *s, std::span<const std::int32_t>(tokens.data() + off, n),
+                static_cast<std::uint32_t>(n), nullptr,
+                q::rocm::Executor::ForwardMode::kPrefill, &error, {},
+                std::span<const std::int32_t>(tokens.data() + off + n, next))) {
+          std::fprintf(stderr, "topk prefill failed prompt %u: %s\n", pi,
+                       error.c_str());
+          return 1;
+        }
+        const std::size_t scored = (off + n == len) ? n - 1 : n;
+        if (scored == 0)
+          continue;
+        try {
+          gufo::models::qwen4exp::d2::TopK(
+              executor->stream(), executor->DeviceLogits(), c.vocab_size,
+              c.vocab_size, static_cast<int>(scored), ws_gpu, vals_gpu,
+              ids_gpu, k);
+          gufo::models::qwen4exp::d2::LogSumExp(
+              executor->stream(), executor->DeviceLogits(), c.vocab_size,
+              c.vocab_size, static_cast<int>(scored), lse_gpu);
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "topk kernel failed prompt %u: %s\n", pi,
+                       e.what());
+          return 1;
+        }
+        if (hipStreamSynchronize(executor->stream()) != hipSuccess) {
+          std::fprintf(stderr, "topk stream sync failed prompt %u\n", pi);
+          return 1;
+        }
+        if (hipMemcpy(vals_host.data(), vals_gpu,
+                      scored * k * sizeof(float), hipMemcpyDeviceToHost) !=
+                hipSuccess ||
+            hipMemcpy(ids_host.data(), ids_gpu,
+                      scored * k * sizeof(std::int32_t),
+                      hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(lse_host.data(), lse_gpu,
+                      scored * sizeof(float), hipMemcpyDeviceToHost) !=
+                hipSuccess) {
+          std::fprintf(stderr, "topk copy failed prompt %u\n", pi);
+          return 1;
+        }
+        recs.resize(scored * rec_bytes);
+        for (std::size_t i = 0; i < scored; ++i) {
+          char* dst = recs.data() + i * rec_bytes;
+          std::memcpy(dst, lse_host.data() + i, 4);
+          std::memcpy(dst + 4, ids_host.data() + i * k,
+                      k * sizeof(std::int32_t));
+          std::memcpy(dst + 4 + k * 4, vals_host.data() + i * k,
+                      k * sizeof(float));
+        }
+        out.write(recs.data(), static_cast<std::streamsize>(recs.size()));
+        total_rows += scored;
+      }
+      if ((pi + 1) % 16 == 0 || pi + 1 == prompt_count) {
+        std::printf("topk prompts %u/%u rows %llu\n", pi + 1, prompt_count,
+                    static_cast<unsigned long long>(total_rows));
+        std::fflush(stdout);
+      }
+    }
+    out.close();
+    hipFree(ws_gpu);
+    hipFree(vals_gpu);
+    hipFree(ids_gpu);
+    hipFree(lse_gpu);
+    if (!out) {
+      std::fprintf(stderr, "cannot write topk dump\n");
+      return 1;
+    }
+    std::printf("topk done prompts %u rows %llu k %u\n", prompt_count,
+                static_cast<unsigned long long>(total_rows), k);
+    return 0;
   }
   if (!kld_base.empty()) {
     // Mirrors llama.cpp tools/perplexity/perplexity.cpp: base log-probs

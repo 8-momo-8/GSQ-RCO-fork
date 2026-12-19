@@ -190,22 +190,39 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
   // changes (this is a model-behaviour knob, not a kernel scheduling one),
   // so continuation-cache identities must differ, which they do: the field
   // is part of Config equality and fingerprinting.
+  // Whole-projection NPU prefill is on by default when GUFO_NPU_DIR is set;
+  // GUFO_NPU_WHOLE=0 opts out (matching engine.cpp). Only an actually
+  // engaged NPU prefill binds the routed count.
+  const bool npu_whole = [] {
+    const char* dir = std::getenv("GUFO_NPU_DIR");
+    if (dir == nullptr || dir[0] == '\0')
+      return false;
+    const char* v = std::getenv("GUFO_NPU_WHOLE");
+    return v == nullptr || (v[0] != '\0' && v[0] != '0');
+  }();
   if (const char* forced = std::getenv("GUFO_EXPERTS_USED")) {
     const int used = std::atoi(forced);
     // The two-bank NPU prefill programs are compiled for the GGUF's routed
     // count; changing slot counts under them would misbind. The override
     // is inert while NPU prefill is engaged.
-    const auto env_on = [](const char* name) {
-      const char* v = std::getenv(name);
-      return v != nullptr && v[0] != '\0' && v[0] != '0';
-    };
-    const bool npu_prefill = env_on("GUFO_NPU_WHOLE") ||
-                             env_on("GUFO_TWO_BANK") || env_on("GUFO_NPU_Z") ||
-                             env_on("GUFO_NPU_DIR");
-    if (!npu_prefill && used > 0 &&
+    if (!npu_whole && used > 0 &&
         static_cast<std::uint32_t>(used) <= c.num_experts &&
         static_cast<std::uint32_t>(used) != c.num_experts_used) {
       c.num_experts_used = static_cast<std::uint32_t>(used);
+    }
+  }
+  c.num_experts_ref = c.num_experts_used;
+  // GUFO_EXPERTS_REF: normalize the selected experts by the router mass of
+  // the top-k_ref probabilities (reference-mass renormalization). Like the
+  // used-count override, this changes model behaviour and therefore the
+  // continuation fingerprint; it is bounded to 32 because the router
+  // selection scratch holds 32 slots.
+  if (const char* forced = std::getenv("GUFO_EXPERTS_REF")) {
+    const int ref = std::atoi(forced);
+    if (ref > 0 && static_cast<std::uint32_t>(ref) <= c.num_experts &&
+        static_cast<std::uint32_t>(ref) >= c.num_experts_used &&
+        static_cast<std::uint32_t>(ref) <= 32) {
+      c.num_experts_ref = static_cast<std::uint32_t>(ref);
     }
   }
   c.expert_ff = r.U32(key("expert_feed_forward_length"));
@@ -298,6 +315,13 @@ std::optional<Config> Config::Validated(Config c, bool require_trunk,
     }
   }
   // Structural limits of this runtime, not of the format.
+  if (c.num_experts_ref == 0)
+    c.num_experts_ref = c.num_experts_used;
+  if (c.num_experts_ref < c.num_experts_used ||
+      c.num_experts_ref > c.num_experts || c.num_experts_ref > 32) {
+    r.Fail("qwen4exp metadata describes an unsupported router reference mass");
+    return std::nullopt;
+  }
   if (c.context_length == 0 || c.context_length > INT32_MAX ||
       !std::isfinite(c.rms_eps) || c.rms_eps <= 0 ||
       !std::isfinite(c.rope_theta) || c.rope_theta <= 0 || c.hidden_size == 0 ||

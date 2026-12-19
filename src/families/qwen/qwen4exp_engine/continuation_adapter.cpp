@@ -279,6 +279,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   put(model_->PrefillCapacity());
   put(model_->DecodeConcurrency());
   put(model_->config().num_experts_used);
+  put(model_->config().num_experts_ref);
   for (const auto& component : layout_.Components())
     descriptors_.push_back(component.descriptor);
   if (int device = 0; hipGetDevice(&device) == hipSuccess)

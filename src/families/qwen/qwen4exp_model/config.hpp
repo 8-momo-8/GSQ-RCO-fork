@@ -38,9 +38,13 @@ inline constexpr Geometry kFlashNextGeometry{48,  2560, 320, 24, 48,
 /// Qwen4-35B-A3B: 40 layers, 2048 wide, 256 experts.
 inline constexpr Geometry kQwen4_35B_A3BGeometry{40,  2048, 256, 16, 32,
                                                  256, 8,    512, 128};
+/// Qwen4-15B-A2B: 28 layers, 2048 wide, 128 experts (pruned student).
+inline constexpr Geometry kQwen4_15B_A2BGeometry{28,  2048, 256, 16, 32,
+                                                 128, 8,    512, 128};
 /// Every geometry the family kernels implement.
 inline constexpr Geometry kKnownGeometries[] = {kFlashNextGeometry,
-                                                kQwen4_35B_A3BGeometry};
+                                                kQwen4_35B_A3BGeometry,
+                                                kQwen4_15B_A2BGeometry};
 /// The widest stream and hyper-connection rank among kKnownGeometries: the
 /// capacity of fixed-size kernel state and scratch.
 inline constexpr std::uint32_t kMaxKnownHidden = [] {
@@ -103,6 +107,10 @@ struct Config {
   // Mixture of experts with one always-on shared expert.
   std::uint32_t num_experts{0};       ///< 512
   std::uint32_t num_experts_used{0};  ///< 10
+  /// Router reference mass (top-k_ref probabilities) used to normalize the
+  /// selected experts' weights; defaults to num_experts_used. Diagnostic
+  /// override via GUFO_EXPERTS_REF.
+  std::uint32_t num_experts_ref{0};
   std::uint32_t expert_ff{0};         ///< 640
   std::uint32_t shared_expert_ff{0};  ///< 640
 
@@ -186,6 +194,7 @@ struct Config {
            compress_ratio == trunk.compress_ratio &&
            num_experts == trunk.num_experts &&
            num_experts_used == trunk.num_experts_used &&
+           num_experts_ref == trunk.num_experts_ref &&
            expert_ff == trunk.expert_ff &&
            shared_expert_ff == trunk.shared_expert_ff;
   }

@@ -872,6 +872,9 @@ public:
   [[nodiscard]] const MixerHeads& trunk_heads() const noexcept {
     return model_->trunk_heads();
   }
+  /// Device pointer to the rows of the last Forward's logits (valid when
+  /// Forward was called with a null host logits pointer).
+  [[nodiscard]] const float* DeviceLogits() const noexcept;
 
   /// Reads the first layer's leading weights on a stream of their own after
   /// the queued work, while the host waits for it and launches the next

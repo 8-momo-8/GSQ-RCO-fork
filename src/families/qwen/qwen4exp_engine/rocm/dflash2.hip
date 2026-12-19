@@ -1800,12 +1800,190 @@ void Attn(hipStream_t s, const Shape& sh, const AttnBatch& b) {
   });
   Chk("attn");
 }
+__global__ void __launch_bounds__(256)
+    k_row_lse(const float* __restrict__ x, int ld, int n, int rows,
+              float* __restrict__ out) {
+  const int row = blockIdx.x, t = threadIdx.x;
+  const float* r = x + (size_t)row * ld;
+  float m = -INFINITY;
+  for (int i = t; i < n; i += 256)
+    m = fmaxf(m, r[i]);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+    m = fmaxf(m, __shfl_xor(m, o));
+  __shared__ float red[8];
+  const int wid = t / 32, lane = t % 32;
+  __syncthreads();
+  if (lane == 0)
+    red[wid] = m;
+  __syncthreads();
+  float mx = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    mx = fmaxf(mx, red[i]);
+  float sum = 0.f;
+  for (int i = t; i < n; i += 256)
+    sum += expf(r[i] - mx);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+    sum += __shfl_xor(sum, o);
+  __syncthreads();
+  if (lane == 0)
+    red[wid] = sum;
+  __syncthreads();
+  if (t == 0) {
+    float total = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      total += red[i];
+    out[row] = mx + logf(total);
+  }
+}
+
+void LogSumExp(hipStream_t s, const float* x, int ld, int n, int rows,
+               float* out) {
+  if (rows <= 0 || n <= 0)
+    return;
+  k_row_lse<<<rows, 256, 0, s>>>(x, ld, n, rows, out);
+  Chk("lse");
+}
+
+__global__ void __launch_bounds__(256)
+    k_topk_eval(const float* __restrict__ x, int ld, int n, int rows,
+                const int* __restrict__ t_ids,
+                const float* __restrict__ t_vals,
+                const float* __restrict__ t_lse,
+                const int* __restrict__ targets, int k,
+                float* __restrict__ out) {
+  const int row = blockIdx.x, t = threadIdx.x;
+  const float* r = x + (size_t)row * ld;
+  float m = -INFINITY;
+  float bestv = -INFINITY;
+  int besti = n;
+  for (int i = t; i < n; i += 256) {
+    const float v = r[i];
+    m = fmaxf(m, v);
+    if (v > bestv || (v == bestv && i < besti)) {
+      bestv = v;
+      besti = i;
+    }
+  }
+  __shared__ float red[8];
+  __shared__ float redv[256];
+  __shared__ int redi[256];
+  const int wid = t / 32, lane = t % 32;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+    m = fmaxf(m, __shfl_xor(m, o));
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor(bestv, o);
+    const int oi = __shfl_xor(besti, o);
+    if (ov > bestv || (ov == bestv && oi < besti)) {
+      bestv = ov;
+      besti = oi;
+    }
+  }
+  if (lane == 0)
+    red[wid] = m;
+  __syncthreads();
+  float mx = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    mx = fmaxf(mx, red[i]);
+  float sum = 0.f;
+  for (int i = t; i < n; i += 256)
+    sum += expf(r[i] - mx);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+    sum += __shfl_xor(sum, o);
+  __syncthreads();
+  if (lane == 0)
+    red[wid] = sum;
+  redv[t] = bestv;
+  redi[t] = besti;
+  __syncthreads();
+  float lse = 0.f;
+  if (t == 0) {
+    float total = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      total += red[i];
+    lse = mx + logf(total);
+  }
+  // find the global argmax (lowest id on ties) in thread 0..31 wave by
+  // reducing the 256 candidates stored in redv/redi
+  if (t < 32) {
+    float bv = -INFINITY;
+    int bi = n;
+    for (int i = t; i < 256; i += 32) {
+      const float v = redv[i];
+      const int id = redi[i];
+      if (v > bv || (v == bv && id < bi)) {
+        bv = v;
+        bi = id;
+      }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor(bv, o);
+      const int oi = __shfl_xor(bi, o);
+      if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (t == 0) {
+      redv[0] = bv;
+      redi[0] = bi;
+    }
+  }
+  __syncthreads();
+  if (t == 0) {
+    const float lse_row = lse;
+    const int* ids = t_ids + (size_t)row * k;
+    const float* vals = t_vals + (size_t)row * k;
+    const float tlse = t_lse[row];
+    float kl = 0.f;
+    float pt_sum = 0.f;
+    float ps_sum = 0.f;
+    for (int j = 0; j < k; ++j) {
+      const float logpt = vals[j] - tlse;
+      const float pt = expf(logpt);
+      const float logps = r[ids[j]] - lse_row;
+      kl += pt * (logpt - logps);
+      pt_sum += pt;
+      ps_sum += expf(logps);
+    }
+    const float tail_t = fmaxf(0.f, 1.f - pt_sum);
+    const float tail_s = fmaxf(1e-9f, 1.f - ps_sum);
+    if (tail_t > 1e-12f)
+      kl += tail_t * (logf(tail_t) - logf(tail_s));
+    const float ce = lse_row - r[targets[row]];
+    out[(size_t)row * 3 + 0] = kl;
+    out[(size_t)row * 3 + 1] = ce;
+    out[(size_t)row * 3 + 2] = (redi[0] == ids[0]) ? 1.f : 0.f;
+  }
+}
+
+void TopkEval(hipStream_t s, const float* x, int ld, int n, int rows,
+              const int* t_ids, const float* t_vals, const float* t_lse,
+              const int* targets, int k, float* out) {
+  if (rows <= 0 || n <= 0)
+    return;
+  k_topk_eval<<<rows, 256, 0, s>>>(x, ld, n, rows, t_ids, t_vals, t_lse,
+                                  targets, k, out);
+  Chk("topk eval");
+}
+
 void TopK(hipStream_t s, const float* logits, int ld, int n, int rows,
           float* ws, float* vals, int* ids, int kout) {
   const int ng = (n + 31) / 32;
   uint32_t* gk = reinterpret_cast<uint32_t*>(ws);
   k_tk_gmax<<<dim3((ng + 255) / 256, rows), 256, 0, s>>>(logits, ld, n, ng, gk);
-  if (kout == kShortlist)
+  if (kout == kShortlist128)
+    k_tk_select<kShortlist128>
+        <<<rows, kTkThreads, 0, s>>>(logits, ld, n, ng, gk, vals, ids);
+  else if (kout == kShortlist)
     k_tk_select<kShortlist>
         <<<rows, kTkThreads, 0, s>>>(logits, ld, n, ng, gk, vals, ids);
   else if (kout == kMaxTopK)

@@ -171,7 +171,7 @@ bool Same(const Maps& a, const Maps& b, const char* what) {
 
 // Check the router independently of the assignment-map builder: softmax,
 // selection without replacement, lowest-index ties, and renormalization.
-void CheckRouter(int tokens, int experts, int used, int pattern) {
+void CheckRouter(int tokens, int experts, int used, int ref, int pattern) {
   namespace q = gufo::models::qwen4exp::rocm;
   const int stride = experts + 1;
   const std::size_t count = static_cast<std::size_t>(tokens) * used;
@@ -220,7 +220,7 @@ void CheckRouter(int tokens, int experts, int used, int pattern) {
   std::vector<std::int32_t> first_ids;
   for (int replay = 0; replay < 2; ++replay) {
     q::RouterTopK(d_logits, stride, d_ids + 1, d_weights + 1, tokens, experts,
-                  used, nullptr);
+                  used, ref, nullptr);
     CheckHip(hipDeviceSynchronize(), "router");
     std::vector<float> weights(count + 2);
     std::vector<std::int32_t> ids(count + 2);
@@ -261,14 +261,14 @@ void CheckRouter(int tokens, int experts, int used, int pattern) {
       }
       std::vector<int> order(experts);
       std::iota(order.begin(), order.end(), 0);
-      std::partial_sort(order.begin(), order.begin() + used, order.end(),
+      std::partial_sort(order.begin(), order.begin() + ref, order.end(),
                         [&](int a, int b) {
                           return probabilities[a] == probabilities[b]
                                      ? a < b
                                      : probabilities[a] > probabilities[b];
                         });
       double sum = 0.0;
-      for (int i = 0; i < used; ++i) {
+      for (int i = 0; i < ref; ++i) {
         sum += probabilities[order[i]];
       }
       sum = std::max(sum, 6.103515625e-5);
@@ -291,7 +291,7 @@ void CheckRouter(int tokens, int experts, int used, int pattern) {
 /// and RouterTopK: every logit, id and weight byte, twice on the same counters.
 template<typename Weight>
 void CheckRouterFused(gufo::models::qwen4exp::rocm::WeightType type,
-                      std::uint32_t tokens) {
+                      std::uint32_t tokens, std::uint32_t top_ref) {
   namespace q = gufo::models::qwen4exp::rocm;
   constexpr std::uint32_t kRows = 513;
   constexpr std::uint32_t kCols = 2560;
@@ -338,7 +338,7 @@ void CheckRouterFused(gufo::models::qwen4exp::rocm::WeightType type,
       "upload router input");
   q::SmallGemm(d_w, type, d_x, d_logits[0], tokens, kRows, kCols, nullptr);
   q::RouterTopK(d_logits[0], kRows, d_ids[0], d_weights[0], tokens, kExperts,
-                kTop, nullptr);
+                kTop, top_ref, nullptr);
   CheckHip(hipDeviceSynchronize(), "separate router");
   const auto download = [&](int route) {
     std::vector<std::uint8_t> bytes(logit_bytes + slot_count * 8);
@@ -358,7 +358,8 @@ void CheckRouterFused(gufo::models::qwen4exp::rocm::WeightType type,
     CheckHip(hipMemset(d_logits[1], 0xFF, logit_bytes), "clear logits");
     CheckHip(hipMemset(d_ids[1], 0xFF, slot_count * 4), "clear ids");
     if (!q::RouterFused(d_w, type, d_x, d_logits[1], d_ids[1], d_weights[1],
-                        tokens, kRows, kCols, kExperts, kTop, state, nullptr))
+                        tokens, kRows, kCols, kExperts, kTop, top_ref, state,
+                        nullptr))
       throw std::runtime_error("fused router declined a decode shape");
     CheckHip(hipDeviceSynchronize(), "fused router");
     if (download(1) != reference)
@@ -431,7 +432,7 @@ void HostSplit(const std::vector<std::int32_t>& ids, int tokens, int used,
 /// host ranks, three times on the same counters.
 template<typename Weight>
 void CheckRouterBatch(gufo::models::qwen4exp::rocm::WeightType type,
-                      std::uint32_t tokens) {
+                      std::uint32_t tokens, std::uint32_t top_ref) {
   namespace q = gufo::models::qwen4exp::rocm;
   constexpr std::uint32_t kRows = 513;
   constexpr std::uint32_t kCols = 2560;
@@ -490,7 +491,7 @@ void CheckRouterBatch(gufo::models::qwen4exp::rocm::WeightType type,
       "upload router input");
   q::SmallGemm(d_w, type, d_x, d_logits[0], tokens, kRows, kCols, nullptr);
   q::RouterTopK(d_logits[0], kRows, d_ids[0], d_weights[0], tokens, kExperts,
-                kTop, nullptr);
+                kTop, top_ref, nullptr);
   CheckHip(hipDeviceSynchronize(), "separate router");
   const auto download = [&](int route) {
     std::vector<std::uint8_t> bytes(logit_bytes + std::size_t{slots} * 8);
@@ -549,8 +550,8 @@ void CheckRouterBatch(gufo::models::qwen4exp::rocm::WeightType type,
     CheckHip(hipMemset(d_groups, 0x7F, group_ints * 4), "clear groups");
     CheckHip(hipMemset(d_order, 0x7F, order_ints * 4), "clear order");
     if (!q::RouterBatch(d_w, type, d_x, d_logits[1], d_ids[1], d_weights[1],
-                        tokens, kRows, kCols, kExperts, kTop, state, d_groups,
-                        d_order, nullptr))
+                        tokens, kRows, kCols, kExperts, kTop, top_ref, state,
+                        d_groups, d_order, nullptr))
       throw std::runtime_error("batched router declined a verify shape");
     CheckHip(hipDeviceSynchronize(), "batched router");
     const std::string at = " at " + std::to_string(tokens) + " rows";
@@ -605,26 +606,34 @@ int main() {
   try {
     for (std::uint32_t tokens = 1; tokens <= 8; ++tokens) {
       namespace q = gufo::models::qwen4exp::rocm;
-      CheckRouterFused<float>(q::WeightType::kF32, tokens);
-      CheckRouterFused<_Float16>(q::WeightType::kF16, tokens);
+      for (std::uint32_t ref : {10U, 16U}) {
+        CheckRouterFused<float>(q::WeightType::kF32, tokens, ref);
+        CheckRouterFused<_Float16>(q::WeightType::kF16, tokens, ref);
+      }
     }
     std::cout << "Fused router against separate launches: passed\n";
     for (std::uint32_t tokens : {9U, 10U, 13U, 16U, 17U, 24U, 31U, 64U}) {
       namespace q = gufo::models::qwen4exp::rocm;
-      CheckRouterBatch<float>(q::WeightType::kF32, tokens);
-      CheckRouterBatch<_Float16>(q::WeightType::kF16, tokens);
+      for (std::uint32_t ref : {10U, 16U}) {
+        CheckRouterBatch<float>(q::WeightType::kF32, tokens, ref);
+        CheckRouterBatch<_Float16>(q::WeightType::kF16, tokens, ref);
+      }
     }
     std::cout << "Batched router and its routings against separate launches: "
                  "passed\n";
     for (int pattern : {0, 1, 2, 3}) {
-      CheckRouter(1, 512, 10, pattern);
-      CheckRouter(8, 512, 10, pattern);
-      CheckRouter(2048, 512, 10, pattern);
+      CheckRouter(1, 512, 10, 10, pattern);
+      CheckRouter(8, 512, 10, 10, pattern);
+      CheckRouter(2048, 512, 10, 10, pattern);
     }
-    CheckRouter(17, 8, 8, 1);
-    CheckRouter(17, 513, 32, 0);
-    CheckRouter(17, 1024, 32, 1);
-    CheckRouter(17, 1024, 1, 3);
+    CheckRouter(17, 8, 8, 8, 1);
+    CheckRouter(17, 513, 32, 32, 0);
+    CheckRouter(17, 1024, 32, 32, 1);
+    CheckRouter(17, 1024, 1, 1, 3);
+    CheckRouter(17, 512, 6, 8, 0);
+    CheckRouter(17, 512, 4, 16, 1);
+    CheckRouter(1, 512, 4, 16, 2);
+    CheckRouter(8, 1024, 1, 32, 3);
     std::cout << "Router softmax, ties, guards and replay: passed\n";
     bool ok = true;
     for (int n_tokens : {37, 512, 2048}) {
