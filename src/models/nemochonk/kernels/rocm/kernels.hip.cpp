@@ -6752,6 +6752,91 @@ __global__ __launch_bounds__(256) void lowbit_gemv_tokens_kernel(
   }
 }
 
+template<int kTT>
+__global__ __launch_bounds__(256) void q5soa_gemv_tokens_kernel(
+    const uint8_t* __restrict__ qs, const uint16_t* __restrict__ d,
+    const float* __restrict__ x, float* __restrict__ y, uint32_t rows,
+    uint32_t k, uint32_t n) {
+  const uint32_t warp = threadIdx.x / warpSize;
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t row0 = (blockIdx.x * (blockDim.x / warpSize) + warp) * 2;
+  if (row0 >= rows)
+    return;
+  const uint32_t t0 = blockIdx.y * kTT;
+  const uint32_t tn = min(static_cast<uint32_t>(kTT), n - t0);
+  const uint32_t kb = k / 32;
+  const uint32_t row_bytes = kb * 20;
+  const uint32_t high_base = kb * 16;
+  float acc[2][kTT] = {};
+  for (uint32_t b = lane; b < kb; b += warpSize) {
+    uint4 q[2];
+    uint32_t hi[2];
+    float sc[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const uint32_t row = min(row0 + r, rows - 1);
+      const uint8_t* rp = qs + (uint64_t)row * row_bytes;
+      q[r] = *reinterpret_cast<const uint4*>(rp + (uint64_t)b * 16);
+      hi[r] = *reinterpret_cast<const uint32_t*>(rp + high_base +
+                                                 (uint64_t)b * 4);
+      sc[r] = f16_to_f32(d[(uint64_t)row * kb + b]);
+    }
+#pragma unroll
+    for (uint32_t t = 0; t < kTT; ++t) {
+      if (t >= tn)
+        continue;
+      const float* xp = x + (static_cast<uint64_t>(t0 + t) * k + b * 32);
+      float xv[32];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float4 v = *reinterpret_cast<const float4*>(xp + 4 * i);
+        xv[4 * i] = v.x;
+        xv[4 * i + 1] = v.y;
+        xv[4 * i + 2] = v.z;
+        xv[4 * i + 3] = v.w;
+      }
+      const uint32_t w[2][4] = {{q[0].x, q[0].y, q[0].z, q[0].w},
+                                {q[1].x, q[1].y, q[1].z, q[1].w}};
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+          const uint32_t low = (w[r][j / 8] >> (4 * (j % 8))) & 15u;
+          const uint32_t code = low | (((hi[r] >> j) & 1u) << 4);
+          sum = __fmaf_rn(static_cast<float>(static_cast<int>(code) - 16),
+                          xv[j], sum);
+        }
+        acc[r][t] = __fmaf_rn(sc[r], sum, acc[r][t]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    if (row0 + r >= rows)
+      continue;
+#pragma unroll
+    for (uint32_t t = 0; t < kTT; ++t) {
+      if (t >= tn)
+        continue;
+      const float v = warp_sum(acc[r][t]);
+      if (lane == 0)
+        y[static_cast<uint64_t>(t0 + t) * rows + row0 + r] = v;
+    }
+  }
+}
+
+template<int kTT>
+int launch_q5soa(const uint8_t* qs, const uint16_t* d, const float* x,
+                 float* y, uint32_t rows, uint32_t k, uint32_t n,
+                 void* stream) {
+  auto* s = reinterpret_cast<hipStream_t>(stream);
+  const uint32_t grid = (rows + 15) / 16;
+  q5soa_gemv_tokens_kernel<kTT><<<dim3(grid, 1), 256, 0, s>>>(
+      qs, d, x, y, rows, k, n);
+  return launch_ok("q5 soa gemv");
+}
+
 template<int kBits>
 int launch_lowbit_gemv(const uint8_t* qs, const uint16_t* d, const float* x,
                        float* y, uint32_t rows, uint32_t k, uint32_t n,
@@ -6780,7 +6865,17 @@ extern "C" int nemo_q5s_gemv_tokens_stream(const uint8_t* qs, const uint16_t* d,
                                            const float* x, float* y,
                                            uint32_t rows, uint32_t k,
                                            uint32_t n, void* stream) {
-  return launch_lowbit_gemv<5>(qs, d, x, y, rows, k, n, stream);
+  if (rows == 0 || k == 0 || n == 0)
+    return 0;
+  if (k % 32 != 0)
+    return 1;
+  if (n == 1)
+    return launch_q5soa<1>(qs, d, x, y, rows, k, n, stream);
+  if (n <= 4)
+    return launch_q5soa<4>(qs, d, x, y, rows, k, n, stream);
+  if (n <= 8)
+    return launch_q5soa<8>(qs, d, x, y, rows, k, n, stream);
+  return 1;
 }
 extern "C" int nemo_q6s_gemv_tokens_stream(const uint8_t* qs, const uint16_t* d,
                                            const float* x, float* y,

@@ -526,8 +526,14 @@ struct Builder {
                 max_abs = std::max(max_abs, std::fabs(v));
               }
               const int max_code = static_cast<int>(levels);
+              const bool soa5 = bits == 5;
               std::uint8_t* outblk =
-                  q4row + static_cast<std::size_t>(b) * block_bytes;
+                  soa5 ? q4row + static_cast<std::size_t>(b) * 16
+                       : q4row + static_cast<std::size_t>(b) * block_bytes;
+              std::uint8_t* outhi =
+                  soa5 ? q4row + static_cast<std::size_t>(blocks) * 16 +
+                             static_cast<std::size_t>(b) * 4
+                       : nullptr;
               if (bits == 6 || max_abs == 0.0f) {
                 const float step = max_abs > 0.0f
                                        ? max_abs / static_cast<float>(levels)
@@ -535,21 +541,31 @@ struct Builder {
                 const std::uint16_t step_bits = F32ToF16Bits(step);
                 const float sh = F16ToF32(step_bits);
                 const float inv = sh > 0.0f ? 1.0f / sh : 0.0f;
-                std::memset(outblk, 0, block_bytes);
+                std::memset(outblk, 0, soa5 ? 16 : block_bytes);
+                std::uint32_t hi = 0;
                 for (int j = 0; j < 32; ++j) {
                   int code = static_cast<int>(std::lrintf(values[j] * inv));
                   code = std::max(-max_code, std::min(max_code, code));
                   const std::uint32_t packed =
                       static_cast<std::uint32_t>(code) + bias;
-                  const std::uint32_t bit =
-                      static_cast<std::uint32_t>(j * bits);
-                  const std::uint32_t byte = bit >> 3;
-                  const std::uint32_t shift = bit & 7u;
-                  const std::uint32_t v = packed << shift;
-                  outblk[byte] |= static_cast<std::uint8_t>(v & 0xffu);
-                  if (shift + bits > 8)
-                    outblk[byte + 1] |= static_cast<std::uint8_t>(v >> 8);
+                  if (soa5) {
+                    outblk[j / 2] |=
+                        static_cast<std::uint8_t>((packed & 15u)
+                                                  << (4 * (j & 1)));
+                    hi |= ((packed >> 4) & 1u) << j;
+                  } else {
+                    const std::uint32_t bit =
+                        static_cast<std::uint32_t>(j * bits);
+                    const std::uint32_t byte = bit >> 3;
+                    const std::uint32_t shift = bit & 7u;
+                    const std::uint32_t v = packed << shift;
+                    outblk[byte] |= static_cast<std::uint8_t>(v & 0xffu);
+                    if (shift + bits > 8)
+                      outblk[byte + 1] |= static_cast<std::uint8_t>(v >> 8);
+                  }
                 }
+                if (soa5)
+                  std::memcpy(outhi, &hi, 4);
                 d4row[b] = step_bits;
               } else {
                 static constexpr float kAlphas4[5] = {1.0f, 0.95f, 0.9f,
@@ -582,19 +598,29 @@ struct Builder {
                     std::memcpy(best_codes, codes, 32);
                   }
                 }
-                std::memset(outblk, 0, block_bytes);
+                std::memset(outblk, 0, soa5 ? 16 : block_bytes);
+                std::uint32_t hi = 0;
                 for (int j = 0; j < 32; ++j) {
                   const std::uint32_t packed =
                       static_cast<std::uint32_t>(best_codes[j]) + bias;
-                  const std::uint32_t bit =
-                      static_cast<std::uint32_t>(j * bits);
-                  const std::uint32_t byte = bit >> 3;
-                  const std::uint32_t shift = bit & 7u;
-                  const std::uint32_t v = packed << shift;
-                  outblk[byte] |= static_cast<std::uint8_t>(v & 0xffu);
-                  if (shift + bits > 8)
-                    outblk[byte + 1] |= static_cast<std::uint8_t>(v >> 8);
+                  if (soa5) {
+                    outblk[j / 2] |=
+                        static_cast<std::uint8_t>((packed & 15u)
+                                                  << (4 * (j & 1)));
+                    hi |= ((packed >> 4) & 1u) << j;
+                  } else {
+                    const std::uint32_t bit =
+                        static_cast<std::uint32_t>(j * bits);
+                    const std::uint32_t byte = bit >> 3;
+                    const std::uint32_t shift = bit & 7u;
+                    const std::uint32_t v = packed << shift;
+                    outblk[byte] |= static_cast<std::uint8_t>(v & 0xffu);
+                    if (shift + bits > 8)
+                      outblk[byte + 1] |= static_cast<std::uint8_t>(v >> 8);
+                  }
                 }
+                if (soa5)
+                  std::memcpy(outhi, &hi, 4);
                 d4row[b] = best_bits;
               }
             }
