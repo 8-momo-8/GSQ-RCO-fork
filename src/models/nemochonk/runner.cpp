@@ -1213,7 +1213,7 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkRunner(
   const bool use_npu = npu != nullptr && *npu;
   NemoOptions model_options;
   model_options.max_context = options.max_context;
-  model_options.prefill_batch = 4096;
+  model_options.prefill_batch = 8192;
   model_options.load_mtp = use_mtp;
   if (use_mtp)
     model_options.mtp_path = options.speculative.draft_model_path;

@@ -973,7 +973,7 @@ std::shared_ptr<NemoModel> NemoModel::Load(const std::string& model_path,
   std::shared_ptr<NemoModel> model(new NemoModel());
   model->options_ = options;
   if (model->options_.prefill_batch == 0)
-    model->options_.prefill_batch = 4096;
+    model->options_.prefill_batch = 8192;
   std::error_code path_error;
   const bool is_directory =
       std::filesystem::is_directory(model_path, path_error) &&
