@@ -59,6 +59,9 @@ enum class DenseFormat : uint8_t {
 struct DenseWeight {
   const uint16_t* data{nullptr};
   const uint8_t* q8_qs{nullptr};   // packed Q8_0 GGUF int8 rows [rows][q8_ldq]
+  const uint8_t* q8_raw{nullptr};  // original GGUF Q8_0 blocks for prefill
+  const uint8_t* q4_qs{nullptr};   // optional decode copy: packed int4 rows
+  const uint16_t* q4_d{nullptr};   // optional decode copy: F16 scales
   const uint16_t* q8_d{nullptr};   // packed Q8_0 GGUF F16 scales [rows][cols/32]
   uint32_t q8_ldq{0};
   uint32_t rows{0};
@@ -135,6 +138,7 @@ struct NemoOptions {
   std::string mtp_path;
   bool dense_q8{true};
   bool npu{false};
+  bool lowbit_dense{false};
 };
 
 class DenseNpu;
@@ -239,6 +243,10 @@ private:
   uint32_t prepared_half_n_{0};
   uint32_t prepared_half_cols_{0};
   bool prepared_half_valid_{false};
+  const float* prepared_q8_x_{nullptr};
+  uint32_t prepared_q8_n_{0};
+  uint32_t prepared_q8_cols_{0};
+  bool prepared_q8_valid_{false};
   uint32_t capture_tokens_{0};
   uint32_t gdp_snapshot_stride_{0};
   uint32_t verified_tokens_{0};

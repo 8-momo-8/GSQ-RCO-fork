@@ -91,8 +91,13 @@ bool NemoWorkspace::Init(uint32_t cap, uint32_t mchunk, uint32_t max_context,
   ok &= alloc_f32(&indexer_k, n * kNIndexDim);
   ok &= alloc_f32(&indexer_w, n * kNIndexHeads);
   const uint32_t indexer_context = std::max<uint32_t>(max_context, 2048u);
+  const std::uint64_t budget = std::uint64_t{128} << 20;
+  indexer_chunk_rows = static_cast<uint32_t>(std::max<std::uint64_t>(
+      kIndexerChunkRows,
+      std::min<std::uint64_t>(1024, budget /
+          (std::uint64_t{indexer_context} * sizeof(float)))));
   ok &= alloc_f32(&indexer_scores,
-                  (std::size_t)kIndexerChunkRows * indexer_context);
+                  (std::size_t)indexer_chunk_rows * indexer_context);
   ok &= allocate(reinterpret_cast<void**>(&indexer_topk),
                  n * kNIndexTopK * sizeof(int32_t));
   ok &= allocate(reinterpret_cast<void**>(&indexer_topk_count),
@@ -126,6 +131,11 @@ bool NemoWorkspace::Init(uint32_t cap, uint32_t mchunk, uint32_t max_context,
   ok &= allocate(reinterpret_cast<void**>(&moe_active),
                  kNExperts * sizeof(int32_t));
   ok &= allocate(reinterpret_cast<void**>(&moe_active_count), sizeof(uint32_t));
+  const std::size_t q8_tiles = (n + 15) / 16;
+  ok &= allocate(reinterpret_cast<void**>(&moe_q8_up),
+                 q8_tiles * (kNEmbd / 32) * 576);
+  ok &= allocate(reinterpret_cast<void**>(&moe_q8_down),
+                 q8_tiles * (kExpertFF / 32) * 576);
 
   ok &= alloc_f32(&mtp_e, n * D);
   ok &= alloc_f32(&mtp_h, n * D);

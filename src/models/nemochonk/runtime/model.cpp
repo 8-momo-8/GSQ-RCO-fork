@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -143,10 +144,50 @@ float F16BitsToFloat(std::uint16_t bits) {
   return v;
 }
 
+std::uint16_t F32ToF16Bits(float value) {
+  std::uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16) & 0x8000u);
+  const std::uint32_t abs = bits & 0x7fffffffu;
+  if (abs == 0)
+    return sign;
+  if ((bits >> 23 & 0xffu) == 0xffu)
+    return static_cast<std::uint16_t>(sign | 0x7c00u | (abs & 0x7fffffu ? 0x200u : 0u));
+  int exp = static_cast<int>((bits >> 23) & 0xffu) - 127 + 15;
+  std::uint32_t mant = bits & 0x7fffffu;
+  if (exp <= 0) {
+    if (exp < -10)
+      return sign;
+    mant |= 0x800000u;
+    const int shift = 14 - exp;
+    std::uint32_t half = mant >> shift;
+    const std::uint32_t rem = mant & ((1u << shift) - 1u);
+    const std::uint32_t halfway = 1u << (shift - 1);
+    if (rem > halfway || (rem == halfway && (half & 1u)))
+      half++;
+    return static_cast<std::uint16_t>(sign | half);
+  }
+  if (exp >= 31)
+    return static_cast<std::uint16_t>(sign | 0x7c00u);
+  std::uint32_t mant10 = mant >> 13;
+  const std::uint32_t rem = mant & 0x1fffu;
+  if (rem > 0x1000u || (rem == 0x1000u && (mant10 & 1u))) {
+    mant10++;
+    if (mant10 == 0x400u) {
+      mant10 = 0;
+      exp++;
+      if (exp >= 31)
+        return static_cast<std::uint16_t>(sign | 0x7c00u);
+    }
+  }
+  return static_cast<std::uint16_t>(sign | (exp << 10) | mant10);
+}
+
 struct Builder {
   const GgufReader& reader;
   DenseNpu* npu;
   std::string* error;
+  bool lowbit_dense{false};
   bool ok{true};
   std::size_t bytes{0};
   std::vector<RawUpload> raw;
@@ -304,6 +345,8 @@ struct Builder {
             (cols % 1024 == 0) ? cols + 256 : cols;
         const std::size_t qs_bytes = (std::size_t)rows * ldq;
         const std::size_t d_bytes = (std::size_t)rows * blocks * 2;
+        const std::size_t raw_offset = Reserve(gguf_size);
+        raw.push_back({src, gguf_size, raw_offset, "q8 raw"});
         ConvertedUpload item;
         item.bytes.resize(qs_bytes + d_bytes);
         std::uint8_t* dst_qs = item.bytes.data();
@@ -362,10 +405,60 @@ struct Builder {
           }
           out->npu_id = id;
         }
-        fixups.push_back([out, offset, qs_bytes](char* base) {
+        std::size_t q4_offset = 0;
+        std::size_t q4_qs_bytes = 0;
+        std::size_t q4_d_bytes = 0;
+        if (lowbit_dense) {
+          q4_qs_bytes = static_cast<std::size_t>(rows) * blocks * 16;
+          q4_d_bytes = static_cast<std::size_t>(rows) * blocks * 2;
+          ConvertedUpload q4;
+          q4.bytes.resize(q4_qs_bytes + q4_d_bytes);
+          auto* dst_qs4 = q4.bytes.data();
+          auto* dst_d4 = reinterpret_cast<std::uint16_t*>(q4.bytes.data() + q4_qs_bytes);
+          for (std::uint32_t r = 0; r < rows; ++r) {
+            const std::uint8_t* srow = src + static_cast<std::size_t>(r) * blocks * 34;
+            std::uint8_t* q4row = dst_qs4 + static_cast<std::size_t>(r) * blocks * 16;
+            std::uint16_t* d4row = dst_d4 + static_cast<std::size_t>(r) * blocks;
+            for (std::uint32_t b = 0; b < blocks; ++b) {
+              const std::uint8_t* blk = srow + static_cast<std::size_t>(b) * 34;
+              std::uint16_t dbits;
+              std::memcpy(&dbits, blk, 2);
+              const float d = F16BitsToFloat(dbits);
+              float max_abs = 0.0f;
+              for (int j = 0; j < 32; ++j) {
+                const int8_t q = static_cast<int8_t>(blk[2 + j]);
+                max_abs = std::max(max_abs, std::fabs(static_cast<float>(q)));
+              }
+              const float scale = max_abs > 0.0f ? d * max_abs / 7.0f : 0.0f;
+              const float inv = max_abs > 0.0f ? 7.0f / max_abs : 0.0f;
+              std::uint32_t words[4] = {0, 0, 0, 0};
+              for (int j = 0; j < 32; ++j) {
+                const int8_t q8v = static_cast<int8_t>(blk[2 + j]);
+                int code = static_cast<int>(std::lrint(static_cast<float>(q8v) * inv));
+                code = std::max(-7, std::min(7, code));
+                const std::uint32_t nib = static_cast<std::uint32_t>(code + 8);
+                words[j / 8] |= nib << (4 * (j % 8));
+              }
+              std::uint8_t* outblk = q4row + static_cast<std::size_t>(b) * 16;
+              std::memcpy(outblk, words, 16);
+              d4row[b] = F32ToF16Bits(scale);
+            }
+          }
+          q4_offset = Reserve(q4.bytes.size());
+          q4.offset = q4_offset;
+          converted.push_back(std::move(q4));
+        }
+        fixups.push_back([out, offset, qs_bytes, raw_offset, q4_offset,
+                          q4_qs_bytes](char* base) {
           out->q8_qs = reinterpret_cast<const std::uint8_t*>(base + offset);
           out->q8_d =
               reinterpret_cast<const std::uint16_t*>(base + offset + qs_bytes);
+          out->q8_raw = reinterpret_cast<const std::uint8_t*>(base + raw_offset);
+          if (q4_qs_bytes != 0) {
+            out->q4_qs = reinterpret_cast<const std::uint8_t*>(base + q4_offset);
+            out->q4_d = reinterpret_cast<const std::uint16_t*>(
+                base + q4_offset + q4_qs_bytes);
+          }
         });
         return true;
       }
@@ -637,7 +730,7 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
     return false;
   }
 
-  Builder b{*reader, npu_.get(), error};
+  Builder b{*reader, npu_.get(), error, options_.lowbit_dense};
   auto& layers = layers_;
   n_gdp_layers_ = 0;
   n_attention_layers_ = 0;
@@ -814,7 +907,7 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
         if (!mtp_sidecar) {
           b.Fail("failed to open NemoChonk MTP sidecar: " + why_mtp);
         } else {
-          Builder mb{*mtp_sidecar, npu_.get(), error};
+          Builder mb{*mtp_sidecar, npu_.get(), error, options_.lowbit_dense};
           mb.bytes = Align(b.bytes);
           bind_mtp(mb);
           if (mb.ok) {
@@ -928,8 +1021,8 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
   output_ = output;
   output_norm_ = output_norm;
   hc_head_read_ = hc_head_read;
-  if (options_.load_mtp && output.format == DenseFormat::kQ6_K &&
-      output.rows == kNVocab) {
+  if ((options_.load_mtp || options_.lowbit_dense) &&
+      output.format == DenseFormat::kQ6_K && output.rows == kNVocab) {
     const std::size_t kb = output.cols / 32;
     const std::size_t qs_bytes = (std::size_t)output.rows * kb * 16;
     const std::size_t d_bytes = (std::size_t)output.rows * kb * 2;

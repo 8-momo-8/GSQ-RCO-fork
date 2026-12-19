@@ -41,6 +41,20 @@
         "nemochonk"
       ],
       "help": "Run NemoChonk GDP dense projections on the XDNA NPU during prefill"
+    },
+    {
+      "name": "--nemo-lowbit-dense",
+      "type": "boolean",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt",
+        "chat"
+      ],
+      "providers": [
+        "nemochonk"
+      ],
+      "help": "Use 4-bit requantized dense weights for decode and verification (faster, slight quality loss)"
     }
   ],
   "targets": {

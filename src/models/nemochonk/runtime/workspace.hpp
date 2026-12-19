@@ -12,6 +12,7 @@ struct NemoWorkspace {
   uint32_t capacity{0};
   uint32_t moe_chunk{0};
   uint32_t moe_slots{0};
+  uint32_t indexer_chunk_rows{kIndexerChunkRows};
   static constexpr uint32_t kMaxOutputRows = 8;
   std::vector<void*> allocations;
 
@@ -76,6 +77,8 @@ struct NemoWorkspace {
   uint16_t* latent16{nullptr};
   uint16_t* moe_up16{nullptr};
   uint16_t* moe_down16{nullptr};
+  uint8_t* moe_q8_up{nullptr};
+  uint8_t* moe_q8_down{nullptr};
   int32_t* moe_sorted{nullptr};
   int32_t* moe_active{nullptr};
   uint32_t* moe_active_count{nullptr};

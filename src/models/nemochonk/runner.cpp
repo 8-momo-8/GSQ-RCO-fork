@@ -1211,6 +1211,9 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkRunner(
   }
   const bool* npu = ext::FindOption<bool>(options.provider_options, "--npu");
   const bool use_npu = npu != nullptr && *npu;
+  const bool* lowbit =
+      ext::FindOption<bool>(options.provider_options, "--nemo-lowbit-dense");
+  const bool use_lowbit = lowbit != nullptr && *lowbit;
   NemoOptions model_options;
   model_options.max_context = options.max_context;
   model_options.prefill_batch = 8192;
@@ -1218,6 +1221,7 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkRunner(
   if (use_mtp)
     model_options.mtp_path = options.speculative.draft_model_path;
   model_options.npu = use_npu;
+  model_options.lowbit_dense = use_lowbit;
   std::string why;
   auto model = NemoModel::Load(options.model_path, model_options, &why);
   if (!model) {
@@ -1236,6 +1240,7 @@ std::shared_ptr<ext::TextModelRunner> CreateNemoChonkRunner(
   if (!model_options.mtp_path.empty())
     identity += "|mtp_path=" + model_options.mtp_path;
   identity += "|npu=" + std::to_string(use_npu ? 1 : 0);
+  identity += "|lowbit=" + std::to_string(use_lowbit ? 1 : 0);
   const std::uint32_t max_draft_tokens = std::clamp<std::uint32_t>(
       options.speculative.max_draft_tokens, 1, kMaxVerifyTokens - 1);
   return std::make_shared<NemoChonkRunner>(std::move(model), max_context,
