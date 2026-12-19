@@ -2241,7 +2241,7 @@ __global__ __launch_bounds__(256) void mxfp4_experts_wmma_kernel(
             const bf16x16 a = bf16_fragment(w_sh + wr * kMoeWmmaPitch + kk,
                                             kMoeWmmaPitch, lane);
 #pragma unroll
-            for (int part = 1; part >= 0; --part) {
+            for (int part = 2; part >= 0; --part) {
               const bf16x16 b =
                   bf16_fragment(x_sh[part] + kk, kMoeWmmaPitch, lane);
               acc[sub] =
