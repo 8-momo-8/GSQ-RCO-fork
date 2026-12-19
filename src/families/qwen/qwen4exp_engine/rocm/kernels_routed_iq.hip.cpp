@@ -811,6 +811,11 @@ bool RoutedIqGatedGemm(const void* gate, const void* up, WeightType type,
                                                  pad_bounds, rows_in, rows_out,
                                                  out, m, k, stream);
       return true;
+    case WeightType::kIQ4_XS:
+      LaunchRoutedIq<WeightType::kIQ4_XS, true>(gate, up, x, tiles, n_tiles,
+                                                pad_bounds, rows_in, rows_out,
+                                                out, m, k, stream);
+      return true;
     default:
       return false;
   }

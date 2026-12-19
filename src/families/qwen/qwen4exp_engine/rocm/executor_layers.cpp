@@ -2971,7 +2971,8 @@ bool RoutedIqType(GgmlType type) {
 }
 bool IqPairRows(GgmlType type) {
   return type == GgmlType::kIQ2_XXS || type == GgmlType::kIQ2_XS ||
-         type == GgmlType::kIQ2_S || type == GgmlType::kIQ3_XXS;
+         type == GgmlType::kIQ2_S || type == GgmlType::kIQ3_XXS ||
+         type == GgmlType::kIQ4_XS;
 }
 bool IqDownRows(GgmlType type) {
   return IqPairRows(type) || type == GgmlType::kIQ3_S ||
