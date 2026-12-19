@@ -223,6 +223,9 @@ private:
   bool MatmulDense(const DenseWeight& w, const float* x, float* out, uint32_t n,
                    const char* what, std::string* error,
                    void* stream = nullptr);
+  bool MatmulDensePrepared(const DenseWeight& w, const float* x, float* out,
+                           uint32_t n, const char* what, std::string* error,
+                           void* stream = nullptr);
   std::uint16_t* MtpKvLayer() noexcept;
   const std::uint16_t* MtpKvLayer() const noexcept;
 

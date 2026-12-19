@@ -144,6 +144,27 @@ bool NemoSession::MatmulDense(const DenseWeight& w, const float* x, float* out,
   return HipMatmulDense(w, x, out, n, what, error, stream);
 }
 
+bool NemoSession::MatmulDensePrepared(const DenseWeight& w, const float* x,
+                                      float* out, uint32_t n, const char* what,
+                                      std::string* error, void* stream) {
+  if (stream == nullptr && n >= 32 && w.format == DenseFormat::kQ8_0Gguf &&
+      model_->npu_ == nullptr && w.rows >= 1024 &&
+      std::uint64_t{n} * w.cols * sizeof(float) <= (std::uint64_t{32} << 20)) {
+    // Convert the activation panel to F16 once instead of re-reading and
+    // converting F32 in every row-tile block (Crucible's half-panel reuse).
+    auto* xh = reinterpret_cast<std::uint16_t*>(model_->workspace_->moe_up16);
+    if (!CheckKernel(nemo_f32_to_f16_rows(
+                         x, xh, static_cast<std::uint64_t>(n) * w.cols),
+                     what, error))
+      return false;
+    return CheckKernel(
+        nemo_matmul_q8_0_gguf_packed_f16_stream(w.q8_qs, w.q8_d, w.q8_ldq, xh,
+                                                out, w.rows, w.cols, n, nullptr),
+        what, error);
+  }
+  return MatmulDense(w, x, out, n, what, error, stream);
+}
+
 std::size_t NemoModel::SessionStateBytes(uint32_t max_context,
                                          bool use_mtp) const {
   const std::uint32_t attn_layers = n_attention_layers_ + (use_mtp ? 1u : 0u);
@@ -527,11 +548,11 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       }
       auto t_qkv = prof_begin();
       if (!npu_qkv) {
-        if (!MatmulDense(l.gdp_wq, ws.normed, ws.gdp_q, n, "gdp wq", error))
+        if (!MatmulDensePrepared(l.gdp_wq, ws.normed, ws.gdp_q, n, "gdp wq", error))
           return false;
-        if (!MatmulDense(l.gdp_wk, ws.normed, ws.gdp_k, n, "gdp wk", error))
+        if (!MatmulDensePrepared(l.gdp_wk, ws.normed, ws.gdp_k, n, "gdp wk", error))
           return false;
-        if (!MatmulDense(l.gdp_wv, ws.normed, ws.gdp_v, n, "gdp wv", error))
+        if (!MatmulDensePrepared(l.gdp_wv, ws.normed, ws.gdp_v, n, "gdp wv", error))
           return false;
       }
       prof_end(15, t_qkv);
@@ -553,11 +574,11 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
               ? nullptr
               : gdp_snapshots_ + layer_snapshot_offset + kNGdpStateFloats;
       auto t_ab = prof_begin();
-      if (!MatmulDense(l.ssm_alpha, ws.normed, ws.gdp_alpha, n, "gdp alpha",
-                       error))
+      if (!MatmulDensePrepared(l.ssm_alpha, ws.normed, ws.gdp_alpha, n,
+                           "gdp alpha", error))
         return false;
-      if (!MatmulDense(l.ssm_beta, ws.normed, ws.gdp_beta_logits, n, "gdp beta",
-                       error))
+      if (!MatmulDensePrepared(l.ssm_beta, ws.normed, ws.gdp_beta_logits, n,
+                           "gdp beta", error))
         return false;
       prof_end(18, t_ab);
       auto t_prep = prof_begin();
@@ -583,7 +604,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       prof_end(14, t_rec);
 
       auto t_wg = prof_begin();
-      if (!MatmulDense(l.gdp_wg, ws.normed, ws.gdp_gate, n, "gdp wg", error))
+      if (!MatmulDensePrepared(l.gdp_wg, ws.normed, ws.gdp_gate, n, "gdp wg", error))
         return false;
       prof_end(20, t_wg);
       auto t_epi = prof_begin();
@@ -594,7 +615,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
         return false;
       prof_end(21, t_epi);
       auto t_wo = prof_begin();
-      if (!MatmulDense(l.gdp_wo, ws.update, ws.cur, n, "gdp wo", error))
+      if (!MatmulDensePrepared(l.gdp_wo, ws.update, ws.cur, n, "gdp wo", error))
         return false;
       prof_end(22, t_wo);
       auto t_hcw = prof_begin();
@@ -605,11 +626,11 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       prof_end(23, t_hcw);
     } else {
       // Dense DSA attention layer.
-      if (!MatmulDense(l.attn_wq, ws.normed, ws.attn_q, n, "attn wq", error))
+      if (!MatmulDensePrepared(l.attn_wq, ws.normed, ws.attn_q, n, "attn wq", error))
         return false;
-      if (!MatmulDense(l.attn_wk, ws.normed, ws.attn_k, n, "attn wk", error))
+      if (!MatmulDensePrepared(l.attn_wk, ws.normed, ws.attn_k, n, "attn wk", error))
         return false;
-      if (!MatmulDense(l.attn_wv, ws.normed, ws.attn_v, n, "attn wv", error))
+      if (!MatmulDensePrepared(l.attn_wv, ws.normed, ws.attn_v, n, "attn wv", error))
         return false;
       const uint32_t attn_idx = m.attn_layer_index_[il];
       const std::size_t layer_stride = (std::size_t)max_context_ * kKvLayerU16;
@@ -1026,8 +1047,8 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                          "moe shared down", error))
           return false;
       }
-      if (!MatmulDense(l.moe_latent_up, ws.latent_norm, ws.latent_up, n,
-                       "moe latent up", error))
+      if (!MatmulDensePrepared(l.moe_latent_up, ws.latent_norm, ws.latent_up, n,
+                           "moe latent up", error))
         return false;
       if (overlap_shared) {
         auto* ev_done = reinterpret_cast<hipEvent_t>(m.aux_done_event_);
@@ -1049,14 +1070,14 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
         return false;
       prof_end(3, t_ffn);
     } else {
-      if (!MatmulDense(l.ffn_up, ws.normed, ws.ffn_up, n, "ffn up", error))
+      if (!MatmulDensePrepared(l.ffn_up, ws.normed, ws.ffn_up, n, "ffn up", error))
         return false;
       if (!CheckKernel(
               nemo_relu_sqr_clamp(ws.ffn_up, (std::uint64_t)n * 12288, 16.0f),
               "ffn act", error))
         return false;
-      if (!MatmulDense(l.ffn_down, ws.ffn_up, ws.ffn_down, n, "ffn down",
-                       error))
+      if (!MatmulDensePrepared(l.ffn_down, ws.ffn_up, ws.ffn_down, n,
+                           "ffn down", error))
         return false;
       if (!CheckKernel(
               nemo_hc_write(ws.s0, ws.s1, ws.s2, l.hc_ffn_mix.data,

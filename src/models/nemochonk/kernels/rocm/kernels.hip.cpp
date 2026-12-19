@@ -4971,10 +4971,10 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_rowsN_tokens_kernel(
   }
 }
 
-template<int TMW, int TN, int NW, int NA>
+template<int TMW, int TN, int NW, int NA, bool kHalfX = false>
 __global__ __launch_bounds__(NW * 32) void matmul_q8_packed_regw_kernel(
     const uint8_t* __restrict__ wq, const uint16_t* __restrict__ ws,
-    int ldq, const float* __restrict__ x, int ldx, float* __restrict__ y,
+    int ldq, const void* __restrict__ xp, int ldx, float* __restrict__ y,
     int ldy, int rows, int n, int k, int swap_xy) {
   constexpr int kKc = 64, kStride = kKc + 8;
   constexpr int kThreads = NW * 32;
@@ -5019,20 +5019,33 @@ __global__ __launch_bounds__(NW * 32) void matmul_q8_packed_regw_kernel(
     }
   };
   float4 av[kPf];
+  q8h4 hv[kPf];
+  const float* x = static_cast<const float*>(xp);
+  const _Float16* xh = static_cast<const _Float16*>(xp);
   const auto load_a = [&](int c) {
     c = min(c, nc - 1);
 #pragma unroll
-    for (int p = 0; p < kPf; ++p)
-      av[p] = *reinterpret_cast<const float4*>(x + xs[p] + c * kKc);
+    for (int p = 0; p < kPf; ++p) {
+      if constexpr (kHalfX) {
+        hv[p] = *reinterpret_cast<const q8h4*>(xh + xs[p] + c * kKc);
+      } else {
+        av[p] = *reinterpret_cast<const float4*>(x + xs[p] + c * kKc);
+      }
+    }
   };
   const auto store_a = [&](int buf) {
 #pragma unroll
     for (int p = 0; p < kPf; ++p) {
-      q8h4 h;
-      h = q8h4{static_cast<_Float16>(av[p].x), static_cast<_Float16>(av[p].y),
-               static_cast<_Float16>(av[p].z),
-               static_cast<_Float16>(av[p].w)};
-      *reinterpret_cast<q8h4*>(&lds[buf][aofs[p]]) = h;
+      if constexpr (kHalfX) {
+        *reinterpret_cast<q8h4*>(&lds[buf][aofs[p]]) = hv[p];
+      } else {
+        q8h4 h;
+        h = q8h4{static_cast<_Float16>(av[p].x),
+                 static_cast<_Float16>(av[p].y),
+                 static_cast<_Float16>(av[p].z),
+                 static_cast<_Float16>(av[p].w)};
+        *reinterpret_cast<q8h4*>(&lds[buf][aofs[p]]) = h;
+      }
     }
   };
   q8f8 acc[NA][TN];
@@ -5447,7 +5460,8 @@ extern "C" int nemo_attention_prefill(const float* q, const uint16_t* k_cache,
 
 static int matmul_q8_packed_impl(
     const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
-    float* out, uint32_t rows, uint32_t k, uint32_t n, hipStream_t stream) {
+    const uint16_t* x_half, float* out, uint32_t rows, uint32_t k, uint32_t n,
+    hipStream_t stream) {
   if (rows == 0 || k == 0 || n == 0)
     return 0;
   if (k % 32 != 0 || ldq % 16 != 0)
@@ -5520,11 +5534,20 @@ static int matmul_q8_packed_impl(
     const int swap_xy = swap_cost < normal_cost ? 1 : 0;
     const dim3 grid = swap_xy ? dim3(row_tiles, tok_tiles)
                               : dim3(tok_tiles, row_tiles);
-    matmul_q8_packed_regw_kernel<TMW, TN, NW, TMW>
-        <<<grid, NW * 32, 0, stream>>>(qs, d, static_cast<int>(ldq), x,
-                            static_cast<int>(k), out, static_cast<int>(rows),
-                            static_cast<int>(n), static_cast<int>(rows),
-                            static_cast<int>(k), swap_xy);
+    if (x_half != nullptr)
+      matmul_q8_packed_regw_kernel<TMW, TN, NW, TMW, true>
+          <<<grid, NW * 32, 0, stream>>>(qs, d, static_cast<int>(ldq), x_half,
+                              static_cast<int>(k), out,
+                              static_cast<int>(rows), static_cast<int>(n),
+                              static_cast<int>(rows), static_cast<int>(k),
+                              swap_xy);
+    else
+      matmul_q8_packed_regw_kernel<TMW, TN, NW, TMW, false>
+          <<<grid, NW * 32, 0, stream>>>(qs, d, static_cast<int>(ldq), x,
+                              static_cast<int>(k), out,
+                              static_cast<int>(rows), static_cast<int>(n),
+                              static_cast<int>(rows), static_cast<int>(k),
+                              swap_xy);
   };
   using I1 = std::integral_constant<int, 1>;
   using I2 = std::integral_constant<int, 2>;
@@ -5642,12 +5665,20 @@ static int matmul_q8_packed_impl(
 extern "C" int nemo_matmul_q8_0_gguf_packed(
     const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
     float* out, uint32_t rows, uint32_t k, uint32_t n) {
-  return matmul_q8_packed_impl(qs, d, ldq, x, out, rows, k, n, nullptr);
+  return matmul_q8_packed_impl(qs, d, ldq, x, nullptr, out, rows, k, n,
+                               nullptr);
 }
 extern "C" int nemo_matmul_q8_0_gguf_packed_stream(
     const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
     float* out, uint32_t rows, uint32_t k, uint32_t n, void* stream) {
-  return matmul_q8_packed_impl(qs, d, ldq, x, out, rows, k, n,
+  return matmul_q8_packed_impl(qs, d, ldq, x, nullptr, out, rows, k, n,
+                               reinterpret_cast<hipStream_t>(stream));
+}
+extern "C" int nemo_matmul_q8_0_gguf_packed_f16_stream(
+    const uint8_t* qs, const uint16_t* d, uint32_t ldq,
+    const uint16_t* x_half, float* out, uint32_t rows, uint32_t k, uint32_t n,
+    void* stream) {
+  return matmul_q8_packed_impl(qs, d, ldq, nullptr, x_half, out, rows, k, n,
                                reinterpret_cast<hipStream_t>(stream));
 }
 

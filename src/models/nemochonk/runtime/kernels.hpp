@@ -38,6 +38,10 @@ int nemo_matmul_q8_0_gguf_packed_stream(const uint8_t* qs, const uint16_t* d,
                                         uint32_t ldq, const float* x,
                                         float* out, uint32_t rows, uint32_t k,
                                         uint32_t n, void* stream);
+int nemo_matmul_q8_0_gguf_packed_f16_stream(
+    const uint8_t* qs, const uint16_t* d, uint32_t ldq,
+    const uint16_t* x_half, float* out, uint32_t rows, uint32_t k, uint32_t n,
+    void* stream);
 int nemo_relu_sqr_clamp_stream(float* x, uint64_t count, float limit,
                                void* stream);
 /* Build a 4-bit draft copy of a Q6_K head (packed nibbles + F16 scales). */
