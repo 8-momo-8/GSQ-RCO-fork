@@ -1334,144 +1334,6 @@ __global__ void attention_indexed_kernel(
     op[lane + 32 * k] = acc[k] * inv;
 }
 
-
-// MQA attention shares one KV head across all 16 query heads. One block per
-// token stages a tile of KV rows once for every head, preserving each head's
-// original key order and online-softmax arithmetic exactly.
-constexpr uint32_t kAttnHeadsInBlock = 16;
-constexpr uint32_t kAttnTileRows = 8;
-
-__global__ __launch_bounds__(512) void attention_dense_shared_kernel(
-    const float* __restrict__ q, const uint16_t* __restrict__ k_cache,
-    const uint16_t* __restrict__ v_cache, float* __restrict__ out,
-    uint32_t pos0, uint32_t n, float scale) {
-  __shared__ float sk[kAttnTileRows][256];
-  __shared__ float sv[kAttnTileRows][256];
-  const uint32_t t = blockIdx.x;
-  if (t >= n)
-    return;
-  const uint32_t warp = threadIdx.x / warpSize;
-  const uint32_t lane = threadIdx.x % warpSize;
-  const uint32_t head = warp;
-  float qv[8];
-  const float* qp = q + ((uint64_t)t * kAttnHeadsInBlock + head) * 256;
-#pragma unroll
-  for (uint32_t k = 0; k < 8; k++)
-    qv[k] = qp[lane + 32 * k];
-  float acc[8] = {};
-  float m = -INFINITY;
-  float l = 0.0f;
-  const uint32_t pos = pos0 + t;
-  for (uint32_t base = 0; base <= pos; base += kAttnTileRows) {
-    const uint32_t rows = min(kAttnTileRows, pos + 1 - base);
-    for (uint32_t idx = threadIdx.x; idx < rows * 256; idx += 512) {
-      const uint32_t r = idx / 256, d = idx % 256;
-      const uint32_t at = (base + r) * 256 + d;
-      sk[r][d] = f16_to_f32(k_cache[at]);
-      sv[r][d] = f16_to_f32(v_cache[at]);
-    }
-    __syncthreads();
-    for (uint32_t r = 0; r < rows; r++) {
-      float dot = 0.0f;
-#pragma unroll
-      for (uint32_t k = 0; k < 8; k++) {
-        const uint32_t d = lane + 32 * k;
-        dot += qv[k] * sk[r][d];
-      }
-      dot = warp_sum(dot);
-      const float score = dot * scale;
-      const float new_m = fmaxf(m, score);
-      const float alpha = m == -INFINITY ? 0.0f : expf(m - new_m);
-      const float p = expf(score - new_m);
-      l = l * alpha + p;
-#pragma unroll
-      for (uint32_t k = 0; k < 8; k++) {
-        const uint32_t d = lane + 32 * k;
-        acc[k] = acc[k] * alpha + p * sv[r][d];
-      }
-      m = new_m;
-    }
-    __syncthreads();
-  }
-  const float inv = 1.0f / l;
-  float* op = out + ((uint64_t)t * kAttnHeadsInBlock + head) * 256;
-#pragma unroll
-  for (uint32_t k = 0; k < 8; k++)
-    op[lane + 32 * k] = acc[k] * inv;
-}
-
-__global__ __launch_bounds__(512) void attention_indexed_shared_kernel(
-    const float* __restrict__ q, const uint16_t* __restrict__ k_cache,
-    const uint16_t* __restrict__ v_cache, const int32_t* __restrict__ indices,
-    const uint32_t* __restrict__ counts, float* __restrict__ out,
-    uint32_t pos0, uint32_t n, uint32_t k_stride, float scale) {
-  __shared__ float sk[kAttnTileRows][256];
-  __shared__ float sv[kAttnTileRows][256];
-  const uint32_t t = blockIdx.x;
-  if (t >= n)
-    return;
-  const uint32_t warp = threadIdx.x / warpSize;
-  const uint32_t lane = threadIdx.x % warpSize;
-  const uint32_t head = warp;
-  float qv[8];
-  const float* qp = q + ((uint64_t)t * kAttnHeadsInBlock + head) * 256;
-#pragma unroll
-  for (uint32_t k = 0; k < 8; k++)
-    qv[k] = qp[lane + 32 * k];
-  const int32_t* ids = indices + (uint64_t)t * k_stride;
-  const uint32_t count = counts[t];
-  const uint32_t limit = pos0 + t;
-  float acc[8] = {};
-  float m = -INFINITY;
-  float l = 0.0f;
-  for (uint32_t cbase = 0; cbase < count; cbase += kAttnTileRows) {
-    for (uint32_t idx = threadIdx.x; idx < kAttnTileRows * 256; idx += 512) {
-      const uint32_t r = idx / 256, d = idx % 256;
-      const uint32_t c = cbase + r;
-      if (c < count) {
-        const uint32_t j = static_cast<uint32_t>(ids[c]);
-        if (j <= limit) {
-          sk[r][d] = f16_to_f32(k_cache[(uint64_t)j * 256 + d]);
-          sv[r][d] = f16_to_f32(v_cache[(uint64_t)j * 256 + d]);
-        }
-      }
-    }
-    __syncthreads();
-    for (uint32_t r = 0; r < kAttnTileRows; r++) {
-      const uint32_t c = cbase + r;
-      if (c >= count)
-        break;
-      const uint32_t j = static_cast<uint32_t>(ids[c]);
-      if (j > limit)
-        continue;
-      float dot = 0.0f;
-#pragma unroll
-      for (uint32_t k = 0; k < 8; k++) {
-        const uint32_t d = lane + 32 * k;
-        dot = fmaf(qv[k], sk[r][d], dot);
-      }
-      dot = warp_sum(dot);
-      const float score = dot * scale;
-      const float new_m = fmaxf(m, score);
-      const float alpha = m == -INFINITY ? 0.0f : expf(m - new_m);
-      const float p = expf(score - new_m);
-      l = l * alpha + p;
-#pragma unroll
-      for (uint32_t k = 0; k < 8; k++) {
-        const uint32_t d = lane + 32 * k;
-        acc[k] = acc[k] * alpha + p * sv[r][d];
-      }
-      m = new_m;
-    }
-    __syncthreads();
-  }
-  const float inv = 1.0f / l;
-  float* op = out + ((uint64_t)t * kAttnHeadsInBlock + head) * 256;
-#pragma unroll
-  for (uint32_t k = 0; k < 8; k++)
-    op[lane + 32 * k] = acc[k] * inv;
-}
-
 constexpr uint32_t kVisionPatch = 14;
 constexpr uint32_t kVisionPatchCols = kVisionPatch * kVisionPatch * 3;  // 588
 constexpr uint32_t kVisionPatchStride = 608;  // padded to kThreads-32 multiple
@@ -3586,11 +3448,6 @@ extern "C" int nemo_attention_dense(const float* q, const uint16_t* k_cache,
     return 0;
   if (head_dim != 256)
     return 1;
-  if (heads == 16 && head_dim == 256) {
-    attention_dense_shared_kernel<<<n, 512>>>(q, k_cache, v_cache, out, pos0,
-                                              n, scale);
-    return launch_ok("attention dense shared");
-  }
   const uint32_t warps_per_block = kThreads / 32;
   const uint32_t blocks = (n * heads + warps_per_block - 1) / warps_per_block;
   attention_dense_kernel<<<blocks, kThreads>>>(q, k_cache, v_cache, out, pos0,
@@ -3630,11 +3487,6 @@ extern "C" int nemo_attention_indexed(const float* q, const uint16_t* k_cache,
     return 0;
   if (head_dim != 256)
     return 1;
-  if (heads == 16 && head_dim == 256) {
-    attention_indexed_shared_kernel<<<n, 512>>>(
-        q, k_cache, v_cache, indices, counts, out, pos0, n, k_stride, scale);
-    return launch_ok("attention indexed shared");
-  }
   const uint32_t warps_per_block = kThreads / 32;
   const uint32_t blocks = (n * heads + warps_per_block - 1) / warps_per_block;
   attention_indexed_kernel<<<blocks, kThreads>>>(q, k_cache, v_cache, indices,
