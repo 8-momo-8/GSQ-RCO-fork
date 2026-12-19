@@ -24,6 +24,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/distributed/tp_partition.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/platform/os/os_info.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 #include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
 
@@ -1939,11 +1940,41 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   // clocks on this APU for the process lifetime (measured ~20% at 32k
   // depth), so EnsureNpuStaged() defers Create+staging to the first
   // qualifying prefill chunk. See DeviceModel::EnsureNpuStaged.
+  std::string npu_dir;
   if (const char* dir = std::getenv("GUFO_NPU_DIR");
       dir != nullptr && dir[0] != '\0') {
+    npu_dir = dir;
+  } else {
+    // NPU is on by default: locate the in-repo designs next to the binary
+    // when GUFO_NPU_DIR is not explicitly set.
+    try {
+      auto probe = gufo::platform::ExecutablePath().parent_path();
+      const std::string hidden_text = std::to_string(w.config.hidden_size);
+      for (int depth = 0; depth < 6 && !probe.empty(); ++depth) {
+        const auto candidate = probe / "tools" / "npu";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(
+                candidate / ("final_4096x" + hidden_text +
+                             "x1024_128x64x128.xclbin"),
+                ec) ||
+            std::filesystem::is_regular_file(
+                candidate / "runtime_mk" /
+                    "final_4096xKx1024_128x64x128.xclbin",
+                ec)) {
+          npu_dir = candidate.string();
+          break;
+        }
+        if (probe == probe.parent_path())
+          break;
+        probe = probe.parent_path();
+      }
+    } catch (...) {
+    }
+  }
+  if (!npu_dir.empty()) {
     m->npu_wanted_ = true;
     m->npu_cfg_.k = w.config.hidden_size;
-    const std::string mk = std::string(dir) + "/runtime_mk/";
+    const std::string mk = npu_dir + "/runtime_mk/";
     m->npu_mk_ = mk;
     const std::string hidden_text = std::to_string(w.config.hidden_size);
     const auto mk_insts = [&](std::uint32_t rows) {
@@ -1960,9 +1991,9 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
       m->npu_cfg_.xclbin = mk + "final_4096xKx1024_128x64x128.xclbin";
       m->npu_cfg_.insts = mk_insts(4096);
     } else {
-      m->npu_cfg_.xclbin = std::string(dir) + "/final_4096x" + hidden_text +
+      m->npu_cfg_.xclbin = npu_dir + "/final_4096x" + hidden_text +
                    "x1024_128x64x128.xclbin";
-      m->npu_cfg_.insts = std::string(dir) + "/insts_4096x" + hidden_text +
+      m->npu_cfg_.insts = npu_dir + "/insts_4096x" + hidden_text +
                   "x1024_128x64x128.txt";
     }
     m->npu_m_runtime_ = runtime_m;

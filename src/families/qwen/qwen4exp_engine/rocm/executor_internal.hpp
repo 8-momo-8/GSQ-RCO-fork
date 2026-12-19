@@ -573,11 +573,10 @@ inline bool PlanNpuWhole(const DeviceModel& model, const NpuGemm& npu,
                          NpuWholePlan* plan) {
   *plan = {};
   const std::uint32_t max_rows = npu.tokens();
-  // IQ-expert (GSQ-RCO) builds keep 4096..8191-token prompts on the exact
-  // GPU path: whole-projection block-float rounding can flip near-tie
-  // greedies there (measured code_4k) while the prefill gain is small.
-  // Two-bank already carries the >=8192 range.
-  const std::uint32_t min_rows = model.HasIqExperts() ? 8192u : 4096u;
+  // IQ-expert (GSQ-RCO) builds keep shorter prompts on the exact GPU
+  // path: whole-projection block-float rounding can flip near-tie greedies
+  // below 8K while the prefill gain is small. Two-bank carries >=8K.
+  const std::uint32_t min_rows = model.HasIqExperts() ? 8000u : 4096u;
   if (n < min_rows || max_rows == 0 || buffers < 2)
     return false;
   // At least two chunks (GPU even, NPU odd) and at most one chunk per
