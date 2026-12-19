@@ -83,9 +83,10 @@ bool HipMatmulDense(const DenseWeight& w, const float* x, float* out,
         what, error);
   }
   if (w.format == DenseFormat::kQ8_0Gguf) {
-    if (stream == nullptr && w.q4_qs != nullptr && n <= 8) {
+    if ((stream == nullptr || n == 1) && w.q4_qs != nullptr && n <= 8) {
       return CheckKernel(
-          nemo_q4_gemv_tokens(w.q4_qs, w.q4_d, x, out, w.rows, w.cols, n),
+          nemo_q4_gemv_tokens_stream(w.q4_qs, w.q4_d, x, out, w.rows, w.cols,
+                                     n, stream),
           what, error);
     }
     if (stream != nullptr) {
@@ -159,8 +160,10 @@ bool NemoSession::MatmulDense(const DenseWeight& w, const float* x, float* out,
 bool NemoSession::MatmulDensePrepared(const DenseWeight& w, const float* x,
                                       float* out, uint32_t n, const char* what,
                                       std::string* error, void* stream) {
+  const bool w8a8_small = w.rows < 128;
   if (stream == nullptr && n >= 96 && w.format == DenseFormat::kQ8_0Gguf &&
-      model_->npu_ == nullptr && w.q8_raw != nullptr && w.cols % 32 == 0) {
+      model_->npu_ == nullptr && w.q8_raw != nullptr && w.cols % 32 == 0 &&
+      w8a8_small) {
     // W8A8 matrix cores on the original Q8_0 weights, with the activation
     // quantized once per panel and reused by every projection of the layer.
     void* xt = model_->workspace_->moe_up16;
@@ -201,8 +204,9 @@ bool NemoSession::MatmulDensePrepared(const DenseWeight& w, const float* x,
     }
     if (w.q8_raw != nullptr && w.rows % 128 == 0 && w.cols % 256 == 0) {
       return CheckKernel(
-          nemo_dense_f16(8, w.q8_raw, xh, 1, out, w.rows, n, w.cols), what,
-          error);
+          nemo_dense_f16(8, w.q8_qs, w.q8_d, w.q8_ldq, xh, 1, out, w.rows, n,
+                         w.cols, nullptr),
+          what, error);
     }
     return CheckKernel(
         nemo_matmul_q8_0_gguf_packed_f16_stream(w.q8_qs, w.q8_d, w.q8_ldq, xh,

@@ -43,7 +43,7 @@ typedef _Float16 half16 __attribute__((ext_vector_type(16)));
 typedef float float8 __attribute__((ext_vector_type(8)));
 typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
 
-constexpr int kRows = 256;  // weight rows per workgroup, 16 per wave
+constexpr int kRows = 128;  // weight rows per workgroup, 16 per wave
 constexpr int kTile = 128;  // tokens per workgroup
 constexpr int kThreads = kRows * 2;
 constexpr int kStageK = 64;      // activation values per LDS stage
@@ -354,6 +354,20 @@ struct Q8 {
   static constexpr bool kWide = true;
   static constexpr bool kHalfBlock = false;
   using Lane = Q8Lane;
+  static __device__ __forceinline__ Lane load_soa(const int8_t* qs,
+                                                  const uint16_t* d, int h) {
+    Lane q;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+      for (int part = 0; part < 2; ++part)
+        q.qs[j][part] = *reinterpret_cast<const uint2*>(
+            qs + static_cast<std::size_t>(j) * 32 + 16 * part + 8 * h);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      q.d[i] = *reinterpret_cast<const uint32_t*>(d + 2 * i);
+    return q;
+  }
   static __device__ __forceinline__ Lane load(const uint8_t* b, int h,
                                               int = 0) {
     Lane q;
@@ -427,7 +441,8 @@ struct QRope {};
  * on the same rows of x, into out2. */
 template<typename F, bool kFull, typename X, typename Y>
 __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
-    const uint8_t* __restrict__ w, const X* __restrict__ x, Y* __restrict__ out,
+    const uint8_t* __restrict__ w, const uint16_t* __restrict__ w_d,
+    uint32_t w_ldq, const X* __restrict__ x, Y* __restrict__ out,
     uint32_t m, uint32_t n, uint32_t k, uint32_t groups, uint32_t tile0,
     const uint8_t* __restrict__ w2, Y* __restrict__ out2, uint32_t m2,
     uint32_t row_blocks, uint32_t tiles, uint32_t chunk_rows,
@@ -460,8 +475,10 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
   }
   const uint32_t row = block * kRows + wave * 16 + lane % 16;
   const bool row_live = block * kRows + wave * 16 < m;  // wave-uniform
-  const uint8_t* wr =
-      w + ((uint64_t)z * m + (row_live ? row : m - 1)) * row_bytes;
+  const uint64_t w_row_idx = (uint64_t)z * m + (row_live ? row : m - 1);
+  const uint8_t* wr = w + w_row_idx * row_bytes;
+  const int8_t* wqs = reinterpret_cast<const int8_t*>(w) + w_row_idx * w_ldq;
+  const uint16_t* wds = w_d + w_row_idx * (k / 256) * 8;
   const uint32_t t0 = (tile0 + tile) * kTile;
   /* Live 16-token tiles; a runtime count even for full tiles, since a
    * constant one makes the compiler hoist every fragment load and spill. */
@@ -520,7 +537,15 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
     acc[t] = float8{};
 
   const uint32_t blocks = k / 256;
-  typename F::Lane next = F::load(wr, h, 0);
+  constexpr bool kSoa = std::is_same_v<F, Q8>;
+  const auto load_lane = [&](uint32_t sb) {
+    if constexpr (kSoa)
+      return F::load_soa(wqs + static_cast<std::size_t>(sb) * 256,
+                         wds + static_cast<std::size_t>(sb) * 8, h);
+    else
+      return F::load(wr + (uint64_t)sb * F::kBlockBytes, h, 0);
+  };
+  typename F::Lane next = load_lane(0);
 #pragma unroll
   for (int a = 0; a < kAhead; ++a)
     if (a * kStageK < k)
@@ -529,7 +554,7 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
     typename F::Lane q = next;
     if constexpr (!F::kHalfBlock) {
       if (sb + 1 < blocks)
-        next = F::load(wr + (uint64_t)(sb + 1) * F::kBlockBytes, h, 0);
+        next = load_lane(sb + 1);
     }
 #pragma unroll
     for (int stage = 0; stage < 4; ++stage) {
@@ -629,6 +654,8 @@ struct DenseArgs {
   const uint8_t* w2;
   void* out2;
   uint32_t m2;
+  const uint16_t* w_d{nullptr};
+  uint32_t w_ldq{0};
 };
 
 /* The order of a launch's workgroups (dense_f16_kernel): chunks of `tiles`
@@ -666,7 +693,8 @@ DenseChunks dense_chunks(uint64_t block_bytes, uint64_t tile_bytes,
 }
 
 template<typename F, typename X, typename Y>
-int dense_launch(const DenseArgs& a, const DenseChunks* order) {
+int dense_launch(const DenseArgs& a, const DenseChunks* order,
+                 hipStream_t stream) {
   const auto* xt = static_cast<const X*>(a.x);
   auto* yt = static_cast<Y*>(a.out);
   auto* y2 = static_cast<Y*>(a.out2);
@@ -679,38 +707,42 @@ int dense_launch(const DenseArgs& a, const DenseChunks* order) {
               : dense_chunks(kRows * row_bytes,
                              (uint64_t)kTile * a.k * sizeof(X), blocks, full);
     dense_f16_kernel<F, true, X, Y>
-        <<<dim3(blocks * full * a.groups), kThreads>>>(
-            a.w, xt, yt, a.m, a.n, a.k, a.groups, 0, a.w2, y2, a.m2, blocks,
-            full, std::min(c.rows, blocks), std::min(c.tiles, full));
+        <<<dim3(blocks * full * a.groups), kThreads, 0, stream>>>(
+            a.w, a.w_d, a.w_ldq, xt, yt, a.m, a.n, a.k, a.groups, 0, a.w2,
+            y2, a.m2, blocks, full, std::min(c.rows, blocks),
+            std::min(c.tiles, full));
   }
   if (a.n % kTile)
-    dense_f16_kernel<F, false, X, Y><<<dim3(blocks * a.groups), kThreads>>>(
-        a.w, xt, yt, a.m, a.n, a.k, a.groups, full, a.w2, y2, a.m2, blocks, 1,
-        blocks, 1);
+    dense_f16_kernel<F, false, X, Y>
+        <<<dim3(blocks * a.groups), kThreads, 0, stream>>>(
+        a.w, a.w_d, a.w_ldq, xt, yt, a.m, a.n, a.k, a.groups, full, a.w2, y2,
+        a.m2, blocks, 1, blocks, 1);
   return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 
 template<typename F>
-int dense_io(const DenseArgs& a, uint32_t io, const DenseChunks* order) {
+int dense_io(const DenseArgs& a, uint32_t io, const DenseChunks* order,
+             hipStream_t stream) {
   switch (io) {
     case 0:
-      return dense_launch<F, float, float>(a, order);
+      return dense_launch<F, float, float>(a, order, stream);
     case DS41_V41_DENSE_X_HALF:
-      return dense_launch<F, _Float16, float>(a, order);
+      return dense_launch<F, _Float16, float>(a, order, stream);
     case DS41_V41_DENSE_OUT_HALF:
-      return dense_launch<F, float, _Float16>(a, order);
+      return dense_launch<F, float, _Float16>(a, order, stream);
     case DS41_V41_DENSE_OUT_QROPE:
-      return dense_launch<F, float, QRope>(a, order);
+      return dense_launch<F, float, QRope>(a, order, stream);
     case DS41_V41_DENSE_X_HALF | DS41_V41_DENSE_OUT_QROPE:
-      return dense_launch<F, _Float16, QRope>(a, order);
+      return dense_launch<F, _Float16, QRope>(a, order, stream);
     default:
-      return dense_launch<F, _Float16, _Float16>(a, order);
+      return dense_launch<F, _Float16, _Float16>(a, order, stream);
   }
 }
 
 /* `order` replaces dense_chunks' choice (benchmarks). */
 int dense_run(int type, const DenseArgs& a, uint32_t io,
-              const DenseChunks* order = nullptr) {
+              const DenseChunks* order = nullptr,
+              hipStream_t stream = nullptr) {
   if ((type != 8 && type != 12 && type != 13 && type != 14) ||
       a.m % (kRows / 2) != 0 || a.m2 % (kRows / 2) != 0 || a.k % 256 != 0 ||
       a.n == 0 || a.groups == 0 || (a.m2 && a.groups != 1) ||
@@ -720,23 +752,25 @@ int dense_run(int type, const DenseArgs& a, uint32_t io,
        ((io & DS41_V41_DENSE_OUT_HALF) || a.groups != 1 || a.m2 != 0 ||
         a.m % 512 != 0)))
     return 1;
-  return type == 8    ? dense_io<Q8>(a, io, order)
-         : type == 12 ? dense_io<Q4K>(a, io, order)
-         : type == 13 ? dense_io<Q5K>(a, io, order)
-                      : dense_io<Q6K>(a, io, order);
+  return type == 8    ? dense_io<Q8>(a, io, order, stream)
+         : type == 12 ? dense_io<Q4K>(a, io, order, stream)
+         : type == 13 ? dense_io<Q5K>(a, io, order, stream)
+                      : dense_io<Q6K>(a, io, order, stream);
 }
 
 
-bool NemoDenseF16(int type, const void* w, const void* x, bool x_half,
-                  void* out, uint32_t m, uint32_t n, uint32_t k) {
+bool NemoDenseF16(int type, const void* w, const uint16_t* w_d,
+                  uint32_t w_ldq, const void* x, bool x_half, void* out,
+                  uint32_t m, uint32_t n, uint32_t k,
+                  hipStream_t stream = nullptr) {
   if (w == nullptr || x == nullptr || out == nullptr || m == 0 || n == 0 ||
       k == 0 || k % 256 != 0 || m % (kRows / 2) != 0)
     return false;
   DenseArgs a{static_cast<const uint8_t*>(w), x, out, m, n, k, 1, nullptr,
-              nullptr, 0};
+              nullptr, 0, w_d, w_ldq};
   const auto launch = [&]<typename F>() {
-    return x_half ? dense_launch<F, _Float16, float>(a, nullptr) == 0
-                  : dense_launch<F, float, float>(a, nullptr) == 0;
+    return x_half ? dense_launch<F, _Float16, float>(a, nullptr, stream) == 0
+                  : dense_launch<F, float, float>(a, nullptr, stream) == 0;
   };
   bool ok = false;
   switch (type) {

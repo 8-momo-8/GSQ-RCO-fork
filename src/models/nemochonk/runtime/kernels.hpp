@@ -43,8 +43,11 @@ int nemo_q8_quantize_activation_stream(const float* x, void* y,
 int nemo_w8a8_gemm_stream(const void* w, const void* x_tiled, float* out,
                           uint64_t tokens, uint32_t rows, uint32_t cols,
                           void* stream);
-int nemo_dense_f16(int type, const void* w, const void* x, int x_half,
-                    void* out, uint32_t rows, uint32_t tokens, uint32_t cols);
+int nemo_dense_f16(int type, const void* w, const void* w_d, uint32_t w_ldq,
+                   const void* x, int x_half, void* out, uint32_t rows,
+                   uint32_t tokens, uint32_t cols, void* stream);
+int nemo_f32_to_f16_rows_stream(const float* in, uint16_t* out, uint64_t count,
+                                void* stream);
 int nemo_matmul_q8_0_gguf_packed(const uint8_t* qs, const uint16_t* d,
                                  uint32_t ldq, const float* x, float* out,
                                  uint32_t rows, uint32_t k, uint32_t n);
@@ -66,6 +69,9 @@ int nemo_q4_gemv(const uint8_t* qs, const uint16_t* d, const float* x,
                  float* y, uint32_t rows, uint32_t k);
 int nemo_q4_gemv_tokens(const uint8_t* qs, const uint16_t* d, const float* x,
                         float* y, uint32_t rows, uint32_t k, uint32_t n);
+int nemo_q4_gemv_tokens_stream(const uint8_t* qs, const uint16_t* d,
+                               const float* x, float* y, uint32_t rows,
+                               uint32_t k, uint32_t n, void* stream);
 /* GGUF Q6_K output head projection. */
 int nemo_matmul_q6_k(const uint8_t* w, const float* x, float* out,
                      uint32_t rows, uint32_t k, uint32_t n);

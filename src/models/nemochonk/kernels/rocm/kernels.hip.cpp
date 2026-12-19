@@ -474,6 +474,31 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float* out,
                                 uint32_t n, float eps) {
   const float* r = x + (uint64_t)blockIdx.x * n;
   float* o = out + (uint64_t)blockIdx.x * n;
+  auto cached = [&](auto count) {
+    constexpr int kPer = decltype(count)::value;
+    float v[kPer];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kPer; ++k) {
+      const uint32_t i = threadIdx.x + 256 * k;
+      v[k] = r[i];
+      ss += v[k] * v[k];
+    }
+    const float scale = rsqrtf(block_sum(ss) / (float)n + eps);
+#pragma unroll
+    for (int k = 0; k < kPer; ++k) {
+      const uint32_t i = threadIdx.x + 256 * k;
+      o[i] = (weight ? weight[i] : 1.0f) * (v[k] * scale);
+    }
+  };
+  if (n == 3072) {
+    cached(std::integral_constant<int, 12>{});
+    return;
+  }
+  if (n == 768) {
+    cached(std::integral_constant<int, 3>{});
+    return;
+  }
   float ss = 0.0f;
   for (uint32_t i = threadIdx.x; i < n; i += blockDim.x)
     ss += r[i] * r[i];
@@ -487,6 +512,33 @@ __global__ void layer_norm_kernel(const float* x, const float* weight,
                                   float eps) {
   const float* r = x + (uint64_t)blockIdx.x * n;
   float* o = out + (uint64_t)blockIdx.x * n;
+  if (n == 3072) {
+    float v[12];
+    float sum = 0.0f, ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+      const uint32_t i = threadIdx.x + 256 * k;
+      v[k] = r[i];
+      sum += v[k];
+      ss += v[k] * v[k];
+    }
+    sum = block_sum(sum);
+    ss = block_sum(ss);
+    const float mean = sum / (float)n;
+    const float var = fmaxf(ss / (float)n - mean * mean, 0.0f);
+    const float scale = rsqrtf(var + eps);
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+      const uint32_t i = threadIdx.x + 256 * k;
+      float xv = (v[k] - mean) * scale;
+      if (weight)
+        xv *= weight[i];
+      if (bias)
+        xv += bias[i];
+      o[i] = xv;
+    }
+    return;
+  }
   float sum = 0.0f, ss = 0.0f;
   for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
     const float v = r[i];
@@ -514,6 +566,26 @@ __global__ void hc_read_norm_kernel(const float* s0, const float* s1,
                                     float eps) {
   const uint64_t base = (uint64_t)blockIdx.x * n;
   const float w0 = read_w[0], w1 = read_w[1], w2 = read_w[2];
+  if (n == 3072) {
+    float r[12];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+      const uint32_t i = threadIdx.x + 256 * k;
+      const float v =
+          w0 * s0[base + i] + w1 * s1[base + i] + w2 * s2[base + i];
+      r[k] = v;
+      ss += v * v;
+    }
+    const float scale = rsqrtf(block_sum(ss) / (float)n + eps);
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+      const uint32_t i = threadIdx.x + 256 * k;
+      const float v = r[k];
+      out[base + i] = (norm_w ? norm_w[i] : 1.0f) * (v * scale);
+    }
+    return;
+  }
   float ss = 0.0f;
   for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
     const float v = w0 * s0[base + i] + w1 * s1[base + i] + w2 * s2[base + i];
@@ -533,15 +605,31 @@ __global__ void hc_read_norm2_kernel(
   const uint64_t base = (uint64_t)blockIdx.x * n;
   const float a0 = read_w1[0], a1 = read_w1[1], a2 = read_w1[2];
   const float b0 = read_w2[0], b1 = read_w2[1], b2 = read_w2[2];
+  float r1[12], r2[12];
   float ss1 = 0.0f, ss2 = 0.0f;
-  for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-    const float x0 = s0[base + i], x1 = s1[base + i], x2 = s2[base + i];
-    const float v1 = a0 * x0 + a1 * x1 + a2 * x2;
-    const float v2 = b0 * x0 + b1 * x1 + b2 * x2;
-    out1[base + i] = v1;
-    out2[base + i] = v2;
-    ss1 += v1 * v1;
-    ss2 += v2 * v2;
+  const bool cached = n == 3072;
+  if (cached) {
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+      const uint32_t i = threadIdx.x + 256 * k;
+      const float x0 = s0[base + i], x1 = s1[base + i], x2 = s2[base + i];
+      const float v1 = a0 * x0 + a1 * x1 + a2 * x2;
+      const float v2 = b0 * x0 + b1 * x1 + b2 * x2;
+      r1[k] = v1;
+      r2[k] = v2;
+      ss1 += v1 * v1;
+      ss2 += v2 * v2;
+    }
+  } else {
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+      const float x0 = s0[base + i], x1 = s1[base + i], x2 = s2[base + i];
+      const float v1 = a0 * x0 + a1 * x1 + a2 * x2;
+      const float v2 = b0 * x0 + b1 * x1 + b2 * x2;
+      out1[base + i] = v1;
+      out2[base + i] = v2;
+      ss1 += v1 * v1;
+      ss2 += v2 * v2;
+    }
   }
   __shared__ float partial1[32], partial2[32];
   const int lane = threadIdx.x % warpSize;
@@ -564,6 +652,17 @@ __global__ void hc_read_norm2_kernel(
   }
   const float scale1 = rsqrtf(total1 / (float)n + eps);
   const float scale2 = rsqrtf(total2 / (float)n + eps);
+  if (cached) {
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+      const uint32_t i = threadIdx.x + 256 * k;
+      const float v1 = r1[k];
+      const float v2 = r2[k];
+      out1[base + i] = (norm_w1 ? norm_w1[i] : 1.0f) * (v1 * scale1);
+      out2[base + i] = (norm_w2 ? norm_w2[i] : 1.0f) * (v2 * scale2);
+    }
+    return;
+  }
   for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
     out1[base + i] = (norm_w1 ? norm_w1[i] : 1.0f) * (out1[base + i] * scale1);
     out2[base + i] = (norm_w2 ? norm_w2[i] : 1.0f) * (out2[base + i] * scale2);
@@ -5485,13 +5584,18 @@ __global__ void iq_build_tiles_kernel(const int32_t* offsets,
   }
 }
 
-extern "C" int nemo_f32_to_f16_rows(const float* in, uint16_t* out,
-                                    uint64_t count) {
+extern "C" int nemo_f32_to_f16_rows_stream(const float* in, uint16_t* out,
+                                           uint64_t count, void* stream) {
   if (count == 0)
     return 0;
-  f32_to_f16_rows_kernel<<<(uint32_t)((count + 255) / 256), 256>>>(in, out,
-                                                                  count);
+  f32_to_f16_rows_kernel<<<(uint32_t)((count + 255) / 256), 256, 0,
+                           reinterpret_cast<hipStream_t>(stream)>>>(in, out,
+                                                                   count);
   return launch_ok("f32 to f16 rows");
+}
+extern "C" int nemo_f32_to_f16_rows(const float* in, uint16_t* out,
+                                    uint64_t count) {
+  return nemo_f32_to_f16_rows_stream(in, out, count, nullptr);
 }
 extern "C" int nemo_f16_to_f32_rows(const uint16_t* in, float* out,
                                     uint64_t count) {
@@ -6196,11 +6300,14 @@ extern "C" int nemo_w8a8_gemm(const void* w, const void* x_tiled, float* out,
   return nemo_w8a8_gemm_stream(w, x_tiled, out, tokens, rows, cols, nullptr);
 }
 
-extern "C" int nemo_dense_f16(int type, const void* w, const void* x,
-                              int x_half, void* out, uint32_t rows,
-                              uint32_t tokens, uint32_t cols) {
+extern "C" int nemo_dense_f16(int type, const void* w, const void* w_d,
+                              uint32_t w_ldq, const void* x, int x_half,
+                              void* out, uint32_t rows, uint32_t tokens,
+                              uint32_t cols, void* stream) {
   if (!gufo::models::nemochonk::dense_f16_detail::NemoDenseF16(
-          type, w, x, x_half != 0, out, rows, tokens, cols))
+          type, w, static_cast<const uint16_t*>(w_d), w_ldq, x, x_half != 0,
+          out, rows, tokens, cols,
+          reinterpret_cast<hipStream_t>(stream)))
     return 1;
   return launch_ok("dense f16");
 }
@@ -6452,30 +6559,37 @@ __global__ __launch_bounds__(256) void q4_gemv_tokens_kernel(
   }
 }
 
-extern "C" int nemo_q4_gemv_tokens(const uint8_t* qs, const uint16_t* d,
-                                   const float* x, float* y, uint32_t rows,
-                                   uint32_t k, uint32_t n) {
+extern "C" int nemo_q4_gemv_tokens_stream(const uint8_t* qs,
+                                          const uint16_t* d, const float* x,
+                                          float* y, uint32_t rows, uint32_t k,
+                                          uint32_t n, void* stream) {
   if (rows == 0 || k == 0 || n == 0)
     return 0;
   if (k % 32 != 0)
     return 1;
+  auto* s = reinterpret_cast<hipStream_t>(stream);
   if (n == 1) {
     constexpr int kWaves = 8;
     const uint32_t grid = (rows + kWaves * 2 - 1) / (kWaves * 2);
-    q4_gemv_kernel<<<grid, 256>>>(qs, d, x, y, rows, k);
+    q4_gemv_kernel<<<grid, 256, 0, s>>>(qs, d, x, y, rows, k);
     return launch_ok("q4 gemv");
   }
   if (n <= 4) {
     const dim3 grid((rows + 15) / 16, 1);
-    q4_gemv_tokens_kernel<4><<<grid, 256>>>(qs, d, x, y, rows, k, n);
+    q4_gemv_tokens_kernel<4><<<grid, 256, 0, s>>>(qs, d, x, y, rows, k, n);
     return launch_ok("q4 gemv tokens");
   }
   if (n <= 8) {
     const dim3 grid((rows + 15) / 16, 1);
-    q4_gemv_tokens_kernel<8><<<grid, 256>>>(qs, d, x, y, rows, k, n);
+    q4_gemv_tokens_kernel<8><<<grid, 256, 0, s>>>(qs, d, x, y, rows, k, n);
     return launch_ok("q4 gemv tokens");
   }
   return 1;
+}
+extern "C" int nemo_q4_gemv_tokens(const uint8_t* qs, const uint16_t* d,
+                                   const float* x, float* y, uint32_t rows,
+                                   uint32_t k, uint32_t n) {
+  return nemo_q4_gemv_tokens_stream(qs, d, x, y, rows, k, n, nullptr);
 }
 
 extern "C" int nemo_q6_k_to_q4(const uint8_t* w, uint8_t* qs, uint16_t* d,
