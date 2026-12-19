@@ -840,7 +840,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                  l.experts_up_bytes, ws.moe_offsets,
                                  ws.moe_sorted, ws.iq_tiles, ws.iq_ntiles,
                                  slots, ws.latent16, kNTopExperts, ws.moe_up16,
-                                 kExpertFF, kNLatent),
+                                 kExpertFF, kNLatent, 1),
                              "moe iq up", error))
               return false;
           } else if (!CheckKernel(nemo_gguf_experts_wmma(
@@ -858,11 +858,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
         }
         auto t_act = prof_begin();
         if (up_iq) {
-          if (!CheckKernel(nemo_relu_sqr_clamp_f16(
-                               ws.moe_up16,
-                               (std::uint64_t)slots * kExpertFF, 16.0f),
-                           "moe act f16", error))
-            return false;
+          // Fused into the IQ/MXFP4 up-kernel epilogue.
         } else if (!CheckKernel(
                        nemo_relu_sqr_clamp(
                            ws.moe_up, (std::uint64_t)slots * kExpertFF, 16.0f),
@@ -915,7 +911,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                  l.experts_down_bytes, ws.moe_offsets,
                                  ws.moe_sorted, ws.iq_tiles, ws.iq_ntiles,
                                  slots, ws.moe_up16, 1, ws.moe_down16, kNLatent,
-                                 kExpertFF),
+                                 kExpertFF, 0),
                              "moe iq down", error) ||
                 !CheckKernel(nemo_f16_to_f32_rows(
                                  ws.moe_down16, ws.moe_down,

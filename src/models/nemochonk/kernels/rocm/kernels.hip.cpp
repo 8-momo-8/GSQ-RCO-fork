@@ -2934,10 +2934,19 @@ __global__ __launch_bounds__(256) void matmul_q8_0_gguf_rows4_kernel(
   float acc[4] = {};
   for (uint32_t b = lane; b < blocks; b += warpSize) {
     const float* xb = x + (uint64_t)b * 32;
-    float xv[32];
+    float4 xf[8];
 #pragma unroll
-    for (uint32_t j = 0; j < 32; j++)
-      xv[j] = xb[j];
+    for (int i = 0; i < 8; i++)
+      xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
+    const float xv[32] = {
+        xf[0].x, xf[0].y, xf[0].z, xf[0].w,
+        xf[1].x, xf[1].y, xf[1].z, xf[1].w,
+        xf[2].x, xf[2].y, xf[2].z, xf[2].w,
+        xf[3].x, xf[3].y, xf[3].z, xf[3].w,
+        xf[4].x, xf[4].y, xf[4].z, xf[4].w,
+        xf[5].x, xf[5].y, xf[5].z, xf[5].w,
+        xf[6].x, xf[6].y, xf[6].z, xf[6].w,
+        xf[7].x, xf[7].y, xf[7].z, xf[7].w};
 #pragma unroll
     for (uint32_t r = 0; r < 4; r++) {
       if (r >= row_count)
@@ -4614,7 +4623,21 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_kernel(
     for (uint32_t t = 0; t < kTT; t++) {
       if (t >= tn)
         continue;
-      const float* xb = x + (uint64_t)(t0 + t) * k + (uint64_t)b * 32;
+      const float* xb =
+          x + (uint64_t)(t0 + t) * k + (uint64_t)b * 32;
+      float4 xf[8];
+#pragma unroll
+      for (int i = 0; i < 8; i++)
+        xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
+      const float xv[32] = {
+          xf[0].x, xf[0].y, xf[0].z, xf[0].w,
+          xf[1].x, xf[1].y, xf[1].z, xf[1].w,
+          xf[2].x, xf[2].y, xf[2].z, xf[2].w,
+          xf[3].x, xf[3].y, xf[3].z, xf[3].w,
+          xf[4].x, xf[4].y, xf[4].z, xf[4].w,
+          xf[5].x, xf[5].y, xf[5].z, xf[5].w,
+          xf[6].x, xf[6].y, xf[6].z, xf[6].w,
+          xf[7].x, xf[7].y, xf[7].z, xf[7].w};
       float sum = 0.0f;
 #pragma unroll
       for (int w = 0; w < 8; w++) {
@@ -4623,7 +4646,7 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_kernel(
         for (int j = 0; j < 4; j++) {
           const float qv = (float)static_cast<std::int8_t>(
               (word >> (8 * j)) & 0xffu);
-          sum += qv * xb[w * 4 + j];
+          sum = __fmaf_rn(qv, xv[w * 4 + j], sum);
         }
       }
       acc[t] += sc * sum;
@@ -4870,7 +4893,8 @@ extern "C" int nemo_iq_experts_gemm(
     int type, const uint8_t* w, uint64_t expert_bytes,
     const int32_t* offsets, const int32_t* sorted_slots,
     const int32_t* tiles, const uint32_t* n_tiles, uint32_t slots,
-    const uint16_t* x, uint32_t x_div, uint16_t* y, uint32_t m, uint32_t k) {
+    const uint16_t* x, uint32_t x_div, uint16_t* y, uint32_t m, uint32_t k,
+    int relu) {
   if (m == 0 || k == 0 || x_div == 0)
     return 0;
   (void)expert_bytes;
@@ -4879,7 +4903,7 @@ extern "C" int nemo_iq_experts_gemm(
     max_tiles = 1;
   const bool ok = gufo::models::qwen4exp::rocm::NemoRoutedIqGemm(
       w, type, x, tiles, n_tiles, offsets, sorted_slots, x_div, y, m, k,
-      nullptr, max_tiles);
+      nullptr, max_tiles, relu != 0);
   if (!ok)
     return 1;
   return launch_ok("nemo routed iq");
@@ -5356,10 +5380,19 @@ __global__ __launch_bounds__(256) void gguf_experts_gemv_vec_kernel(
   float acc[kRowsPerWarp] = {};
   for (uint32_t g = lane; g < groups; g += warpSize) {
     const float* xb = x_row + (uint64_t)g * 32;
-    float xv[32];
+    float4 xf[8];
 #pragma unroll
-    for (uint32_t j = 0; j < 32; j++)
-      xv[j] = xb[j];
+    for (int i = 0; i < 8; i++)
+      xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
+    const float xv[32] = {
+        xf[0].x, xf[0].y, xf[0].z, xf[0].w,
+        xf[1].x, xf[1].y, xf[1].z, xf[1].w,
+        xf[2].x, xf[2].y, xf[2].z, xf[2].w,
+        xf[3].x, xf[3].y, xf[3].z, xf[3].w,
+        xf[4].x, xf[4].y, xf[4].z, xf[4].w,
+        xf[5].x, xf[5].y, xf[5].z, xf[5].w,
+        xf[6].x, xf[6].y, xf[6].z, xf[6].w,
+        xf[7].x, xf[7].y, xf[7].z, xf[7].w};
 #pragma unroll
     for (uint32_t r = 0; r < kRowsPerWarp; r++) {
       if (r >= row_count)
