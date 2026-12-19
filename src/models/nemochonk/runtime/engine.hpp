@@ -46,6 +46,7 @@ inline constexpr uint32_t kNGdpStateFloats = kNGdpHeads * kNGdpV * kNGdpD;
 inline constexpr uint32_t kNConvStateFloats = 3 * kNGdpChannels;
 inline constexpr uint32_t kMaxVerifyTokens = 4;  // t0 + up to 3 drafts
 inline constexpr uint32_t kGdpSnapshotSlots = kMaxVerifyTokens - 1;
+inline constexpr uint32_t kDraftHeadVocab = 131072;  // MTP draft-head rows
 
 enum class DenseFormat : uint8_t {
   kBF16 = 0,
@@ -324,6 +325,7 @@ private:
   std::shared_ptr<void> draft_head_allocation_;
   const std::uint8_t* draft_head_qs_{nullptr};
   const std::uint16_t* draft_head_d_{nullptr};
+  std::uint32_t draft_head_rows_{0};
   std::size_t weight_bytes_{0};
   std::unique_ptr<vision::VisionEncoder> vision_;
   std::unique_ptr<text::Tokenizer> tokenizer_;

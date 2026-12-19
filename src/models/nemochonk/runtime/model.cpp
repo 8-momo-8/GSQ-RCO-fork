@@ -1039,6 +1039,7 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
             std::shared_ptr<void>(draft, [](void* p) { (void)hipFree(p); });
         draft_head_qs_ = qs;
         draft_head_d_ = dv;
+        draft_head_rows_ = output.rows;
       } else {
         (void)hipFree(draft);
       }

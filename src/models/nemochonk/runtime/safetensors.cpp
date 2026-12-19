@@ -1112,6 +1112,31 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
   output_ = output;
   output_norm_ = output_norm;
   hc_head_read_ = hc_head_read;
+  if (options_.load_mtp && output.format == DenseFormat::kQ8_0Gguf &&
+      output.q8_qs != nullptr &&
+      output.q8_d != nullptr && output.rows == kNVocab) {
+    const std::uint32_t rows =
+        std::min<std::uint32_t>(kDraftHeadVocab, output.rows);
+    const std::size_t kb = output.cols / 32;
+    const std::size_t qs_bytes = (std::size_t)rows * kb * 16;
+    const std::size_t d_bytes = (std::size_t)rows * kb * 2;
+    void* draft = nullptr;
+    if (hipMalloc(&draft, qs_bytes + d_bytes) == hipSuccess &&
+        draft != nullptr) {
+      auto* qs = static_cast<std::uint8_t*>(draft);
+      auto* dv = reinterpret_cast<std::uint16_t*>(qs + qs_bytes);
+      if (nemo_q8_packed_to_q4(output.q8_qs, output.q8_d, output.q8_ldq, qs,
+                               dv, rows, output.cols) == 0) {
+        draft_head_allocation_ =
+            std::shared_ptr<void>(draft, [](void* p) { (void)hipFree(p); });
+        draft_head_qs_ = qs;
+        draft_head_d_ = dv;
+        draft_head_rows_ = rows;
+      } else {
+        (void)hipFree(draft);
+      }
+    }
+  }
   experts_native_layout_ = !custom_mx4i;
   experts_custom_mx4i_ = custom_mx4i;
   std::string vision_error;

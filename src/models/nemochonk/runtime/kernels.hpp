@@ -64,6 +64,9 @@ int nemo_relu_sqr_clamp_stream(float* x, uint64_t count, float limit,
 /* Build a 4-bit draft copy of a Q6_K head (packed nibbles + F16 scales). */
 int nemo_q6_k_to_q4(const uint8_t* w, uint8_t* qs, uint16_t* d, uint32_t rows,
                     uint32_t k);
+int nemo_q8_packed_to_q4(const uint8_t* qs, const uint16_t* d, uint32_t ldq,
+                         uint8_t* qs4, uint16_t* d4, uint32_t rows,
+                         uint32_t k);
 /* Draft-head GEMV over the 4-bit copy. */
 int nemo_q4_gemv(const uint8_t* qs, const uint16_t* d, const float* x,
                  float* y, uint32_t rows, uint32_t k);

@@ -7097,6 +7097,51 @@ extern "C" int nemo_q4_gemv_tokens(const uint8_t* qs, const uint16_t* d,
   return nemo_q4_gemv_tokens_stream(qs, d, x, y, rows, k, n, nullptr);
 }
 
+__global__ __launch_bounds__(256) void q8_packed_to_q4_kernel(
+    const int8_t* __restrict__ q8, const uint16_t* __restrict__ d8,
+    uint32_t ldq, uint8_t* __restrict__ qs, uint16_t* __restrict__ d,
+    uint32_t kb, uint64_t blocks) {
+  const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= blocks)
+    return;
+  const uint32_t row = (uint32_t)(i / kb);
+  const uint32_t b = (uint32_t)(i % kb);
+  const int8_t* src = q8 + (uint64_t)row * ldq + (uint64_t)b * 32;
+  int amax = 0;
+#pragma unroll
+  for (int j = 0; j < 32; ++j)
+    amax = max(amax, abs((int)src[j]));
+  const float inv = amax > 0 ? 7.0f / (float)amax : 0.0f;
+  uint32_t w[4] = {0, 0, 0, 0};
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    int q = (int)rintf((float)src[j] * inv);
+    q = max(-7, min(7, q));
+    w[j / 8] |= (uint32_t)(q + 8) << (4 * (j % 8));
+  }
+  *reinterpret_cast<uint4*>(qs + i * 16) = make_uint4(w[0], w[1], w[2], w[3]);
+  d[i] = f32_to_f16_bits(f16_to_f32(d8[(uint64_t)row * kb + b]) *
+                         ((float)amax / 7.0f));
+}
+
+extern "C" int nemo_q8_packed_to_q4(const uint8_t* qs, const uint16_t* d,
+                                    uint32_t ldq, uint8_t* qs4, uint16_t* d4,
+                                    uint32_t rows, uint32_t k) {
+  if (rows == 0 || k == 0) {
+    if (k % 32 != 0)
+      return 1;
+    return 0;
+  }
+  if (k % 32 != 0 || qs == nullptr || d == nullptr || qs4 == nullptr ||
+      d4 == nullptr)
+    return 1;
+  const uint32_t kb = k / 32;
+  const uint64_t blocks = (uint64_t)rows * kb;
+  q8_packed_to_q4_kernel<<<(uint32_t)((blocks + 255) / 256), 256>>>(
+      reinterpret_cast<const int8_t*>(qs), d, ldq, qs4, d4, kb, blocks);
+  return launch_ok("q8 packed to q4");
+}
+
 extern "C" int nemo_q6_k_to_q4(const uint8_t* w, uint8_t* qs, uint16_t* d,
                                uint32_t rows, uint32_t k) {
   if (rows == 0 || k == 0 || k % 256 != 0)

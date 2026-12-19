@@ -154,7 +154,8 @@ bool NemoSession::MatmulDense(const DenseWeight& w, const float* x, float* out,
                               uint32_t n, const char* what,
                               std::string* error, void* stream) {
   if (stream == nullptr && model_->options_.lowbit_dense && n <= 8 &&
-      &w == &model_->output_ && model_->draft_head_qs_ != nullptr) {
+      &w == &model_->output_ && model_->draft_head_qs_ != nullptr &&
+      model_->draft_head_rows_ == w.rows) {
     return CheckKernel(nemo_q4_gemv_tokens(model_->draft_head_qs_,
                                            model_->draft_head_d_, x, out,
                                            w.rows, w.cols, n),
@@ -1746,18 +1747,20 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
       *error = "NemoChonk MTP draft hidden readback failed";
     return false;
   }
+  const std::uint32_t draft_rows =
+      m.draft_head_rows_ != 0 ? m.draft_head_rows_ : kNVocab;
   if (m.draft_head_qs_ != nullptr) {
     if (!CheckKernel(nemo_q4_gemv(m.draft_head_qs_, m.draft_head_d_,
-                                  ws.mtp_out, ws.logits, kNVocab, kNEmbd),
+                                  ws.mtp_out, ws.logits, draft_rows, kNEmbd),
                      "mtp q4 output head", error))
       return false;
   } else if (!MatmulDense(m.output_, ws.mtp_out, ws.logits, 1,
                           "mtp output head", error)) {
     return false;
   }
-  mtp_logits_.resize(kNVocab);
+  mtp_logits_.resize(draft_rows);
   if (hipMemcpy(mtp_logits_.data(), ws.logits,
-                (std::size_t)kNVocab * sizeof(float),
+                (std::size_t)draft_rows * sizeof(float),
                 hipMemcpyDeviceToHost) != hipSuccess) {
     if (error)
       *error = "NemoChonk MTP logits readback failed";
