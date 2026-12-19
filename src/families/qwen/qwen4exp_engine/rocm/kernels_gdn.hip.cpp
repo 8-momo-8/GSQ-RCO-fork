@@ -277,6 +277,7 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
   const float a_h = a[h];
   const float dt_h = dt[h];
+  __shared__ float s_decode_gates[2];
   float* S = state + static_cast<std::size_t>(h) * d * d + j * d + i0;
   float row[slice];
 #pragma unroll
@@ -321,17 +322,15 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
     const float* k = kn + (static_cast<std::size_t>(t) * k_heads + kh) * d + i0;
     const float vv = conv_out[static_cast<std::size_t>(t) * channels +
                               2 * k_heads * d + h * d + j];
-    const float alpha = alpha_beta[t * 2 * v_heads + h];
-    const float beta = alpha_beta[t * 2 * v_heads + v_heads + h];
-    float decay = 0.0f;
-    float b = 0.0f;
-    if (lane == 0) {
-      decay = __expf(a_h * SoftplusF(alpha + dt_h));
-      b = SigmoidF(beta);
+    if (threadIdx.x == 0) {
+      const float alpha = alpha_beta[t * 2 * v_heads + h];
+      const float beta = alpha_beta[t * 2 * v_heads + v_heads + h];
+      s_decode_gates[0] = __expf(a_h * SoftplusF(alpha + dt_h));
+      s_decode_gates[1] = SigmoidF(beta);
     }
-    const unsigned group = (threadIdx.x & 31u) & ~3u;
-    decay = __shfl(decay, static_cast<int>(group));
-    b = __shfl(b, static_cast<int>(group));
+    __syncthreads();
+    const float decay = s_decode_gates[0];
+    const float b = s_decode_gates[1];
     float kr[slice];
     float u = 0.0f;
     const float last = row[slice - 1];
@@ -1293,6 +1292,7 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     std::uint32_t active, const float* out_base) {
   constexpr std::uint32_t d = kGdnDim;
   constexpr std::uint32_t kWaves = kThreads / 32;
+  __shared__ float s_decode_gates[2];
   // Uniform per launch: the host writes it before the pass.
   const std::uint32_t keep = pending.keep != nullptr ? *pending.keep : 0;
   constexpr std::uint32_t kGdnBlocksPerHead = d * kGdnLanes / kThreads;
@@ -1518,17 +1518,16 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
           kn + (static_cast<std::size_t>(t) * k_heads + kh) * d + i0;
       const float vv = conv_out[static_cast<std::size_t>(t) * channels +
                                 2 * k_heads * d + h * d + j];
-      const float alpha = alpha_beta[t * 2 * v_heads + h + ab_lane];
-      const float beta = alpha_beta[t * 2 * v_heads + v_heads + h + ab_lane];
-      float decay = 0.0f;
-      float b = 0.0f;
-      if (lane == 0) {
-        decay = __expf(a_h * SoftplusF(alpha + dt_h));
-        b = SigmoidF(beta);
+      if (threadIdx.x == 0) {
+        const float alpha = alpha_beta[t * 2 * v_heads + h + ab_lane];
+        const float beta =
+            alpha_beta[t * 2 * v_heads + v_heads + h + ab_lane];
+        s_decode_gates[0] = __expf(a_h * SoftplusF(alpha + dt_h));
+        s_decode_gates[1] = SigmoidF(beta);
       }
-      const unsigned group = (threadIdx.x & 31u) & ~3u;
-      decay = __shfl(decay, static_cast<int>(group));
-      b = __shfl(b, static_cast<int>(group));
+      __syncthreads();
+      const float decay = s_decode_gates[0];
+      const float b = s_decode_gates[1];
       float kr[slice];
       float u = 0.0f;
       const float last = row[slice - 1];
