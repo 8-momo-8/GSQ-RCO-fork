@@ -100,7 +100,13 @@ enum class WeightType : std::uint32_t {
   kQ4_K = 12,
   kQ5_K = 13,
   kQ6_K = 14,
+  kIQ2_XXS = 16,
+  kIQ2_XS = 17,
+  kIQ3_XXS = 18,
   kIQ4_NL = 20,
+  kIQ3_S = 21,
+  kIQ2_S = 22,
+  kIQ4_XS = 23,
   kBF16 = 30,
 };
 
@@ -493,6 +499,22 @@ bool RoutedIqF16Gemm(const void* gate, const void* up, int type,
                      const std::int32_t* pad_bounds,
                      const std::int32_t* rows_slot, __half* out, std::size_t m,
                      std::size_t k, hipStream_t stream);
+/// 128-token prefill tiles over IQ rows on the F16 matrix cores:
+/// RoutedIqGatedGemm pairs gate/up of IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS and
+/// writes silu(gate) * up; RoutedIqGemm handles down projections of those
+/// formats plus IQ3_S/IQ4_XS. Both require k % 256 == 0, 4-byte aligned
+/// weights and 16-byte aligned F16 activation rows.
+bool RoutedIqGatedGemm(const void* gate, const void* up, WeightType type,
+                       const __half* x, const std::int32_t* tiles,
+                       std::uint32_t n_tiles, const std::int32_t* pad_bounds,
+                       const std::int32_t* rows_in,
+                       const std::int32_t* rows_out, __half* out, std::size_t m,
+                       std::size_t k, hipStream_t stream);
+bool RoutedIqGemm(const void* w, WeightType type, const __half* x,
+                  const std::int32_t* tiles, std::uint32_t n_tiles,
+                  const std::int32_t* pad_bounds, const std::int32_t* rows_in,
+                  const std::int32_t* rows_out, __half* out, std::size_t m,
+                  std::size_t k, hipStream_t stream);
 /// A BF16 projection whose K is whole 2048-wide chunks, in 12.25 bits per
 /// weight (DeviceTensor::c12): per row, per 2048-weight chunk, 2048 code
 /// bytes (seven mantissa bits above the sign bit), 1024 bytes of 4-bit

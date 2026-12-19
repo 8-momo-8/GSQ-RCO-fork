@@ -2969,6 +2969,20 @@ bool RoutedIqType(GgmlType type) {
          type == GgmlType::kIQ2_S || type == GgmlType::kIQ3_XXS ||
          type == GgmlType::kIQ3_S || type == GgmlType::kIQ4_XS;
 }
+bool IqPairRows(GgmlType type) {
+  return type == GgmlType::kIQ2_XXS || type == GgmlType::kIQ2_XS ||
+         type == GgmlType::kIQ2_S || type == GgmlType::kIQ3_XXS;
+}
+bool IqDownRows(GgmlType type) {
+  return IqPairRows(type) || type == GgmlType::kIQ3_S ||
+         type == GgmlType::kIQ4_XS;
+}
+bool WordAligned(const void* p) {
+  return reinterpret_cast<std::uintptr_t>(p) % 4 == 0;
+}
+WeightType IqWeightType(GgmlType type) {
+  return static_cast<WeightType>(static_cast<std::uint32_t>(type));
+}
 }  // namespace
 
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
@@ -3151,8 +3165,18 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
         : l.ffn_gate_exps.type == GgmlType::kQ8_0 ? WeightType::kQ8_0
         : l.ffn_gate_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
                                                   : WeightType::kQ4_K;
+    const bool iq_prefill_pair =
+        prefill_phase && routed_wide_tiles_ != 0 &&
+        IqPairRows(l.ffn_gate_exps.type) &&
+        WordAligned(l.ffn_gate_exps.data) && WordAligned(l.ffn_up_exps.data);
     const bool gated_ok =
-        RoutedIqType(l.ffn_gate_exps.type)
+        iq_prefill_pair
+            ? RoutedIqGatedGemm(
+                  l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                  IqWeightType(l.ffn_gate_exps.type), x_half, s_.routed_tiles,
+                  routed_wide_tiles_, s_.routed_bounds, s_.rows_token,
+                  s_.rows_slot, up_half, c.expert_ff, c.hidden_size, stream_)
+        : RoutedIqType(l.ffn_gate_exps.type)
             ? RoutedIqF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
                               static_cast<int>(l.ffn_gate_exps.type), x_half,
                               used, s_.routed_tiles + routed_iq_tiles_,
@@ -3193,8 +3217,19 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const bool q6k_down = !wide_down && down_type == WeightType::kQ6_K;
     // The down projection's rows are F16 too: the epilogue reads half the
     // bytes of the largest routed intermediate.
+    const bool iq_prefill_down =
+        prefill_phase && routed_wide_tiles_ != 0 &&
+        IqDownRows(l.ffn_down_exps.type) &&
+        WordAligned(l.ffn_down_exps.data) && expert_ff % 256 == 0;
     const bool down_ok =
-        RoutedIqType(l.ffn_down_exps.type)
+        iq_prefill_down
+            ? RoutedIqGemm(l.ffn_down_exps.data,
+                           IqWeightType(l.ffn_down_exps.type), up_half,
+                           s_.routed_tiles, routed_wide_tiles_,
+                           s_.routed_bounds, s_.rows_slot, s_.rows_slot,
+                           reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
+                           expert_ff, stream_)
+        : RoutedIqType(l.ffn_down_exps.type)
             ? RoutedIqF16Gemm(l.ffn_down_exps.data, nullptr,
                               static_cast<int>(l.ffn_down_exps.type), up_half,
                               1, s_.routed_tiles + routed_iq_tiles_,
