@@ -173,24 +173,12 @@ std::string DecodePartialString(std::string_view body) {
 std::optional<std::string> PartialStringArgument(std::string_view text,
                                                  std::size_t start,
                                                  std::string* name) {
-  // Best-effort: find an open string value for a property at the tail of a
-  // partial JSON object.
-  std::size_t end = JsonValueEnd(text, start);
-  const std::size_t limit = end == std::string_view::npos ? text.size() : end;
-  // Scan the object's properties with the JSON parser on the largest prefix
-  // that parses; fall back to the last unterminated string.
-  for (std::size_t cut = limit; cut > start; --cut) {
-    try {
-      const auto parsed = gufo::json::parse(text.substr(start, cut - start));
-      (void)parsed;
-      return std::nullopt;
-    } catch (...) {
-    }
-  }
-  // Find the last property colon outside strings, then an unterminated
-  // string value after it.
-  std::size_t last_colon = std::string_view::npos;
+  const std::size_t limit = text.size();
+  // Only an unterminated string that is a property value can be streamed.
+  // Track the currently open string: a key such as `"timeout` after a comma
+  // is not a value, even though an earlier value string exists.
   bool in_string = false, escaped = false;
+  std::size_t open_quote = std::string_view::npos;
   for (std::size_t i = start; i < limit; ++i) {
     const char c = text[i];
     if (in_string) {
@@ -198,39 +186,51 @@ std::optional<std::string> PartialStringArgument(std::string_view text,
         escaped = false;
       else if (c == '\\')
         escaped = true;
-      else if (c == '"')
+      else if (c == '"') {
         in_string = false;
+        open_quote = std::string_view::npos;
+      }
     } else if (c == '"') {
       in_string = true;
-    } else if (c == ':') {
-      last_colon = i;
+      open_quote = i;
     }
   }
-  if (last_colon == std::string_view::npos || last_colon < start)
+  if (!in_string || open_quote == std::string_view::npos)
     return std::nullopt;
-  std::size_t quote = text.find('"', last_colon + 1);
-  if (quote == std::string_view::npos || quote >= limit)
+  std::size_t colon = open_quote;
+  while (colon > start && (text[colon - 1] == ' ' || text[colon - 1] == '\t' ||
+                           text[colon - 1] == '\n' || text[colon - 1] == '\r'))
+    --colon;
+  if (colon == start || text[colon - 1] != ':')
     return std::nullopt;
-  // Extract the property name before the colon.
-  std::size_t name_end = last_colon;
+  --colon;  // at ':'
+  std::size_t name_end = colon;
   while (name_end > start &&
-         (text[name_end - 1] == ' ' || text[name_end - 1] == '\t'))
+         (text[name_end - 1] == ' ' || text[name_end - 1] == '\t' ||
+          text[name_end - 1] == '\n' || text[name_end - 1] == '\r'))
     --name_end;
-  if (name_end == start || text[name_end - 1] != '"')
+  if (name_end <= start || text[name_end - 1] != '"')
     return std::nullopt;
-  std::size_t name_begin = text.rfind('"', name_end - 2);
-  if (name_begin == std::string_view::npos || name_begin < start)
+  const std::size_t key_close = name_end - 1;
+  std::size_t key_open = key_close;
+  while (key_open > start) {
+    --key_open;
+    if (text[key_open] == '"' && (key_open == start || text[key_open - 1] != '\\'))
+      break;
+  }
+  if (text[key_open] != '"' || key_open == key_close)
     return std::nullopt;
   try {
     const auto parsed =
-        gufo::json::parse(text.substr(name_begin, name_end - name_begin));
+        gufo::json::parse(text.substr(key_open, name_end - key_open));
     if (!parsed.is_string())
       return std::nullopt;
     *name = parsed.str();
   } catch (...) {
     return std::nullopt;
   }
-  return DecodePartialString(text.substr(quote + 1, limit - quote - 1));
+  return DecodePartialString(
+      text.substr(open_quote + 1, limit - open_quote - 1));
 }
 
 }  // namespace
