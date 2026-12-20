@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cmath>
 #include <gufo/ext/experimental/device_error.hpp>
-#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -35,11 +34,29 @@ NemoChonkVerifyShared::NemoChonkVerifyShared(
   Hip(hipMalloc(&verify_logits_,
                 std::size_t{Engine::kMaxBatchRows} * kVocabRow * sizeof(float)),
       "verification logits");
+  Hip(hipHostMalloc(
+          reinterpret_cast<void**>(&host_rows_),
+          std::size_t{Engine::kMaxVerifyRows} * kVocabRow * sizeof(float),
+          hipHostMallocDefault),
+      "verification logits");
 }
 
 NemoChonkVerifyShared::~NemoChonkVerifyShared() {
   if (verify_logits_ != nullptr)
     (void)hipFree(verify_logits_);
+  if (host_rows_ != nullptr)
+    (void)hipHostFree(host_rows_);
+}
+
+const float* NemoChonkVerifyShared::CopyRowsToHost(const float* device_rows,
+                                                   std::size_t rows) {
+  if (rows > static_cast<std::size_t>(Engine::kMaxVerifyRows))
+    throw std::logic_error("NemoChonk host rows out of range");
+  Hip(hipMemcpyAsync(host_rows_, device_rows, rows * kVocabRow * sizeof(float),
+                     hipMemcpyDeviceToHost, engine_->stream()),
+      "logits copy");
+  Hip(hipStreamSynchronize(engine_->stream()), "logits copy");
+  return host_rows_;
 }
 
 void NemoChonkVerifyShared::SettleAll() {
@@ -160,6 +177,7 @@ void NemoChonkTargetExecutor::RestoreState() {
 
 std::span<const float> NemoChonkTargetExecutor::CopyLastLogits() {
   Settle();
+  shared_->engine().FullLogits(session());
   return HostRow(session().logits());
 }
 
@@ -186,9 +204,16 @@ NemoChonkTargetExecutor::ForwardVerificationChunk(
   std::vector<std::int32_t> ids(candidate_tokens.begin(),
                                 candidate_tokens.end());
   auto& e = shared_->engine();
-  e.Verify(session(), ids, shared_->verify_logits());
-  pending_ = Pending{
-      .pos0 = start_pos, .rows = static_cast<int>(rows), .row0 = 0, .keep = 0};
+  // Greedy verification reads only each row's argmax, sampled rows only
+  // the tokens their filters can keep: a screened head.
+  const std::optional<float> screen =
+      capture_logits ? sampled_screen_ : std::optional<float>(0.0F);
+  e.Verify(session(), ids, shared_->verify_logits(), screen);
+  pending_ = Pending{.pos0 = start_pos,
+                     .rows = static_cast<int>(rows),
+                     .row0 = 0,
+                     .keep = 0,
+                     .screened = screen.has_value()};
   shared_->pending_.push_back(this);
   last_row0_ = 0;
   speculative::VerificationChunkResult result;
@@ -196,9 +221,16 @@ NemoChonkTargetExecutor::ForwardVerificationChunk(
       Predictions(shared_->verify_logits(), static_cast<int>(rows));
   if (capture_logits) {
     result.vocab_size = VocabularySize();
+    // One copy of every row into pinned memory (one wait), then the
+    // tokenizer's ids of each row: the values CopyVerificationLogits returns.
+    const float* host = shared_->CopyRowsToHost(
+        shared_->verify_logits() +
+            static_cast<std::size_t>(last_row0_) * kVocabRow,
+        rows);
+    result.logits.reserve(rows * result.vocab_size);
     for (std::size_t r = 0; r < rows; ++r) {
-      const auto row = CopyVerificationLogits(r);
-      result.logits.insert(result.logits.end(), row.begin(), row.end());
+      const float* row = host + r * kVocabRow;
+      result.logits.insert(result.logits.end(), row, row + result.vocab_size);
     }
   }
   return result;
@@ -243,15 +275,30 @@ NemoChonkTargetExecutor::ForwardVerificationBatch(
   }
   for (const auto& v : ids)
     spans.emplace_back(v);
-  shared_->engine().VerifyBatch(sessions, spans, shared_->verify_logits());
+  // One margin for the pass: the widest of its sessions' (every session's
+  // rows stay exact for its own).
+  std::optional<float> screen = 0.0F;
+  for (std::size_t i = 0; i < items.size() && screen; ++i) {
+    if (!items[i].capture_logits)
+      continue;
+    const auto m = executors[i]->sampled_screen_;
+    screen = m ? std::optional<float>(std::min(*screen, *m)) : std::nullopt;
+  }
+  shared_->engine().VerifyBatch(sessions, spans, shared_->verify_logits(),
+                                screen);
   speculative::TargetVerificationBatch result;
   result.physical_width = items.size();
   int row0 = 0;
   for (std::size_t i = 0; i < items.size(); ++i) {
     auto* x = executors[i];
     const int n = static_cast<int>(items[i].tokens.size());
-    x->pending_ =
-        Pending{.pos0 = items[i].position, .rows = n, .row0 = row0, .keep = 0};
+    x->pending_ = Pending{
+        .pos0 = items[i].position,
+        .rows = n,
+        .row0 = row0,
+        .keep = 0,
+        .screened = screen.has_value() &&
+                    rows <= static_cast<std::size_t>(Engine::kMaxVerifyRows)};
     x->last_row0_ = row0;
     shared_->pending_.push_back(x);
     auto& chunk = result.chunks.emplace_back();
@@ -303,12 +350,11 @@ void NemoChonkTargetExecutor::Settle() {
   Session& s = session();
   e.Accept(s, keep);
   // The frontier's logits: SelectNext's and the cache's.
-  Hip(hipMemcpyAsync(
-          s.logits(),
-          shared_->verify_logits() +
-              static_cast<std::size_t>(p.row0 + keep - 1) * kVocabRow,
-          kVocabRow * sizeof(float), hipMemcpyDeviceToDevice, e.stream()),
-      "frontier logits");
+  e.SetFrontierLogits(
+      s,
+      shared_->verify_logits() +
+          static_cast<std::size_t>(p.row0 + keep - 1) * kVocabRow,
+      p.screened);
   slot_->has_logits = true;
 }
 
@@ -349,6 +395,56 @@ speculative::DraftProposal NemoChonkMtpDraftBackend::ProposeSampled(
   return Run(prompt_tokens, current_pos, max_tokens, temperature, rng_state);
 }
 
+namespace {
+
+/// Context lookup: the shortest and longest suffix of the context that a
+/// lookup matches, and how far back it searches.
+constexpr std::size_t kLookupMinMatch = 8, kLookupMaxMatch = 32;
+constexpr std::size_t kLookupWindow = 16384;
+/// A match of at least kLookupLong tokens drafts up to `long_depth` tokens,
+/// a shorter one `depth`.
+constexpr std::size_t kLookupLong = 16;
+
+/// The `depth` tokens that followed the earlier occurrence of the longest
+/// suffix of `ctx` (kLookupMinMatch..kLookupMaxMatch tokens, the latest of
+/// equal ones), or none. Model-free drafts: exact verification keeps the
+/// output that of plain decoding.
+std::vector<sampling::TokenId> LookupDrafts(
+    std::span<const sampling::TokenId> ctx, std::size_t depth,
+    std::size_t long_depth) {
+  std::vector<sampling::TokenId> out;
+  const std::size_t n = ctx.size();
+  if (depth == 0 || n < kLookupMinMatch + depth + 1)
+    return out;
+  // Occurrence ending at i (exclusive) with depth tokens after it: i <= n -
+  // depth; the suffix itself ends at n.
+  const std::size_t lo = n > kLookupWindow ? n - kLookupWindow : 0;
+  std::size_t best_len = 0, best_end = 0;
+  for (std::size_t i = n - depth; i > lo + kLookupMinMatch - 1; --i) {
+    if (i == n || ctx[i - 1] != ctx[n - 1])
+      continue;
+    std::size_t len = 0;
+    const std::size_t limit = std::min({kLookupMaxMatch, i - lo});
+    while (len < limit && ctx[i - 1 - len] == ctx[n - 1 - len])
+      ++len;
+    if (len >= kLookupMinMatch && len > best_len) {
+      best_len = len;
+      best_end = i;
+      if (len == kLookupMaxMatch)
+        break;
+    }
+  }
+  if (best_len == 0)
+    return out;
+  const std::size_t take =
+      std::min(best_len >= kLookupLong ? long_depth : depth, n - best_end);
+  out.assign(ctx.begin() + static_cast<std::ptrdiff_t>(best_end),
+             ctx.begin() + static_cast<std::ptrdiff_t>(best_end + take));
+  return out;
+}
+
+}  // namespace
+
 speculative::DraftProposal NemoChonkMtpDraftBackend::Run(
     std::span<const sampling::TokenId> prompt_tokens, std::uint32_t current_pos,
     std::uint32_t max_tokens, float temperature, std::uint64_t* rng_state) {
@@ -369,6 +465,33 @@ speculative::DraftProposal NemoChonkMtpDraftBackend::Run(
   if (sampled)
     proposal.candidates_per_token = kSampledCandidates;
   auto last = static_cast<std::int32_t>(prompt_tokens.back());
+  // A context lookup hit drafts without the MTP head. Sampled, each draft
+  // is a certain proposal (probability 1), so verification stays exact.
+  {
+    // The session's known context and the current token.
+    const auto hist = s.history();
+    std::vector<sampling::TokenId> hit;
+    if (hist.size() == current_pos) {
+      std::vector<sampling::TokenId> ctx(hist.begin(), hist.end());
+      ctx.push_back(prompt_tokens.back());
+      hit = LookupDrafts(
+          ctx, static_cast<std::size_t>(depth),
+          std::min<std::size_t>({static_cast<std::size_t>(Engine::kLookupDepth),
+                                 max_tokens, room}));
+    }
+    if (!hit.empty()) {
+      proposal.tokens = hit;
+      if (sampled)
+        for (const sampling::TokenId t : hit)
+          // The token, then distinct ids of probability 0.
+          for (std::size_t i = 0; i < kSampledCandidates; ++i) {
+            proposal.candidate_ids.push_back(
+                static_cast<sampling::TokenId>((t + i) % vocab));
+            proposal.candidate_probabilities.push_back(i == 0 ? 1.0F : 0.0F);
+          }
+      return proposal;
+    }
+  }
   for (int d = 0; d < depth; ++d) {
     std::int32_t token = -1;
     float prob = 0.0F;
@@ -379,28 +502,22 @@ speculative::DraftProposal NemoChonkMtpDraftBackend::Run(
       if (token < 0 || static_cast<std::size_t>(token) >= vocab)
         break;
     } else {
-      const float* logits = e.MtpDraft(s, last, d, Engine::kDraftVocab);
-      const std::size_t n = std::min<std::size_t>(Engine::kDraftVocab, vocab);
-      host_.resize(n);
-      Hip(hipMemcpyAsync(host_.data(), logits, n * sizeof(float),
-                         hipMemcpyDeviceToHost, e.stream()),
-          "draft logits");
-      Hip(hipStreamSynchronize(e.stream()), "draft logits");
-      std::vector<std::uint32_t> top(n);
-      std::iota(top.begin(), top.end(), 0U);
-      const auto k = std::min<std::size_t>(kSampledCandidates, n);
-      std::partial_sort(
-          top.begin(), top.begin() + static_cast<std::ptrdiff_t>(k), top.end(),
-          [&](std::uint32_t a, std::uint32_t b) {
-            return host_[a] > host_[b] || (host_[a] == host_[b] && a < b);
-          });
-      const float best = host_[top[0]];
-      if (!std::isfinite(best) || k < kSampledCandidates)
+      // The kSampledCandidates best logits of the draft's shortlist, best
+      // first, selected on the device.
+      constexpr std::size_t k = kSampledCandidates;
+      std::int32_t top[kSampledCandidates];
+      float topv[kSampledCandidates];
+      e.MtpDraftTop(s, last, d, static_cast<int>(k), top, topv);
+      const float best = topv[0];
+      if (!std::isfinite(best) ||
+          std::any_of(std::begin(top), std::end(top), [&](std::int32_t id) {
+            return id < 0 || static_cast<std::size_t>(id) >= vocab;
+          }))
         break;
       double weights[kSampledCandidates];
       double total = 0.0;
       for (std::size_t i = 0; i < k; ++i) {
-        const float v = host_[top[i]];
+        const float v = topv[i];
         weights[i] = std::isfinite(v)
                          ? std::exp(static_cast<double>(v - best) / temperature)
                          : 0.0;
@@ -420,7 +537,8 @@ speculative::DraftProposal NemoChonkMtpDraftBackend::Run(
       token = static_cast<std::int32_t>(top[chosen]);
       prob = static_cast<float>(weights[chosen] / total);
       for (std::size_t i = 0; i < k; ++i) {
-        proposal.candidate_ids.push_back(top[i]);
+        proposal.candidate_ids.push_back(
+            static_cast<sampling::TokenId>(top[i]));
         proposal.candidate_probabilities.push_back(
             static_cast<float>(weights[i] / total));
       }
@@ -435,7 +553,7 @@ speculative::DraftProposal NemoChonkMtpDraftBackend::Run(
 
 speculative::SpeculativeOptions NemoChonkSpeculativeOptions(
     std::uint32_t max_drafts, std::uint32_t min_drafts) {
-  const auto depth = static_cast<std::uint32_t>(Engine::kDraftDepth);
+  const auto depth = static_cast<std::uint32_t>(Engine::kLookupDepth);
   speculative::SpeculativeOptions o;
   o.max_draft_tokens = std::clamp<std::uint32_t>(max_drafts, 1, depth);
   o.min_draft_tokens =

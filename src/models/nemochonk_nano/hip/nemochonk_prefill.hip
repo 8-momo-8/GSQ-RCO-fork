@@ -789,30 +789,18 @@ __global__ __launch_bounds__(NW* kWave) void GemmQ8RegWKernel(GemmArgs g) {
 #pragma unroll
     for (int j = 0; j < TN; ++j)
       acc[m][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
-  // Opaque, so the zero C operand stays in registers instead of being
-  // rematerialized before every chain.
-  v8f zero = v8f{0, 0, 0, 0, 0, 0, 0, 0};
-  asm volatile("" : "+v"(zero));
+
 
   // One 32-value block: t = WMMA(a0, b0); t = WMMA(a1, b1, t);
   // acc = fma(scale, t, acc), for every token fragment.
   const auto block = [&](int buf, int kk, const WB& w) {
-    // Four copies of each scale: VOPD pairs two FMACs only when their scale
-    // operands sit in different VGPR banks, so the copies let LLVM dual-issue
-    // most of them (the values are the same).
-    constexpr int kScaleCopies = 4;
     Frag b0[TN], b1[TN];
-    float sc[TN][kScaleCopies];
 #pragma unroll
     for (int j = 0; j < TN; ++j) {
-      b0[j].v = Q8ToHalf(w.q[j][0]);
-      b1[j].v = Q8ToHalf(w.q[j][1]);
-      const float d = __half2float(__ushort_as_half(w.s[j]));
-#pragma unroll
-      for (int c = 0; c < kScaleCopies; ++c) {
-        sc[j][c] = d;
-        asm volatile("" : "+v"(sc[j][c]));
-      }
+      const _Float16 d = static_cast<_Float16>(__ushort_as_half(w.s[j]));
+      const v16h dv = {d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d};
+      b0[j].v = Q8ToHalf(w.q[j][0]) * dv;
+      b1[j].v = Q8ToHalf(w.q[j][1]) * dv;
     }
     // Fragments in pairs: their A loads issue together and their WMMA
     // chains interleave (the latency of one hides behind the other).
@@ -828,19 +816,12 @@ __global__ __launch_bounds__(NW* kWave) void GemmQ8RegWKernel(GemmArgs g) {
       }
 #pragma unroll
       for (int j = 0; j < TN; ++j) {
-        v8f t[kG];
 #pragma unroll
         for (int u = 0; u < kG; ++u)
-          t[u] = Wmma(a0[u].v, b0[j].v, zero);
+          acc[m0 + u][j] = Wmma(a0[u].v, b0[j].v, acc[m0 + u][j]);
 #pragma unroll
         for (int u = 0; u < kG; ++u)
-          t[u] = Wmma(a1[u].v, b1[j].v, t[u]);
-#pragma unroll
-        for (int u = 0; u < kG; ++u)
-#pragma unroll
-          for (int e = 0; e < 8; ++e)
-            acc[m0 + u][j][e] = __builtin_fmaf(sc[j][e % kScaleCopies], t[u][e],
-                                               acc[m0 + u][j][e]);
+          acc[m0 + u][j] = Wmma(a1[u].v, b1[j].v, acc[m0 + u][j]);
       }
     }
   };
@@ -1207,6 +1188,50 @@ __device__ __forceinline__ void MoeUnit(const GemmArgs& g,
     LdsBarrier();  // the next unit restages the same buffer
 }
 
+/// Lane l (of each 16) reads lane l ^ N.
+template<int N>
+__device__ inline unsigned Xmask(unsigned v) {
+  return static_cast<unsigned>(__builtin_amdgcn_update_dpp(
+      0, static_cast<int>(v), 0x160 + N, 0xF, 0xF, false));
+}
+/// The lane-dependent v_perm selectors of Transpose4 (perm(a, b, sel):
+/// bytes 0-3 of b, 4-7 of a), computed once per lane.
+struct Transpose4Sel {
+  unsigned send2, lo2, hi2, send1, lo1, hi1;
+};
+__device__ inline Transpose4Sel MakeTranspose4Sel(int l) {
+  const bool h2 = (l & 2) != 0, h1 = (l & 1) != 0;
+  // Each merge is perm(d, r, sel): r bytes 0-3, d bytes 4-7.
+  return Transpose4Sel{
+      h2 ? 0x05040100u : 0x07060302u, h2 ? 0x07060100u : 0x01000504u,
+      h2 ? 0x07060302u : 0x03020504u, h1 ? 0x06040200u : 0x07050301u,
+      h1 ? 0x07010500u : 0x01060004u, h1 ? 0x07030502u : 0x03060204u};
+}
+/// Word i of lane l (of each 4) is row l of a 4 x 4 byte matrix; returns
+/// column l of each: butterfly exchanges of 2- and 1-byte blocks with lanes
+/// l ^ 2 and l ^ 1 (the low lane of a pair keeps its low block and takes
+/// the high lane's low one).
+__device__ inline uint4 Transpose4(uint4 v, const Transpose4Sel& t) {
+  unsigned d0 = v.x, d1 = v.y, d2 = v.z, d3 = v.w;
+  {
+    const unsigned r0 = Xmask<2>(__builtin_amdgcn_perm(d1, d0, t.send2));
+    const unsigned r1 = Xmask<2>(__builtin_amdgcn_perm(d3, d2, t.send2));
+    d0 = __builtin_amdgcn_perm(d0, r0, t.lo2);
+    d1 = __builtin_amdgcn_perm(d1, r0, t.hi2);
+    d2 = __builtin_amdgcn_perm(d2, r1, t.lo2);
+    d3 = __builtin_amdgcn_perm(d3, r1, t.hi2);
+  }
+  {
+    const unsigned r0 = Xmask<1>(__builtin_amdgcn_perm(d1, d0, t.send1));
+    const unsigned r1 = Xmask<1>(__builtin_amdgcn_perm(d3, d2, t.send1));
+    d0 = __builtin_amdgcn_perm(d0, r0, t.lo1);
+    d1 = __builtin_amdgcn_perm(d1, r0, t.hi1);
+    d2 = __builtin_amdgcn_perm(d2, r1, t.lo1);
+    d3 = __builtin_amdgcn_perm(d3, r1, t.hi1);
+  }
+  return uint4{d0, d1, d2, d3};
+}
+
 /// kF16 MoE GEMM with the weights in registers (the dense Reg-W design): a
 /// unit is (tile of up to 16 NA bucket tokens of one expert, 256 rows); 16
 /// waves of 16 rows each load their rows straight from memory, one 128-value
@@ -1234,6 +1259,7 @@ __global__ __launch_bounds__(NW* kWave) void MoeRegWKernel(GemmArgs g) {
   const int ln = lane & 15, hi = lane >> 4;
   const int kb = g.k / 32, nc = g.k / kKc;
   const int parts = g.n / kUnitRows;
+  const Transpose4Sel tsel = MakeTranspose4Sel(ln);
   // Mixed: every tile (up to NA fragments each, any class) in one launch;
   // fragment pairs past a tile's count are skipped (wave-uniform branches),
   // so each output's arithmetic is its class kernel's.
@@ -1260,15 +1286,43 @@ __global__ __launch_bounds__(NW* kWave) void MoeRegWKernel(GemmArgs g) {
     return static_cast<unsigned>(
         Mxfp4Index(e, row - e * g.n, c * kCb, g.n, kb));
   };
+  // Down (Pair) experts are paired (Mxfp4PairIndex): a block's 16 bytes
+  // and a chunk's exponents are gathered byte by byte from their planes
+  // (the 16 lanes of a half-wave read 16 contiguous bytes of each).
   const auto wq_at = [&](unsigned row, int c) {
     return reinterpret_cast<const uint4*>(g.wq) + at(row, c);
   };
+  const auto q_at = [&](unsigned row, int c, int bb) {
+    if constexpr (Pair) {
+      // Lane ln = 4 q + a loads word i of pair plane 4 i + a for rows
+      // 4 q .. 4 q + 3 of its 16; each quad transposes its 4 x 4 bytes
+      // when the block is used (Transpose4), so the load stays a chunk
+      // ahead.
+      const unsigned e = row / g.n, r = row - e * g.n - ln + 4 * (ln >> 2);
+      const std::uint8_t* p =
+          g.wq + Mxfp4PairIndex(e, r, c * kCb + bb, ln & 3, g.n, kb);
+      unsigned w[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        w[i] = *reinterpret_cast<const unsigned*>(p + 4 * i * g.n);
+      return uint4{w[0], w[1], w[2], w[3]};
+    } else
+      return wq_at(row, c)[bb];
+  };
   const auto ex_at = [&](unsigned row, int c) {
-    const std::uint8_t* p = g.ws + at(row, c);
-    if constexpr (kCb == 4)
-      return *reinterpret_cast<const unsigned*>(p);
-    else
-      return static_cast<unsigned>(*reinterpret_cast<const unsigned short*>(p));
+    if constexpr (Pair) {
+      static_assert(!Pair || kCb == 4, "paired chunks of 4 blocks");
+      const unsigned e = row / g.n, r = row - e * g.n;
+      return *reinterpret_cast<const unsigned*>(
+          g.ws + Mxfp4PairScale(e, r, c * kCb, g.n, kb));
+    } else {
+      const std::uint8_t* p = g.ws + at(row, c);
+      if constexpr (kCb == 4)
+        return *reinterpret_cast<const unsigned*>(p);
+      else
+        return static_cast<unsigned>(
+            *reinterpret_cast<const unsigned short*>(p));
+    }
   };
   // One slot (a chunk's 4 blocks and their exponents) prefetched a whole
   // chunk ahead: each block's registers are reloaded with the same block of
@@ -1281,22 +1335,31 @@ __global__ __launch_bounds__(NW* kWave) void MoeRegWKernel(GemmArgs g) {
 
   constexpr bool kXf32 = Up && !XH;  // x in F32, rounded at staging
   using Elem = std::conditional_t<kXf32, float4, v4h>;
-  int src[kPf];
+  int src[Up ? kPf : 1];
+  int cur_start = 0, cur_count = 0;
   Elem av[kPf];
   const auto set_src = [&](const Unit& un) {
+    if constexpr (Up) {
 #pragma unroll
-    for (int p = 0; p < kPf; ++p) {
-      const int i =
-          un.start + min((tid + p * kThreads) / (kKc / 4), un.count - 1);
-      // (32-bit offsets below: rows * ldx < 2^31)
-      src[p] = Up ? g.bucket[i] / g.in_div : i;
+      for (int p = 0; p < kPf; ++p) {
+        const int i =
+            un.start + min((tid + p * kThreads) / (kKc / 4), un.count - 1);
+        // (32-bit offsets below: rows * ldx < 2^31)
+        src[p] = g.bucket[i] / g.in_div;
+      }
+    } else {
+      cur_start = un.start;
+      cur_count = un.count;
     }
   };
   const auto load_a = [&](int c) {
     c = min(c, nc - 1);
 #pragma unroll
     for (int p = 0; p < kPf; ++p) {
-      const unsigned at = static_cast<unsigned>(src[p] * g.ldx) +
+      const int row_idx =
+          Up ? src[p]
+             : cur_start + min((tid + p * kThreads) / (kKc / 4), cur_count - 1);
+      const unsigned at = static_cast<unsigned>(row_idx * g.ldx) +
                           ((tid + p * kThreads) % (kKc / 4)) * 4 + c * kKc;
       if constexpr (kXf32)
         av[p] = *reinterpret_cast<const float4*>(g.x + at);
@@ -1321,7 +1384,8 @@ __global__ __launch_bounds__(NW* kWave) void MoeRegWKernel(GemmArgs g) {
   };
 
   v8f zero = v8f{0, 0, 0, 0, 0, 0, 0, 0};
-  asm volatile("" : "+v"(zero));
+  if constexpr (!Fold)
+    asm volatile("" : "+v"(zero));
   struct Acc {
     v8f v;
   } acc[NA];    // a struct per fragment (see Frag)
@@ -1372,59 +1436,69 @@ __global__ __launch_bounds__(NW* kWave) void MoeRegWKernel(GemmArgs g) {
     }
   };
 
-  // Fold: a pair of blocks (one 64-K chunk) as one WMMA chain from zero on
-  // weights pre-scaled by 2^(e - fb) (FoldTablesBias, fb the row's bias),
-  // added to acc in F32: MoeUnit's fold sequence, without a scale FMA per
-  // block; the epilogue multiplies by 2^(fb - 128) (exact).
+  // Fold: weights pre-scaled by 2^(e - fb) (FoldTablesBias, fb the row's bias),
+  // accumulated straight into acc in F32 (exact bit-for-bit match to block2,
+  // but keeping only one 32-value block of A/B fragments live at a time to
+  // cut VGPR pressure and double WGP occupancy on MoE Down).
   int fb = kFoldBias;
-  const auto block2 = [&](int buf, int bb, uint4 q0, uint4 q1, unsigned ex) {
+  const auto block_fold = [&](int buf, int bb, uint4 q, unsigned ex) {
     int aofs = (ln * kStride + bb * 32) * 2;
 #pragma unroll
     for (int m = 0; m < NA; ++m)
       asm volatile("" : "+v"(acc[m].v));
-    asm volatile(""
-                 : "+v"(q0.x), "+v"(q0.y), "+v"(q0.z), "+v"(q0.w), "+v"(q1.x),
-                   "+v"(q1.y), "+v"(q1.z), "+v"(q1.w), "+v"(aofs));
-    const uint2 t0 = FoldTablesBias((ex >> (8 * bb)) & 0xFFu, fb);
-    const uint2 t1 = FoldTablesBias((ex >> (8 * (bb + 1))) & 0xFFu, fb);
-    Frag b0, b1, b2, b3;
-    b0.v = Fp4ToHalfFold(q0, 0, t0);
-    b1.v = Fp4ToHalfFold(q0, 4, t0);
-    b2.v = Fp4ToHalfFold(q1, 0, t1);
-    b3.v = Fp4ToHalfFold(q1, 4, t1);
+    asm volatile("" : "+v"(q.x), "+v"(q.y), "+v"(q.z), "+v"(q.w), "+v"(aofs));
+    const uint2 t = FoldTablesBias((ex >> (8 * bb)) & 0xFFu, fb);
+    if constexpr ((Pair && NA == 6) || (Up && NA == 4)) {
+      Frag b0;
+      b0.v = Fp4ToHalfFold(q, 0, t);
+#pragma unroll
+      for (int m = 0; m < NA; ++m) {
+        if (Mixed && m >= nf)
+          break;
+        const _Float16* ap = reinterpret_cast<const _Float16*>(
+            reinterpret_cast<const char*>(&lds[buf][m * 16 * kStride]) + aofs);
+        const Frag a0 = {*reinterpret_cast<const v16h_a16*>(ap)};
+        acc[m].v = Wmma(a0.v, b0.v, acc[m].v);
+      }
+#pragma unroll
+      for (int m = 0; m < NA; ++m)
+        asm volatile("" : "+v"(acc[m].v));
+      Frag b1;
+      b1.v = Fp4ToHalfFold(q, 4, t);
+#pragma unroll
+      for (int m = 0; m < NA; ++m) {
+        if (Mixed && m >= nf)
+          break;
+        const _Float16* ap = reinterpret_cast<const _Float16*>(
+            reinterpret_cast<const char*>(&lds[buf][m * 16 * kStride]) + aofs);
+        const Frag a1 = {*reinterpret_cast<const v16h_a16*>(ap + 16)};
+        acc[m].v = Wmma(a1.v, b1.v, acc[m].v);
+      }
+      return;
+    }
+    Frag b0, b1;
+    b0.v = Fp4ToHalfFold(q, 0, t);
+    b1.v = Fp4ToHalfFold(q, 4, t);
     constexpr int kG = NA % 2 == 0 ? 2 : 1;
 #pragma unroll
     for (int m0 = 0; m0 < NA; m0 += kG) {
       if (Mixed && m0 >= nf)
         break;
-      Frag a[kG][4];
+      Frag a0[kG], a1[kG];
 #pragma unroll
       for (int u = 0; u < kG; ++u) {
         const _Float16* ap = reinterpret_cast<const _Float16*>(
             reinterpret_cast<const char*>(&lds[buf][(m0 + u) * 16 * kStride]) +
             aofs);
-#pragma unroll
-        for (int h = 0; h < 4; ++h)
-          a[u][h].v = *reinterpret_cast<const v16h_a16*>(ap + 16 * h);
+        a0[u].v = *reinterpret_cast<const v16h_a16*>(ap);
+        a1[u].v = *reinterpret_cast<const v16h_a16*>(ap + 16);
       }
-      Acc t[kG];
 #pragma unroll
       for (int u = 0; u < kG; ++u)
-        t[u].v = Wmma(a[u][0].v, b0.v, zero);
+        acc[m0 + u].v = Wmma(a0[u].v, b0.v, acc[m0 + u].v);
 #pragma unroll
       for (int u = 0; u < kG; ++u)
-        t[u].v = Wmma(a[u][1].v, b1.v, t[u].v);
-#pragma unroll
-      for (int u = 0; u < kG; ++u)
-        t[u].v = Wmma(a[u][2].v, b2.v, t[u].v);
-#pragma unroll
-      for (int u = 0; u < kG; ++u)
-        t[u].v = Wmma(a[u][3].v, b3.v, t[u].v);
-#pragma unroll
-      for (int u = 0; u < kG; ++u)
-#pragma unroll
-        for (int e = 0; e < 8; ++e)
-          acc[m0 + u].v[e] += t[u].v[e];
+        acc[m0 + u].v = Wmma(a1[u].v, b1.v, acc[m0 + u].v);
     }
   };
 
@@ -1446,10 +1520,9 @@ __global__ __launch_bounds__(NW* kWave) void MoeRegWKernel(GemmArgs g) {
   Slot sl;
   {
     const int c0 = Pair ? hi : 0;
-    const uint4* q = wq_at(cur.row, c0);
 #pragma unroll
     for (int i = 0; i < kCb; ++i)
-      sl.q[i] = q[i];
+      sl.q[i] = q_at(cur.row, c0, i);
     sl.e = ex_at(cur.row, c0);
   }
   for (int u = blockIdx.x; u < units; u += gridDim.x) {
@@ -1479,19 +1552,13 @@ __global__ __launch_bounds__(NW* kWave) void MoeRegWKernel(GemmArgs g) {
         {
           const unsigned eo = swap(sl.e);
           const unsigned ex = hi == 0 ? sl.e : eo;
-          if constexpr (Fold) {
 #pragma unroll
-            for (int bb = 0; bb < kCb; bb += 2) {
-              const uint4 o0 = sl.q[bb], x0 = swap4(o0);
-              const uint4 o1 = sl.q[bb + 1], x1 = swap4(o1);
-              block2(0, bb, hi == 0 ? o0 : x0, hi == 0 ? o1 : x1, ex);
-            }
-          } else {
-#pragma unroll
-            for (int bb = 0; bb < kCb; ++bb) {
-              const uint4 own = sl.q[bb], oth = swap4(own);
+          for (int bb = 0; bb < kCb; ++bb) {
+            const uint4 own = Transpose4(sl.q[bb], tsel), oth = swap4(own);
+            if constexpr (Fold)
+              block_fold(0, bb, hi == 0 ? own : oth, ex);
+            else
               block(0, bb, hi == 0 ? own : oth, ex);
-            }
           }
         }
         store_a(1);
@@ -1502,26 +1569,17 @@ __global__ __launch_bounds__(NW* kWave) void MoeRegWKernel(GemmArgs g) {
           const bool last = c + 2 == nc;
           const unsigned nrow = last ? nxt.row : cur.row;
           const int nch = (last ? 0 : c + 2) + hi;
-          const uint4* wn = wq_at(nrow, nch);
           const unsigned eo = swap(sl.e);
           const unsigned ex = hi == 1 ? sl.e : eo;
           sl.e = ex_at(nrow, nch);
-          if constexpr (Fold) {
 #pragma unroll
-            for (int bb = 0; bb < kCb; bb += 2) {
-              const uint4 o0 = sl.q[bb], x0 = swap4(o0);
-              const uint4 o1 = sl.q[bb + 1], x1 = swap4(o1);
-              sl.q[bb] = wn[bb];
-              sl.q[bb + 1] = wn[bb + 1];
-              block2(1, bb, hi == 1 ? o0 : x0, hi == 1 ? o1 : x1, ex);
-            }
-          } else {
-#pragma unroll
-            for (int bb = 0; bb < kCb; ++bb) {
-              const uint4 own = sl.q[bb], oth = swap4(own);
-              sl.q[bb] = wn[bb];
+          for (int bb = 0; bb < kCb; ++bb) {
+            const uint4 own = Transpose4(sl.q[bb], tsel), oth = swap4(own);
+            sl.q[bb] = q_at(nrow, nch, bb);
+            if constexpr (Fold)
+              block_fold(1, bb, hi == 1 ? own : oth, ex);
+            else
               block(1, bb, hi == 1 ? own : oth, ex);
-            }
           }
           if (!last)
             store_a(0);
@@ -1535,24 +1593,16 @@ __global__ __launch_bounds__(NW* kWave) void MoeRegWKernel(GemmArgs g) {
         const bool last = c + 1 == nc;
         const unsigned nrow = last ? nxt.row : cur.row;
         const int nch = last ? 0 : c + 1;
-        const uint4* wn = wq_at(nrow, nch);
         const unsigned ex = sl.e;
         sl.e = ex_at(nrow, nch);
-        if constexpr (Fold) {
 #pragma unroll
-          for (int bb = 0; bb < kCb; bb += 2) {
-            const uint4 q0 = sl.q[bb], q1 = sl.q[bb + 1];
-            sl.q[bb] = wn[bb];
-            sl.q[bb + 1] = wn[bb + 1];
-            block2(c & 1, bb, q0, q1, ex);
-          }
-        } else {
-#pragma unroll
-          for (int bb = 0; bb < kCb; ++bb) {
-            const uint4 q = sl.q[bb];
-            sl.q[bb] = wn[bb];
+        for (int bb = 0; bb < kCb; ++bb) {
+          const uint4 q = sl.q[bb];
+          sl.q[bb] = q_at(nrow, nch, bb);
+          if constexpr (Fold)
+            block_fold(c & 1, bb, q, ex);
+          else
             block(c & 1, bb, q, ex);
-          }
         }
         if (!last)
           store_a((c + 1) & 1);
@@ -1817,8 +1867,7 @@ bool OneBlockPerWgp(int k, int blocks) {
     (void)hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dev);
     return n;
   }();
-  if (k >= 6144)
-    return true;
+  (void)k;
   const auto eff = [&](int per) {
     const int slots = wgps * per;
     return static_cast<double>(blocks) /
@@ -1894,11 +1943,7 @@ void LaunchQ8RegW(hipStream_t s, const GemmArgs& g) {
 /// rows (-17%), else 128 tokens (n 12288 / 18528 or k 1536 lose 2..12%).
 /// F16 x: long K only (k >= 4096 on n 3072: -1..-9% against 128 tokens).
 /// Every tile gives the same values (the block sequence per output is fixed).
-inline bool RegW192(const GemmArgs& g) {
-  if (g.xh)
-    return g.k >= 4096;
-  return g.k >= 4096 || (g.rows >= 8192 && g.n < 8192 && g.n % 256 != 0);
-}
+inline bool RegW192(const GemmArgs&) { return false; }
 
 template<bool Split>
 void DispatchQ8(hipStream_t s, const GemmArgs& g) {
@@ -1930,14 +1975,17 @@ constexpr int kMoeMaxTiles = kGroupTokens * kUsed / 16 + kExperts;
 // ---- attention -------------------------------------------------------------
 
 constexpr int kHeads = 16, kHeadDim = 256;
-constexpr int kKeyBlock = 64;            // keys per online-softmax step
-constexpr int kQStride = kHeadDim + 8;   // halves
-constexpr int kVStride = kKeyBlock + 8;  // halves (16-byte rows)
+constexpr int kKeyBlock = 64;           // keys per online-softmax step
+constexpr int kQStride = kHeadDim + 8;  // halves
 constexpr int kPStride = kKeyBlock + 8;
 
-struct AttnLds {
+template<bool Split>
+struct AttnLds;
+
+template<>
+struct AttnLds<true> {
   _Float16 qh[kHeads][kQStride], ql[kHeads][kQStride];
-  _Float16 vt[kHeadDim][kVStride];  // V block transposed: [dim][key]
+  _Float16 vt[kHeadDim][kKeyBlock];  // V^T [dim][key], 8-half chunk XOR-swizzled
   union {
     float s[2][kHeads][kKeyBlock];  // score halves (dims 0..127, 128..255)
     struct {
@@ -1947,7 +1995,21 @@ struct AttnLds {
   float corr[kHeads];
   float l[kHeads];
 };
-static_assert(sizeof(AttnLds) <= 65536, "LDS");
+
+template<>
+struct AttnLds<false> {
+  _Float16 qh[kHeads][kQStride];
+  union {
+    float s[2][kHeads][kKeyBlock];     // score halves (dims 0..127, 128..255)
+    _Float16 vt[kHeadDim][kKeyBlock];  // V^T [dim][key], 8-half XOR-swizzled
+  } u;
+  _Float16 ph[kHeads][kPStride];
+  float corr[kHeads];
+  float l[kHeads];
+};
+
+static_assert(sizeof(AttnLds<true>) <= 65536, "LDS");
+static_assert(sizeof(AttnLds<false>) * 3 <= 131072, "3 blocks/WGP LDS");
 
 /// One query token per block of 8 waves; its 16 heads are the M rows of
 /// every WMMA (one shared K/V head). Keys are taken in blocks of 64 by their
@@ -1969,7 +2031,7 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, float* __restrict__ out,
     int ldo) {
-  __shared__ __attribute__((aligned(16))) AttnLds L;
+  __shared__ __attribute__((aligned(16))) AttnLds<Split> L;
   const int t = blockIdx.x;
   const int tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
   const int ln = lane & 15, hi = lane >> 4;
@@ -2007,6 +2069,13 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
   float m_run = -INFINITY, l_run = 0.0f;
   // S role.
   const int kt = wave & 3, dh = wave >> 2;
+  // V load role: 8 consecutive lanes (vdc = lane & 7) read 128 B (64 halves)
+  // contiguously from the same key pair vkp = tid >> 3 (0..31); 4 passes cover
+  // all 256 dims.
+  const int vdc = lane & 7;
+  const int vkp = tid >> 3;  // 0..31 (wave * 4 + (lane >> 3))
+  const int vc_base = vkp >> 2;  // 8-half key chunk (0..7)
+  const int vsub = (vkp & 3) * 2;
   // PV role: dim tiles 2 wave, 2 wave + 1.
   // O = o + ol / 2048: P's low halves are scaled by 2^11 into their own
   // accumulator (unscaled they would be F16 subnormals for small p).
@@ -2018,23 +2087,18 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
 
   for (int b = 0; b < nb; ++b) {
     const int j0 = b * kKeyBlock;
-    // V block loads: items (key pair, 16-dim chunk), two per thread.
-    uint4 va[2][2][2];
-    int vkp[2], vdc[2];
+    // Coalesced V block loads: 8 lanes read 64 contiguous halves (128 B) of
+    // key 2*vkp + r across 4 chunks of 64 dims.
+    const std::size_t vk0 =
+        static_cast<std::size_t>(key_of(j0 + 2 * vkp + 0)) * kHeadDim;
+    const std::size_t vk1 =
+        static_cast<std::size_t>(key_of(j0 + 2 * vkp + 1)) * kHeadDim;
+    uint4 va[4][2];
 #pragma unroll
-    for (int it = 0; it < 2; ++it) {
-      const int item = tid + it * 256;
-      vkp[it] = item % (kKeyBlock / 2);
-      vdc[it] = item / (kKeyBlock / 2);
-#pragma unroll
-      for (int r = 0; r < 2; ++r) {
-        const uint4* src = reinterpret_cast<const uint4*>(
-            vh +
-            static_cast<std::size_t>(key_of(j0 + 2 * vkp[it] + r)) * kHeadDim +
-            vdc[it] * 16);
-        va[it][r][0] = src[0];
-        va[it][r][1] = src[1];
-      }
+    for (int ch = 0; ch < 4; ++ch) {
+      const int d0 = ch * 64 + vdc * 8;
+      va[ch][0] = *reinterpret_cast<const uint4*>(vh + vk0 + d0);
+      va[ch][1] = *reinterpret_cast<const uint4*>(vh + vk1 + d0);
     }
     // S partial of key tile kt over dims dh*128..+128.
     {
@@ -2061,24 +2125,6 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
         L.u.s[dh][2 * e + hi][kt * 16 + ln] =
             Split ? acc[e] + accl[e] * (1.0f / 2048.0f) : acc[e];
     }
-    // V^T store (the previous block's PV finished at the last barrier).
-#pragma unroll
-    for (int it = 0; it < 2; ++it) {
-      const v16h v0 = __builtin_bit_cast(
-          v16h, (v8u{va[it][0][0].x, va[it][0][0].y, va[it][0][0].z,
-                     va[it][0][0].w, va[it][0][1].x, va[it][0][1].y,
-                     va[it][0][1].z, va[it][0][1].w}));
-      const v16h v1 = __builtin_bit_cast(
-          v16h, (v8u{va[it][1][0].x, va[it][1][0].y, va[it][1][0].z,
-                     va[it][1][0].w, va[it][1][1].x, va[it][1][1].y,
-                     va[it][1][1].z, va[it][1][1].w}));
-#pragma unroll
-      for (int i = 0; i < 16; ++i) {
-        using h2 = _Float16 __attribute__((ext_vector_type(2)));
-        *reinterpret_cast<h2*>(&L.vt[vdc[it] * 16 + i][2 * vkp[it]]) =
-            h2{v0[i], v1[i]};
-      }
-    }
     LdsBarrier();
     // Online softmax.
     float sv[4];
@@ -2104,17 +2150,46 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
       bs = bs + __shfl_xor(bs, x, kWave);
     l_run = l_run * corr + bs;
     m_run = m_new;
-    LdsBarrier();  // scores read: P overwrites them
+    LdsBarrier();  // scores read: P and (for !Split) V^T overwrite u.s
+    auto& vt_arr = [&]() -> _Float16 (&)[kHeadDim][kKeyBlock] {
+      if constexpr (Split)
+        return L.vt;
+      else
+        return L.u.vt;
+    }();
+    auto& ph_arr = [&]() -> _Float16 (&)[kHeads][kPStride] {
+      if constexpr (Split)
+        return L.u.p.ph;
+      else
+        return L.ph;
+    }();
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       const _Float16 x = static_cast<_Float16>(pv[c]);
-      L.u.p.ph[sh][sk * 4 + c] = x;
+      ph_arr[sh][sk * 4 + c] = x;
       if constexpr (Split)
         L.u.p.pl[sh][sk * 4 + c] =
             static_cast<_Float16>((pv[c] - static_cast<float>(x)) * 2048.0f);
     }
     if (sk == 0)
       L.corr[sh] = corr;
+    // V^T store with bank-conflict-free 8-half chunk XOR swizzle:
+    // chunk c = k >> 3 stored at c ^ (d & 7) ^ ((d >> 3) & 7).
+#pragma unroll
+    for (int ch = 0; ch < 4; ++ch) {
+      using v8h = _Float16 __attribute__((ext_vector_type(8)));
+      using h2 = _Float16 __attribute__((ext_vector_type(2)));
+      const v8h v0 = __builtin_bit_cast(v8h, va[ch][0]);
+      const v8h v1 = __builtin_bit_cast(v8h, va[ch][1]);
+      const int d0 = ch * 64 + vdc * 8;
+      const int sw_base = vc_base ^ vdc;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int sw = sw_base ^ i;
+        *reinterpret_cast<h2*>(&vt_arr[d0 + i][sw * 8 + vsub]) =
+            h2{v0[i], v1[i]};
+      }
+    }
     LdsBarrier();
     // O = O c + P V.
 #pragma unroll
@@ -2129,11 +2204,17 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
     }
 #pragma unroll
     for (int ks = 0; ks < kKeyBlock / 16; ++ks) {
-      const v16h a = *reinterpret_cast<const v16h_a16*>(&L.u.p.ph[ln][ks * 16]);
+      const v16h a = *reinterpret_cast<const v16h_a16*>(&ph_arr[ln][ks * 16]);
 #pragma unroll
       for (int jt = 0; jt < 2; ++jt) {
         const int d = (2 * wave + jt) * 16 + ln;
-        const v16h bv = *reinterpret_cast<const v16h_a16*>(&L.vt[d][ks * 16]);
+        const int dsw = (d & 7) ^ ((d >> 3) & 7);
+        const uint4 lo =
+            *reinterpret_cast<const uint4*>(&vt_arr[d][((2 * ks) ^ dsw) * 8]);
+        const uint4 hi4 = *reinterpret_cast<const uint4*>(
+            &vt_arr[d][((2 * ks + 1) ^ dsw) * 8]);
+        const v16h bv = __builtin_bit_cast(
+            v16h, (v8u{lo.x, lo.y, lo.z, lo.w, hi4.x, hi4.y, hi4.z, hi4.w}));
         o[jt] = Wmma(a, bv, o[jt]);
         if constexpr (Split) {
           const v16h al =
@@ -2248,11 +2329,12 @@ void MoeGemm(hipStream_t s, const Mxfp4Experts& w, const float* x, int ldx,
   g.ntiles = m.ntiles;
   g.in_div = in_div;
   const bool up = w.k == kLatent;  // up: n 4096, k 768; down: n 768, k 4096
+  if (w.pairs != !up)
+    throw std::logic_error("nemochonk: MoE GEMM expects paired down experts");
   if (p == ActPrecision::kF16x2) {
-    if (up)
-      LaunchMoe<true, true>(s, g);
-    else
-      LaunchMoe<true, false>(s, g);
+    if (!up)
+      throw std::logic_error("nemochonk: F16x2 MoE reads unpaired experts");
+    LaunchMoe<true, true>(s, g);
   } else if (up) {
     // xh: x holds F16 (kF16 / kF16Fold only).
     if (p == ActPrecision::kF16Fold)
@@ -2292,18 +2374,37 @@ namespace {
 /// atomic per value (atomics on the reduction only; no GEMM value uses them).
 __global__ __launch_bounds__(256) void E8m0RangeKernel(
     const uint4* __restrict__ qs, const std::uint8_t* __restrict__ e,
-    std::size_t blocks, int bpr, int n, int* out) {
+    std::size_t blocks, int bpr, int n, bool pairs, int* out) {
   // Stored negated where the reduction is a min: all five reduce by max.
   int v5[5] = {-255, 0, -255, 0, -255};
   for (std::size_t b = blockIdx.x * std::size_t{256} + threadIdx.x; b < blocks;
        b += std::size_t{256} * gridDim.x) {
-    // b counts the blocks in (expert, row, block) order; the row's first
-    // two exponents set its fold bias.
-    const std::size_t rows = b / bpr, ex = rows / n, row = rows % n;
-    const std::size_t i = Mxfp4Index(ex, row, b % bpr, n, bpr);
-    const std::size_t b0 = Mxfp4Index(ex, row, 0, n, bpr);
-    const int fb = FoldRowBias(e[b0], e[b0 + 1]);
-    const uint4 q = qs[i];
+    // b counts the blocks in (expert, row, block) order (paired: (expert,
+    // block, row), along the planes); the row's first two exponents set
+    // its fold bias.
+    const std::size_t rows = b / bpr;
+    const std::size_t ex = pairs ? b / (n * std::size_t(bpr)) : rows / n;
+    const std::size_t row = pairs ? b % n : rows % n;
+    std::size_t i, b0, b1;
+    uint4 q;
+    if (pairs) {
+      const std::size_t blk = b / n % bpr;
+      i = Mxfp4PairScale(ex, row, blk, n, bpr);
+      b0 = Mxfp4PairScale(ex, row, 0, n, bpr);
+      b1 = b0 + 1;
+      const auto* p = reinterpret_cast<const std::uint8_t*>(qs) +
+                      Mxfp4PairIndex(ex, row, blk, 0, n, bpr);
+      unsigned w[4] = {};
+      for (int j = 0; j < 16; ++j)
+        w[j / 4] |= static_cast<unsigned>(p[j * n]) << (8 * (j % 4));
+      q = uint4{w[0], w[1], w[2], w[3]};
+    } else {
+      i = Mxfp4Index(ex, row, b % bpr, n, bpr);
+      b0 = Mxfp4Index(ex, row, 0, n, bpr);
+      b1 = b0 + 1;
+      q = qs[i];
+    }
+    const int fb = FoldRowBias(e[b0], e[b1]);
     // A nibble is +-0 when its 3 magnitude bits are zero.
     const bool nz = ((q.x | q.y | q.z | q.w) & 0x77777777u) != 0;
     const int v = e[i];
@@ -2350,7 +2451,7 @@ E8m0Range Mxfp4ScaleRange(hipStream_t s, const Mxfp4Experts& w, int experts) {
   (void)hipMemcpyAsync(dev, init, sizeof(init), hipMemcpyHostToDevice, s);
   const int bpr = w.k / 32;
   E8m0RangeKernel<<<1024, 256, 0, s>>>(reinterpret_cast<const uint4*>(w.qs),
-                                       w.e, blocks, bpr, w.n, dev);
+                                       w.e, blocks, bpr, w.n, w.pairs, dev);
   (void)hipMemcpyAsync(host, dev, sizeof(host), hipMemcpyDeviceToHost, s);
   (void)hipStreamSynchronize(s);
   (void)hipFree(dev);

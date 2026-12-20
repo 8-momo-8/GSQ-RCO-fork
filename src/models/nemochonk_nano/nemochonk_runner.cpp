@@ -57,6 +57,11 @@ constexpr std::string_view kModelId = "nemochonk-nano-95b-a7b-q4";
 constexpr std::string_view kStateAbi = "nemochonk-hip-v1";
 /// Layer groups a pass may be split into (40 trunk blocks).
 constexpr std::size_t kMaxLayerGroups = 8;
+/// Prompt tokens of a pass while another request could join or decodes: an
+/// arrival waits for at most one such pass (about 0.9 s). Prefill runs as fast
+/// in these passes as in Engine::kPassRows ones (2,346 against 2,341 tok/s on
+/// a 30,000-token prompt).
+constexpr std::size_t kSharedPassTokens = 2048;
 /// Most sessions of one batched decode step that draft (DecodeBatch).
 constexpr std::size_t kDraftBatchSessions = 2;
 
@@ -101,11 +106,31 @@ public:
   std::optional<g::TextDecodeSelection> pending;
   /// The core speculative verifier over this session (engine with MTP).
   std::unique_ptr<speculative::SpeculativeVerifier> verifier;
+  /// The verifier's target (owned by it).
+  NemoChonkTargetExecutor* executor{nullptr};
 
 private:
   NemoChonkSlot* slot_;
   NemoChonkCacheAdapter* adapter_;
 };
+
+/// The screen margin of a sampled verification under `sampler`: with
+/// penalties, a grammar, a forced token, top-p, min_keep or logprobs every
+/// logit can matter (none); otherwise min-p keeps only tokens within
+/// T ln(min_p) of the maximum (the sampler's threshold, in f64), with slack
+/// for its rounding.
+std::optional<float> NemoChonkSampledScreen(
+    const sampling::SamplerState& sampler) {
+  const auto& c = sampler.config();
+  if (c.temperature <= 0.0F || c.logprobs || c.min_p <= 0.0F ||
+      c.top_p < 1.0F || c.min_keep > 1 || c.penalties_enabled() ||
+      c.constraint != nullptr || sampler.ForcedToken())
+    return std::nullopt;
+  const float d = c.temperature * std::log(c.min_p);
+  if (!std::isfinite(d))
+    return std::nullopt;
+  return d - 1e-3F * (1.0F + std::fabs(d));
+}
 
 NemoChonkState& Require(g::TextRunnerState& s) {
   auto* st = dynamic_cast<NemoChonkState*>(&s);
@@ -170,11 +195,11 @@ public:
     v.top_p = 1.0F;
     v.min_p = 0.005F;
     d.sampling_defaults = sampling::TextSamplingDefaults{v, v, v};
-    // One engine pass (Engine::kPassRows rows), split by blocks so another
+    // Shared passes of kSharedPassTokens, split by blocks so another
     // session's decode step can run between groups (serial: one session a
     // step).
     d.scheduling = g::TextSchedulingProfile{
-        .pass_tokens = static_cast<std::size_t>(Engine::kPassRows),
+        .pass_tokens = kSharedPassTokens,
         .max_layer_groups = kMaxLayerGroups,
         .max_yield_decode_width =
             static_cast<std::size_t>(Engine::kMaxDecodeBatch)};
@@ -267,6 +292,8 @@ public:
     p.tokens.assign(pt.ids.begin(), pt.ids.end());
     // System prompts and tools: the prefix other conversations share.
     p.shared_prefix_tokens = pt.shared_prefix_tokens;
+    // The last user turn is mutable framing: a following user turn joins it.
+    p.cache_prefix_tokens = pt.stable_prefix_tokens;
     return p;
   }
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
@@ -309,10 +336,13 @@ public:
     auto& a = dynamic_cast<NemoChonkCacheAdapter&>(adapter);
     auto& s = a.AsSlot(slot);
     auto state = std::make_unique<NemoChonkState>(s, a);
-    if (spec_)
+    if (spec_) {
+      auto target = std::make_unique<NemoChonkTargetExecutor>(*spec_, s);
+      state->executor = target.get();
       state->verifier = std::make_unique<speculative::SpeculativeVerifier>(
-          std::make_unique<NemoChonkTargetExecutor>(*spec_, s),
+          std::move(target),
           std::make_unique<NemoChonkMtpDraftBackend>(*spec_, s), spec_options_);
+    }
     return state;
   }
   void ReconcileComponentState(g::TextRunnerState& state,
@@ -549,6 +579,7 @@ public:
       std::vector<speculative::SpeculativeVerifier::StepRequest> requests;
       for (const std::size_t i : group) {
         auto& st = Require(decodes[i].state.get());
+        st.executor->SetSampledScreen(NemoChonkSampledScreen(working[i]));
         requests.push_back({*st.verifier, current[i],
                             static_cast<std::uint32_t>(st.session().position()),
                             current[i][0], tok_->eos_id(),
@@ -613,6 +644,7 @@ public:
         speculative::SpeculativeVerifier::StepResult result;
         try {
           const std::lock_guard lock(access_->mutex);
+          st.executor->SetSampledScreen(NemoChonkSampledScreen(working));
           result = st.verifier->VerifyStep(
               current, static_cast<std::uint32_t>(st.session().position()),
               current[0], tok_->eos_id(), static_cast<std::uint32_t>(budget),
@@ -730,6 +762,11 @@ private:
           !e0.CanCaptureInPass(offset, n, boundaries[i]))
         throw std::logic_error("invalid NemoChonk in-pass checkpoint boundary");
     const bool last = offset + n == prompt.size();
+    // The prompt up to this pass is the session's context (draft lookups).
+    if (session.history().size() != offset) {
+      std::vector<std::int32_t> known(prompt.begin(), prompt.begin() + offset);
+      session.SetHistory(known);
+    }
     st.pending.reset();
     const std::vector<std::int32_t> ids(prompt.begin() + offset,
                                         prompt.begin() + offset + n);
@@ -800,6 +837,10 @@ private:
           sampler.CanSelectArgmax(static_cast<sampling::TokenId>(id)))
         return Selection(st, static_cast<g::TextRunnerToken>(id), {});
     }
+    // Screened session logits (greedy verification) hold only the rows that
+    // can be the maximum: the sampler reads whole ones.
+    if (logits == st.session().logits())
+      e.FullLogits(st.session());
     const auto host = HostLogits(st, logits);
     const auto token = static_cast<g::TextRunnerToken>(sampler.Sample(host));
     return Selection(

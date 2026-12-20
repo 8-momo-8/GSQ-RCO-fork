@@ -154,7 +154,8 @@ public:
             .shared_gate_up = true,
             .shared_down = true,
             .routed_down = true,
-            .alpha_beta = true};
+            .alpha_beta = true,
+            .output = true};
   }
 };
 

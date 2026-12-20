@@ -487,6 +487,7 @@ add_library(gufo_core STATIC
   src/runtime/constraint/json_constraint.cpp
   src/runtime/constraint/json_constraint_forced.cpp
   src/runtime/constraint/json_constraint_reasoning.cpp
+  src/runtime/constraint/json_constraint_state.cpp
   src/runtime/constraint/json_tool_syntax.cpp
   src/runtime/constraint/json_tool_tags.cpp
   src/runtime/constraint/json_schema_lexeme.cpp
@@ -656,7 +657,8 @@ if(NOT WIN32)
   target_sources(gufo_serving PRIVATE src/serving/text/tp_executor.cpp
     src/serving/text/tp_executor_worker.cpp
     src/serving/text/tp_serve.cpp)
-  target_link_libraries(gufo_serving PUBLIC gufo_tp_control gufo_tp_peer_store)
+  target_link_libraries(gufo_serving PUBLIC gufo_tp_control gufo_tp_peer_store
+    gufo_distributed_host)
   # `gufo serve llm --tp-world-size 2` (inference_backend.cpp,
   # text_serve_launch.cpp).
   target_compile_definitions(gufo_serving PUBLIC GUFO_HAS_TP2=1)
@@ -1157,7 +1159,8 @@ endfunction()
   add_test(NAME tp_control_test COMMAND tp_control_test)
   set_tests_properties(tp_control_test PROPERTIES LABELS "cpu;tp2" TIMEOUT 30)
 
-  # `gufo serve llm --tp-*` usage errors, before anything pairs.
+  # `gufo serve llm --tp-*` usage errors, and the transport the ranks choose
+  # while they pair over loopback.
   add_executable(tp_serve_options_test
     tests/serving/text/tp_serve_options_test.cpp)
   target_link_libraries(tp_serve_options_test PRIVATE gufo_serve_launch)
@@ -1270,6 +1273,11 @@ endfunction()
   target_link_libraries(admission_memory_test PRIVATE gufo_core)
   add_test(NAME admission_memory_test COMMAND admission_memory_test)
   set_tests_properties(admission_memory_test PROPERTIES LABELS "cpu;hip;core")
+
+  add_executable(arch_product_test tests/runtime/hip/arch_product_test.cpp)
+  target_link_libraries(arch_product_test PRIVATE gufo_core)
+  add_test(NAME arch_product_test COMMAND arch_product_test)
+  set_tests_properties(arch_product_test PROPERTIES LABELS "cpu;hip;core")
 
   add_executable(sampling_test tests/runtime/sampling/sampling_test.cpp)
   target_link_libraries(sampling_test PRIVATE gufo_core)
@@ -2296,6 +2304,24 @@ endfunction()
     set_tests_properties(platform_rdma_events_old_test PROPERTIES
       LABELS "cpu;platform" TIMEOUT 30 ENVIRONMENT
       "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_rdma_fake_verbs_old>")
+    # The TP communicator's fatal path when the driver stops the link,
+    # against the same fake (injected flushed completion and ENOTCONN).
+    if(TARGET gufo_distributed_hip)
+      add_executable(distributed_rdma_link_stop_test
+        tests/runtime/distributed/rdma_link_stop_test.cpp)
+      set_source_files_properties(
+        tests/runtime/distributed/rdma_link_stop_test.cpp
+        PROPERTIES LANGUAGE HIP)
+      target_link_libraries(distributed_rdma_link_stop_test PRIVATE
+        gufo_distributed_hip hip::host ${CMAKE_DL_LIBS})
+      add_dependencies(distributed_rdma_link_stop_test
+        platform_rdma_fake_verbs_current)
+      add_test(NAME distributed_rdma_link_stop_test
+        COMMAND distributed_rdma_link_stop_test)
+      set_tests_properties(distributed_rdma_link_stop_test PROPERTIES
+        LABELS "distributed;hip;gpu;rdna35" TIMEOUT 60 ENVIRONMENT
+        "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_rdma_fake_verbs_current>")
+    endif()
   endif()
 
   add_library(npu_dispatch_fixture SHARED tests/platform/npu/npu_dispatch_fixture.cpp)

@@ -34,16 +34,6 @@ struct Q8Matrix {
   return k % 1024 == 0 ? k + 256 : k;
 }
 
-/// A lossy 4-bit copy of a Q8 matrix for MTP drafting only (every draft is
-/// verified against the full-precision head): per 32 values a symmetric
-/// int4 (stored + 8) and an F16 scale.
-struct Q4Matrix {
-  const std::uint8_t* qs{nullptr};  // [n][k / 2]
-  const __half* d{nullptr};         // [n][k / 32]
-  int n{0};
-  int k{0};
-};
-
 /// Repacked MXFP4 experts are stored chunk-major: block b (32 values) of
 /// row `row` of expert e sits at Mxfp4Index(e, row, b, n, kb), so each
 /// 128-value chunk of all an expert's rows is one contiguous plane (a GEMM
@@ -63,11 +53,30 @@ inline constexpr std::size_t kMxfp4PlanePad = 16;
   return experts * (kb / 4) * (n * 4 + kMxfp4PlanePad);
 }
 
+/// Paired MXFP4 experts (the down projections) are stored by nibble pair:
+/// byte j of block b (values j and j + 16) of every row of an expert is one
+/// plane of n contiguous bytes, Mxfp4PairIndex(e, row, b, j, n, kb); the
+/// exponents of a row's 128-value chunk are one word, Mxfp4PairScale (as
+/// in Mxfp4Index, without the plane padding). A decode GEMV
+/// then reads only the pairs whose inputs are not both zero (ReLU^2 leaves
+/// about three quarters of the pairs of an input zero).
+[[nodiscard]] __host__ __device__ constexpr std::size_t Mxfp4PairIndex(
+    std::size_t e, std::size_t row, std::size_t b, std::size_t j, std::size_t n,
+    std::size_t kb) {
+  return ((e * kb + b) * 16 + j) * n + row;
+}
+[[nodiscard]] __host__ __device__ constexpr std::size_t Mxfp4PairScale(
+    std::size_t e, std::size_t row, std::size_t b, std::size_t n,
+    std::size_t kb) {
+  return ((e * (kb / 4) + b / 4) * n + row) * 4 + b % 4;
+}
+
 struct Mxfp4Experts {
   const std::uint8_t* qs{nullptr};
   const std::uint8_t* e{nullptr};
-  int n{0};  // rows per expert
-  int k{0};  // columns, a multiple of 32
+  int n{0};           // rows per expert
+  int k{0};           // columns, a multiple of 32
+  bool pairs{false};  // Mxfp4PairIndex order (else Mxfp4Index)
 };
 
 /// A dense float matrix (F32 or BF16 storage) of n rows of k.
@@ -99,11 +108,6 @@ struct CopyList {
 };
 void CopyRegions(hipStream_t s, const CopyList& list);
 
-/// One-row y[r] = sum w[r] x over the 4-bit copy.
-void GemvQ4(hipStream_t s, const Q4Matrix& w, const float* x, float* y);
-/// The 4-bit copy of rows [0, w.n) of `src` (its k).
-void RequantQ4(hipStream_t s, const Q8Matrix& src, std::uint8_t* qs, __half* d,
-               int n);
 void GemvDense(hipStream_t s, const DenseMatrix& w, const float* x, int ldx,
                float* y, int ldy, int rows);
 
@@ -256,7 +260,7 @@ std::size_t TopKScratchBytes(int rows, int n_kv);
 void Attention(hipStream_t s, const float* q, int ldq, const __half* k_cache,
                const __half* v_cache, int pos0, int rows,
                const std::int32_t* sel, const std::int32_t* count, int sel_ld,
-               float* out, int ldo = 4096);
+               float* out, int ldo = 4096, float* scratch = nullptr);
 
 /// Router: p = sigmoid(logits); the top 10 of p + bias (ties: lower id);
 /// weights = p / max(sum p, 6.1035e-5) * scale. ids/weights [rows][10].
@@ -281,6 +285,13 @@ void MoeDown(hipStream_t s, const Mxfp4Experts& down, const float* h,
 void ArgmaxRows(hipStream_t s, const float* x, int ld, int n, int rows,
                 std::int32_t* out, float* prob = nullptr);
 
+/// The `k` (at most 64) largest of the row's `n` values, best first: larger
+/// value, then lower index on ties (std::partial_sort with that comparator;
+/// -0 equals +0). NaN is never picked; with fewer than `k` non-NaN values the
+/// rest are -inf at index 0x7FFFFFFF. One block, radix select.
+void TopRow(hipStream_t s, const float* x, int n, int k, std::int32_t* ids,
+            float* vals);
+
 /// Repacks raw Q8_0 blocks (34 bytes: F16 scale, 32 int8) into a Q8Matrix's
 /// arrays (lossless).
 /// Repacks `blocks` Q8_0 blocks (whole rows of k columns) into qs (row
@@ -290,6 +301,10 @@ void RepackQ8(hipStream_t s, const void* raw, std::int8_t* qs, __half* d,
 /// Repacks raw MXFP4 blocks (17 bytes: E8M0, 16 nibble bytes) into SoA.
 void RepackMxfp4(hipStream_t s, const void* raw, std::uint8_t* qs,
                  std::uint8_t* e, std::size_t blocks, int n, int k);
+/// Repacks raw MXFP4 blocks into the paired order (Mxfp4PairIndex):
+/// qs holds blocks * 16 bytes, e blocks bytes.
+void RepackMxfp4Pairs(hipStream_t s, const void* raw, std::uint8_t* qs,
+                      std::uint8_t* e, std::size_t blocks, int n, int k);
 /// F32 -> BF16 (round to nearest even); sets *inexact when any value changes.
 void ToBf16(hipStream_t s, const float* x, std::uint16_t* y, std::size_t n,
             int* inexact);

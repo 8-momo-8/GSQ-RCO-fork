@@ -34,6 +34,7 @@ gufo::ext::ParsedOptions dispatched_options;
 std::size_t dispatched_draft_tokens = 0;
 std::size_t dispatched_min_draft_tokens = 0;
 std::string dispatched_draft_policy;
+std::string dispatched_backend;
 std::string dispatched_mtp_model;
 bool invalid_defaults = false;
 // What the runner-only providers' factories last received and answered.
@@ -77,6 +78,7 @@ int Dispatch(std::string_view command, const gufo::core::GgufReader& reader,
   dispatched_draft_tokens = driver_options.draft_tokens;
   dispatched_min_draft_tokens = driver_options.min_draft_tokens;
   dispatched_draft_policy = driver_options.draft_policy;
+  dispatched_backend = driver_options.speculative_backend;
   dispatched_mtp_model = driver_options.mtp_model_path;
   const std::string_view architecture =
       reader.GetMetadataString("general.architecture").value_or("");
@@ -195,6 +197,7 @@ void gufo::ext::RegisterBuiltExtensions(gufo::ext::Registry& registry) {
               std::chrono::steady_clock::time_point) {
             return Dispatch("chat", reader, options);
           },
+      .bench_concurrency = true,
   });
   // Has no drivers: the commands load its runner through the server backend.
   registry.AddTextProvider({
@@ -349,6 +352,20 @@ bool CheckProviderOptions(std::string_view command, const std::string& model,
 bool CheckSpeculativeDefaults(std::string_view command,
                               const std::string& model,
                               const std::string& other) {
+  // Drivers use an empty backend for autoregression, even when a draft
+  // path would otherwise select a backend.
+  if (Run(command, model, {"--speculative", "off"}) != 42 ||
+      !dispatched_backend.empty() ||
+      Run(command, model,
+          {"--speculative", "none", "--dflash-model", "ignored"}) != 42 ||
+      !dispatched_backend.empty())
+    return Fail(command, "explicit off and none must disable driver drafting");
+  if (command != "bench" &&
+      (Run(command, model, {"--cpu", "--speculative", "off"}) != 42 ||
+       !dispatched_backend.empty() ||
+       Run(command, model, {"--cpu", "--dflash-model", "draft"}) != 2))
+    return Fail(command, "CPU must accept off and reject implied drafting");
+
   struct Case {
     const std::string* model;
     std::vector<const char*> flags;
@@ -537,6 +554,7 @@ bool CheckRunnerSpeculative(std::string_view command,
     std::uint32_t max;
     std::uint32_t min;
     std::string_view policy;
+    bool off = false;
   };
   const std::vector<Case> cases = {
       {{"--speculative", "mtp", "--mtp-model", "mtp.gguf", "--dflash-model",
@@ -565,10 +583,18 @@ bool CheckRunnerSpeculative(std::string_view command,
        1,
        ""},
       {{}, Backend::kDisabled, "", 7, 1, ""},
+      {{"--speculative", "off"}, Backend::kDisabled, "", 7, 1, "", true},
+      {{"--speculative", "none", "--dflash-model", "ignored.gguf"},
+       Backend::kDisabled,
+       "",
+       7,
+       1,
+       "",
+       true},
   };
   const auto matches = [](const gufo::ext::TextSpeculativeConfig& received,
                           const Case& entry) {
-    return received.backend == entry.backend &&
+    return received.backend == entry.backend && received.off == entry.off &&
            received.draft_model_path == entry.draft_model &&
            received.max_draft_tokens == entry.max &&
            received.min_draft_tokens == entry.min &&
@@ -859,7 +885,9 @@ public:
 
   std::string model_id() const override { return "chat-fixture"; }
   bool ready() const override { return true; }
+  mutable std::size_t token_counts = 0;
   std::size_t count_tokens(std::string_view text) const override {
+    ++token_counts;
     return text.size();
   }
   std::shared_ptr<GenerationRequest> start_complete(
@@ -1027,12 +1055,26 @@ bool CheckPromptSession() {
   options.use_chat_template = true;
   options.system_prompt.clear();
   options.reasoning_mode = "auto";
+  options.reasoning_effort = "low";
+  options.preserve_thinking = "off";
+  gufo::cli::RunPromptSession(backend, options, out);
+  const auto& reasoning = backend.requests.back().reasoning;
+  if (reasoning.enabled != true ||
+      reasoning.effort != gufo::ReasoningEffort::kLow ||
+      reasoning.preserve_thinking != false)
+    return Fail("prompt",
+                "runner must receive reasoning effort and preservation");
+  options.reasoning_effort = "auto";
+  options.preserve_thinking = "auto";
   gufo::cli::RunPromptSession(backend, options, out);
   const auto& text_request = backend.requests.back();
   return text_request.messages.size() == 1 &&
                  text_request.messages[0].content == "Compare" &&
                  text_request.messages[0].images.empty() &&
-                 !text_request.add_vision_id && !text_request.reasoning.enabled
+                 !text_request.add_vision_id &&
+                 !text_request.reasoning.enabled &&
+                 !text_request.reasoning.effort &&
+                 !text_request.reasoning.preserve_thinking
              ? true
              : Fail("prompt", "text-only chat defaults must be retained");
 }
@@ -1043,6 +1085,8 @@ bool CheckChatSession() {
   ChatBackend backend;
   gufo::ext::TextPromptOptions options;
   options.system_prompt = "Be brief.";
+  options.reasoning_effort = "xhigh";
+  options.preserve_thinking = "on";
   ImageFiles images;
   options.image_paths = images.paths;
   options.add_vision_id = true;
@@ -1060,6 +1104,12 @@ bool CheckChatSession() {
       });
   using Role = gufo::ext::ChatRole;
   const auto& requests = backend.requests;
+  for (const auto& request : requests) {
+    if (request.reasoning.enabled != true ||
+        request.reasoning.effort != gufo::ReasoningEffort::kXHigh ||
+        request.reasoning.preserve_thinking != true)
+      return Fail("chat", "every turn must receive the reasoning options");
+  }
   const auto is = [](const gufo::ext::ChatMessage& message, Role role,
                      std::string_view content, std::string_view thought = {}) {
     return message.role == role && message.content == content &&
@@ -1110,6 +1160,30 @@ bool CheckChatImageErrors() {
                     "exiting before the first turn must not read images");
 }
 
+// `--concurrency` above 1 reaches only a driver whose provider declares
+// `bench_concurrency`; other drivers and the shared runner refuse it before
+// loading weights, and a list of ones runs as before.
+bool CheckBenchConcurrency(const std::string& model, const std::string& other,
+                           const std::vector<std::string>& runners) {
+  if (Run("bench", model, {"--concurrency", "1,1"}) != 42 ||
+      dispatched != "bench:test-text")
+    return Fail("bench", "--concurrency 1 must reach any driver");
+  if (Run("bench", model, {"--concurrency", "1,2"}) != 2 || !dispatched.empty())
+    return Fail("bench", "a driver without bench_concurrency must refuse C>1");
+  if (Run("bench", other, {"--concurrency", "1,4"}) != 42 ||
+      dispatched != "bench:other-text")
+    return Fail("bench", "bench_concurrency must deliver C>1 to the driver");
+  for (const auto& runner : runners) {
+    runner_created = 0;
+    if (Run("bench", runner, {"--concurrency", "2"}) != 2 ||
+        runner_created != 0)
+      return Fail("bench", "the shared runner must refuse C>1 before loading");
+    if (Run("bench", runner, {"--concurrency", "1"}) == 2)
+      return Fail("bench", "the shared runner must accept --concurrency 1");
+  }
+  return true;
+}
+
 bool CheckBenchSession() {
   const struct {
     std::vector<std::size_t> prompts, generations, lengths, limits;
@@ -1146,6 +1220,25 @@ bool CheckBenchSession() {
         (rows.find("| tg") != std::string::npos) != !generations.empty())
       return Fail("bench", "runner must print only requested timing rows");
   }
+
+  // The byte-count backend makes the reference prefix unambiguous. Bound
+  // tokenizer calls instead of measuring wall time on the test machine.
+  ChatBackend backend;
+  gufo::ext::TextBenchOptions options;
+  options.n_prompts = {32768};
+  options.n_gens = {1};
+  options.repetitions = 1;
+  std::ostringstream out;
+  gufo::cli::RunBenchSession(backend, options, out);
+  std::string expected;
+  while (expected.size() < 32768)
+    expected += " the quick brown fox jumps over the lazy dog";
+  expected.resize(32768);
+  if (backend.raw_prompts.size() != 1 || backend.raw_prompts[0] != expected ||
+      backend.token_counts > 80)
+    return Fail(
+        "bench",
+        "long prompts need the same prefix with bounded tokenizer calls");
   return true;
 }
 
@@ -1212,7 +1305,10 @@ int main(int argc, char** argv) {
       CheckUnsizedTensors(command) &&
       (command != "prompt" || CheckPromptSession()) &&
       (command != "chat" || (CheckChatSession() && CheckChatImageErrors())) &&
-      (command != "bench" || CheckBenchSession());
+      (command != "bench" ||
+       (CheckBenchSession() &&
+        CheckBenchConcurrency(model, other_path.string(),
+                              {runner_path.string(), runner_dir.string()})));
   std::filesystem::remove(path);
   std::filesystem::remove(other_path);
   std::filesystem::remove(runner_path);

@@ -277,6 +277,14 @@ bool QwenVerbatimValues(const TextModelRunner& runner,
          !tagged.raw_value_open.ends_with('\n');
 }
 
+bool QwenCompactCallHeader(const TextModelRunner& runner,
+                           const ChatRequest& request) {
+  const auto syntax = runner.ToolGrammarSyntax(request);
+  return syntax && syntax->reasoning_header &&
+         syntax->open + syntax->name_prefix ==
+             tokenization::QwenToolSyntax::kCompactCallOpen;
+}
+
 std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
@@ -615,7 +623,8 @@ private:
 struct TextRunnerPool::Impl {
   Impl(std::shared_ptr<TextModelRunner> model_runner, std::size_t state_count,
        std::optional<TextRunnerDiskCacheOptions> disk_cache_options,
-       TextRunnerRamCacheOptions ram_cache_options)
+       TextRunnerRamCacheOptions ram_cache_options,
+       std::function<std::size_t()> automatic_ram_limit)
       : validated(ValidateRunner(std::move(model_runner), state_count)),
         shared_state_cap(validated.shared_state, state_count,
                          validated.descriptor.max_context) {
@@ -654,7 +663,8 @@ struct TextRunnerPool::Impl {
             validated.runner, state_count, std::min(requested, ceiling),
             disk_cache_options, !ram_cache_options.capacity_bytes,
             std::max(ceiling, ComponentTextCache::kOffMetadataBytes),
-            ram_cache_options.enabled, validated.resources.expert_cache);
+            ram_cache_options.enabled, validated.resources.expert_cache,
+            std::move(automatic_ram_limit));
       } catch (const cache::ResourceExhausted&) {
         Logger::Warn("cache",
                      "schema=component-cache-v1 event=ram_cache_refused "
@@ -700,11 +710,14 @@ struct TextRunnerPool::Impl {
   // A streamed model's expert cache fills the host down to its own floor on
   // purpose, so below the host reserve is its steady state, not pressure.
   // Below that floor (or the free CMA pages), another process took the
-  // memory. Missing without streaming: the host reserve applies.
+  // memory. Missing without streaming, and for a cache in the GPU's dedicated
+  // memory, which leaves the host alone and frees none of it: the host
+  // reserve applies.
   std::optional<std::uint64_t> ExpertReserve(
       const ext::HostMemorySample& sample) const {
 #if defined(ENGINE_ENABLE_HIP)
-    if (const auto* store = validated.resources.expert_cache.store)
+    if (const auto* store = validated.resources.expert_cache.store;
+        store && !store->InDeviceMemory())
       return std::max<std::uint64_t>(sample.cma_free, store->FloorBytes());
 #endif
     (void)sample;
@@ -2087,9 +2100,11 @@ void TextRunnerPool::Request::Invalidate() noexcept {
 TextRunnerPool::TextRunnerPool(
     std::shared_ptr<TextModelRunner> runner, std::size_t state_count,
     std::optional<TextRunnerDiskCacheOptions> disk_cache,
-    TextRunnerRamCacheOptions ram_cache)
+    TextRunnerRamCacheOptions ram_cache,
+    std::function<std::size_t()> automatic_ram_limit)
     : impl_(std::make_unique<Impl>(std::move(runner), state_count,
-                                   std::move(disk_cache), ram_cache)) {}
+                                   std::move(disk_cache), ram_cache,
+                                   std::move(automatic_ram_limit))) {}
 
 TextRunnerPool::~TextRunnerPool() = default;
 

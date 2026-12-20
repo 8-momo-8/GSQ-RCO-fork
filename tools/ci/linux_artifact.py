@@ -83,9 +83,20 @@ def launcher(directory, name, loader, libraries, environment, depth=1):
     # Use shell builtins only before invoking the bundled ELF loader. The
     # loader's --library-path applies to Gufo and dlopen, without leaking a
     # newer libc through LD_LIBRARY_PATH into host programs spawned by Gufo.
+    # Started through a symbolic link (~/.local/bin/gufo -> bin/gufo), the
+    # launcher follows the link chain to find the bundle; only then does it
+    # run the host's readlink.
     text = '#!/bin/sh\nset -eu\n'
-    text += 'here=$(CDPATH= cd -- "${0%/*}" && pwd -P)\n'
-    text += f'root=$(CDPATH= cd -- "$here/{"/".join([".."] * depth)}" && pwd -P)\n'
+    text += 'self=$0\n'
+    text += 'case $self in */*) ;; *) self=./$self ;; esac\n'
+    text += 'while [ -L "$self" ]; do\n'
+    text += '  link=$(readlink "$self")\n'
+    text += '  case $link in /*) self=$link ;; *) self=${self%/*}/$link ;; esac\n'
+    text += 'done\n'
+    # cd -P: a relative link target counts from the link's real directory,
+    # also when that directory is reached through a symbolic link.
+    text += 'here=$(CDPATH= cd -P -- "${self%/*}" && pwd -P)\n'
+    text += f'root=$(CDPATH= cd -P -- "$here/{"/".join([".."] * depth)}" && pwd -P)\n'
     text += 'unset LD_LIBRARY_PATH\n'
     for key, value in environment.items():
         text += f'export {key}="$root/{value}"\n'
@@ -93,6 +104,16 @@ def launcher(directory, name, loader, libraries, environment, depth=1):
     text += f'exec "$root/{loader}" --library-path "{paths}" "$here/libexec/{name}" "$@"\n'
     script.write_text(text)
     script.chmod(0o755)
+
+
+def server_alias(directory, loader, libraries, environment):
+    """directory/gufo-server, Gufo's legacy name that serves every argument.
+
+    Gufo reads the name from argv[0], which the bundled loader sets to the
+    program it runs: the alias runs libexec/gufo-server, a link to Gufo.
+    """
+    (directory / 'libexec/gufo-server').symlink_to('gufo')
+    launcher(directory, 'gufo-server', loader, libraries, environment)
 
 
 def pack(package, revision, destination):
@@ -185,7 +206,7 @@ def pack(package, revision, destination):
     if (destination / 'share/gufo/npu').is_dir():
         environment['GUFO_NPU_DESIGNS'] = destination.relative_to(root).as_posix() + '/share/gufo/npu'
     launcher(destination, 'gufo', loader, libraries, environment)
-    (destination / 'gufo-server').symlink_to('gufo')
+    server_alias(destination, loader, libraries, environment)
     checksums = {}
     if tests:
         # tests/<name> runs tests/libexec/<name> with Gufo's runtime environment.

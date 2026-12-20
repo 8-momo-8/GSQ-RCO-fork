@@ -1410,6 +1410,20 @@ const std::uint8_t* const* MakeNpuWholeStreamTable(
 
 }  // namespace
 
+bool Executor::TargetHead(std::uint32_t rows, bool packed,
+                          std::string* error) const {
+  auto* logits = packed ? batch_logits_ : s_.logits;
+  const auto& head = model_->output();
+  if (!(packed ? DenseBatch(head, s_.mixed, logits, rows, error)
+               : Dense(head, s_.mixed, logits, rows, error)))
+    return false;
+  // Even wide verification must use the arithmetic of one decode row.
+  if (pass_lora_)
+    pass_lora_->Add(OutputLoraSite(config().num_layers), s_.mixed, logits, rows,
+                    hip::LowRankRegime::SmallRows, stream_);
+  return true;
+}
+
 bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            std::uint32_t n_logits, bool download_logits,
                            bool speculative, bool sparse,
@@ -1879,7 +1893,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     if (!HcMix(model_->hc_head(),
                s_.res + std::size_t{rel_tokens - 1} * c.HcDim(), false,
                s_.mixed, nullptr, 1, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg) ||
+        !TargetHead(1, false, error_msg) ||
         !Check(hipMemcpyAsync(checkpoint->logits.data(), s_.logits,
                               std::size_t{c.vocab_size} * sizeof(float),
                               hipMemcpyDeviceToHost, stream_),
@@ -1941,7 +1955,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const auto rows =
         static_cast<std::uint32_t>(batched_heads ? head_rows : n_logits);
     if (!HcMix(head, head_in, false, s_.mixed, nullptr, rows, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, rows, error_msg)) {
+        !TargetHead(rows, false, error_msg)) {
       return false;
     }
     if (head_timed) {

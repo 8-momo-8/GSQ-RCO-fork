@@ -172,30 +172,30 @@
       ]
     },
     "deepseek41": {
-      "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-      "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
       "patterns": [
         "UD-IQ2_XXS/*.gguf",
         "mmproj-BF16.gguf"
       ],
       "required": [
-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf",
-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00002-of-00006.gguf",
-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00003-of-00006.gguf",
-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00004-of-00006.gguf",
-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00005-of-00006.gguf",
-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00006-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf",
+        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf",
         "mmproj-BF16.gguf"
       ]
     },
     "deepseek41-dspark": {
-      "repo": "Lucebox/DeepSeek-V4.1-Flash-1017-ROCMFP-GGUF",
-      "revision": "ba58445f0818edfc69e680390bc9b4873af8a621",
+      "repo": "Lucebox/DeepSeek-V4.1-Flash-1214-ROCMFP-GGUF",
+      "revision": "8b218357ba980f6f20a235683ab4084b402a58a3",
       "patterns": [
-        "DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf"
+        "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
       ],
       "required": [
-        "DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf"
+        "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
       ]
     },
     "flash-next-dflash2": {
@@ -256,6 +256,19 @@
       "required": [
         "Qwen3.5-2B-Q4_K_M.gguf",
         "mmproj-F16.gguf"
+      ]
+    },
+    "nemochonk-nano": {
+      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "25d0e9572ce7fec24a70273d1b1e745f5f052290",
+      "patterns": [
+        "UD-Q4_K_XL/*.gguf",
+        "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+      ],
+      "required": [
+        "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+        "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+        "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
       ]
     },
     "qwen4-35b-a3b": {
@@ -453,10 +466,10 @@
       "title": "DeepSeek V4.1 Flash",
       "category": "llm",
       "asset": "deepseek41",
-      "target": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf",
+      "target": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
       "projector": "mmproj-BF16.gguf",
       "draft_asset": "deepseek41-dspark",
-      "draft": "DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf",
+      "draft": "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf",
       "draft_option": "--dspark-model",
       "mode": "dspark",
       "sampling": "deepseek41",
@@ -537,6 +550,46 @@
       "category": "loom",
       "asset": "loom-qwen35-2b",
       "checkpoint_asset": "loom-qwen35-2b-gguf"
+    },
+    "nemochonk-nano": {
+      "title": "NemoChonk Nano",
+      "category": "llm",
+      "asset": "nemochonk-nano",
+      "target": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+      "draft_asset": "nemochonk-nano",
+      "draft": "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+      "draft_option": "--mtp-model",
+      "mode": "mtp",
+      "sampling": "provider",
+      "thinking_off_reasons": true,
+      "settings": {
+        "cache-pressure": {
+          "cache_ram_bytes": 1073741824
+        }
+      },
+      "suites": [
+        "logprobs",
+        "discovery",
+        "responses",
+        "stops",
+        "structured",
+        "tool-history",
+        "messages-tools",
+        "tool-choice-cache",
+        "tool-type-unions",
+        "tool-schema-edges",
+        "tool-parameter-order",
+        "tool-agent",
+        "sampling-defaults",
+        "state-edges",
+        "prefill-scheduling",
+        "long-context",
+        "cache-edits",
+        "cache-depth",
+        "cache-concurrency",
+        "cache-bridge",
+        "cache"
+      ]
     },
     "qwen3-reranker-0.6b": {
       "title": "Qwen3-Reranker-0.6B",
@@ -986,6 +1039,16 @@
       ],
       "owners": [
         "inkling-2-mini"
+      ]
+    },
+    {
+      "id": "private-nemochonk-nano",
+      "priority": 20,
+      "paths": [
+        "src/models/nemochonk_nano/**"
+      ],
+      "owners": [
+        "nemochonk-nano"
       ]
     },
     {

@@ -261,21 +261,28 @@ def generate_models_readme(root: Path, manifests: List[Dict[str, Any]]) -> str:
     content = path.read_text(encoding="utf-8")
 
     rows = []
-    rows.append("| Model | Weights / supported inputs | Guide |")
-    rows.append("| --- | --- | --- |")
+    rows.append("| Model | Class | Weights / supported inputs | Guide |")
+    rows.append("| --- | --- | --- | --- |")
 
-    # Order by model name or title
-    model_docs = []
+    # A model's class comes from its benchmarks.json, labelled by the classes
+    # registry; models without one (Loom packages) list last, as "Other".
+    registry = root / "schemas/benchmark-metrics.json"
+    classes: Dict[str, Any] = {}
+    if registry.is_file():
+        classes = json.loads(registry.read_text(encoding="utf-8")).get("classes") or {}
+    order = list(classes)
+
+    def model_class(slug: str) -> str:
+        bench = root / "docs/internal/models" / slug / "benchmarks.json"
+        if bench.is_file():
+            return (json.loads(bench.read_text(encoding="utf-8")).get("model") or {}).get("class") or ""
+        return ""
+
+    entries = []
     for manifest in manifests:
         docs = manifest.get("docs")
-        if docs:
-            model_docs.append(docs)
-
-    model_docs.sort(key=lambda d: d.get("title", ""))
-
-    for docs in model_docs:
-        title = docs["title"]
-        inputs = docs["inputs"]
+        if not docs:
+            continue
         guide = docs["guide"]
         parts = Path(guide).parts
         if len(parts) == 3 and parts[0] == "docs" and parts[1] == "models":
@@ -284,8 +291,18 @@ def generate_models_readme(root: Path, manifests: List[Dict[str, Any]]) -> str:
         else:
             slug = Path(guide).stem
             rel_guide = guide
+        key = model_class(slug)
+        rank = order.index(key) if key in order else len(order)
+        label = (classes.get(key) or {}).get("label", "Other")
+        entries.append((rank, docs.get("title", ""), docs, slug, rel_guide, label))
+
+    # By class, in registry order, then by title.
+    entries.sort(key=lambda e: (e[0], e[1]))
+
+    for _, title, docs, slug, rel_guide, class_label in entries:
+        inputs = docs["inputs"]
         label = GUIDE_LABELS.get(slug, "Usage")
-        rows.append(f"| {title} | {inputs} | [{label}]({rel_guide}) |")
+        rows.append(f"| {title} | {class_label} | {inputs} | [{label}]({rel_guide}) |")
 
     block = "\n".join(rows)
 
@@ -295,6 +312,58 @@ def generate_models_readme(root: Path, manifests: List[Dict[str, Any]]) -> str:
         "<!-- END GENERATED MODEL TABLE -->",
         block,
     )
+
+
+def format_memory(span: Tuple[float, float] | None) -> str:
+    """A peak-memory range as the README shows it: whole GiB from 10 GiB, one decimal below."""
+    if span is None:
+        return "Not measured"
+    def gib(value: float) -> str:
+        v = value / 2**30
+        return f"{v:.0f}" if v >= 10 else f"{v:.1f}"
+    low, high = gib(span[0]), gib(span[1])
+    return f"{high} GiB" if low == high else f"{low}-{high} GiB"
+
+
+README_MODEL_LINK = re.compile(r"^\| \[[^\]]+\]\(docs/models/([a-z0-9._-]+)\.md(?:#([a-z0-9-]+))?\) \|")
+
+
+def generate_readme_memory(root: Path) -> str:
+    """Fill the Memory column of the README model table from each model's benchmarks.json.
+
+    A row's model page names its benchmarks directory; an anchor naming a variant
+    (`#qwen-image-21-turbo` -> `turbo`) selects that variant's memory suite."""
+    # The benchmarks library ships beside this script; `root` may be a
+    # fixture tree without tools/.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from gufo.benchmarks import core  # noqa: E402
+
+    path = root / "README.md"
+    content = path.read_text(encoding="utf-8")
+    start, end = "<!-- BEGIN GENERATED README MODELS -->", "<!-- END GENERATED README MODELS -->"
+    block = re.search(re.escape(start) + r"\n(.*?)\n" + re.escape(end), content, re.DOTALL)
+    if block is None:
+        raise ValueError(f"Markers '{start}' ... '{end}' not found in README.md")
+    rows = block.group(1).split("\n")
+    header = [c.strip() for c in rows[0].strip("|").split("|")]
+    column = header.index("Memory")
+    out = []
+    for row in rows:
+        match = README_MODEL_LINK.match(row)
+        if match:
+            bench = root / "docs/internal/models" / match.group(1) / "benchmarks.json"
+            cells = row.strip("|").split("|")
+            value = "Not measured"
+            if bench.is_file():
+                document = json.loads(bench.read_text(encoding="utf-8"))
+                variants = (document.get("model") or {}).get("variants") or {}
+                anchor = match.group(2) or ""
+                variant = next((v for v in variants if anchor.endswith(f"-{v}")), None)
+                value = format_memory(core.peak_memory_range(document, variant))
+            cells[column] = f" {value} "
+            row = "|" + "|".join(cells) + "|"
+        out.append(row)
+    return replace_marked_block(content, start, end, "\n".join(out))
 
 
 def generate_devlab_registry(root: Path, manifests: List[Dict[str, Any]]) -> str:
@@ -510,6 +579,7 @@ def get_generated_targets(
         root / "tools/ci/check-format.py": generate_check_format(root, manifests),
         root / "tools/ci/check-docs.py": generate_check_docs(root, manifests),
         root / "docs/models/README.md": generate_models_readme(root, manifests),
+        root / "README.md": generate_readme_memory(root),
         root / "tests/functional/devlab.json": generate_devlab_registry(root, manifests),
         root / "tests/functional/impact.json": generate_impact_registry(root, manifests),
     }

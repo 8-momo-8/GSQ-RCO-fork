@@ -79,8 +79,10 @@ struct TextServeConfig {
   std::string tp_peer;
   /// The pair's shared secret: the whole file, at least 32 random bytes.
   std::filesystem::path tp_token_file;
-  /// How the control and bulk connections carry their frames: tcp or rdma.
-  std::string tp_transport = "tcp";
+  /// How the control and bulk connections carry their frames: tcp, rdma, or
+  /// empty when `--tp-transport` was not given and rank 0 chooses while the
+  /// ranks pair (DecideTpTransport).
+  std::string tp_transport;
   std::string tp_rdma_device;
   std::uint32_t tp_rdma_port = 1;
   std::optional<std::uint32_t> tp_gid_index;

@@ -50,12 +50,18 @@ public:
   }
   /// [Engine::kMaxBatchRows][vocab]: the rows of the last verification pass.
   [[nodiscard]] float* verify_logits() const { return verify_logits_; }
+  /// Copies `rows` (at most Engine::kMaxVerifyRows) device rows of the
+  /// verification logits' layout into pinned host memory and waits; valid
+  /// until the next call.
+  [[nodiscard]] const float* CopyRowsToHost(const float* device_rows,
+                                            std::size_t rows);
 
 private:
   friend class NemoChonkTargetExecutor;
   Engine* engine_;
   const ::nemochonk::text::Tokenizer* tok_;
   float* verify_logits_{nullptr};
+  float* host_rows_{nullptr};  // pinned [Engine::kMaxVerifyRows][kVocabRow]
   std::vector<NemoChonkTargetExecutor*> pending_;
 };
 
@@ -71,6 +77,12 @@ public:
   ~NemoChonkTargetExecutor() override;
 
   void Reset() noexcept override {}
+  /// The screen margin of the next verifications' captured (sampled) rows:
+  /// every row that can come within it of its row's maximum keeps its
+  /// logit (NemoChonkSampledScreen); none: captured rows are whole.
+  void SetSampledScreen(std::optional<float> margin) noexcept {
+    sampled_screen_ = margin;
+  }
   [[nodiscard]] sampling::TokenId ForwardPromptBatch(
       std::span<const sampling::TokenId> prompt_tokens) override;
   [[nodiscard]] sampling::TokenId ForwardToken(sampling::TokenId token_id,
@@ -105,8 +117,9 @@ private:
   struct Pending {
     std::size_t pos0{0};
     int rows{0};
-    int row0{0};  // first row in the shared verification logits
-    int keep{0};  // rows to keep (0: all)
+    int row0{0};           // first row in the shared verification logits
+    int keep{0};           // rows to keep (0: all)
+    bool screened{false};  // screened logits
   };
   [[nodiscard]] Session& session() const;
   /// Starts a verification pass of `rows` rows from the session's position.
@@ -120,15 +133,16 @@ private:
   NemoChonkVerifyShared* shared_;
   NemoChonkSlot* slot_;
   std::optional<Pending> pending_;
+  std::optional<float> sampled_screen_;
   int last_row0_{0};  // the last pass's first row (CopyVerificationLogits)
   std::vector<float> host_;
 };
 
 /// Up to Engine::kDraftDepth MTP drafts, a further one only after one the
 /// head gives at least Engine::kDraftGate probability. Sampled requests
-/// sample each draft from the head's tempered distribution over its
-/// kSampledCandidates most likely tokens, the exact sparse rows lossless
-/// rejection sampling needs.
+/// sample each draft from the head's tempered distribution over the
+/// kSampledCandidates most likely tokens of its shortlist, the exact sparse
+/// rows lossless rejection sampling needs.
 class NemoChonkMtpDraftBackend final : public speculative::IDraftBackend {
 public:
   static constexpr std::size_t kSampledCandidates = 32;
@@ -158,11 +172,11 @@ private:
 
   NemoChonkVerifyShared* shared_;
   NemoChonkSlot* slot_;
-  std::vector<float> host_;
 };
 
 /// The verifier options of the MTP policy: a fixed depth of `max_drafts`
-/// (clamped to 1..Engine::kDraftDepth), gated in Propose.
+/// (clamped to 1..Engine::kLookupDepth; MTP chains stop at
+/// Engine::kDraftDepth), gated in Propose.
 [[nodiscard]] speculative::SpeculativeOptions NemoChonkSpeculativeOptions(
     std::uint32_t max_drafts, std::uint32_t min_drafts);
 

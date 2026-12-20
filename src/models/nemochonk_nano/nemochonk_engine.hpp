@@ -18,7 +18,10 @@
 #include <string>
 #include <vector>
 
+#include "src/models/nemochonk_nano/hip/nemochonk_draft_head.hpp"
+#include "src/models/nemochonk_nano/hip/nemochonk_head_screen.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_kernels.hpp"
+#include "src/models/nemochonk_nano/hip/nemochonk_sparse_gemv.hpp"
 #include "src/models/nemochonk_nano/nemochonk_config.hpp"
 
 namespace gufo::core {
@@ -66,6 +69,9 @@ struct DeviceBlock {
   /// The expert scales keep the folded F16 weights exact (per matrix).
   bool fold_up{false}, fold_down{false};
   hipk::Q8Matrix up_shexp{}, down_shexp{};
+  /// Column copies of the relu2 FFNs' down matrices (decode skips zero
+  /// inputs): down_shexp's in MoE blocks, dense_down's in dense blocks.
+  hipk::ColQ8Matrix down_col{};
 };
 
 /// Offsets inside the fused projections.
@@ -101,8 +107,11 @@ public:
   void set_position(std::size_t p) { pos_ = p; }
   [[nodiscard]] std::shared_ptr<mem::StateAccount> account() const;
   [[nodiscard]] std::size_t allocated_bytes() const { return bytes_; }
-  /// Device logits of the last row that asked for them.
+  /// Device logits of the last row that asked for them. When
+  /// logits_screened(), only the rows that can be the maximum hold their
+  /// values (the others are -inf): Engine::FullLogits recomputes the row.
   [[nodiscard]] float* logits() const { return logits_; }
+  [[nodiscard]] bool logits_screened() const { return logits_screened_; }
 
   struct Mqa {
     __half* k{};
@@ -121,6 +130,15 @@ public:
   /// hidden of position n - 1 (h_last), unless a draft already ran row n - 1.
   Mqa mtp;
   [[nodiscard]] std::size_t mtp_rows() const { return mtp_rows_; }
+  /// Tokens of positions [0, history().size()) when known (the context a
+  /// draft lookup searches): set from a prompt (SetHistory), extended by
+  /// every pass that runs from its end, cut back by Accept.
+  [[nodiscard]] std::span<const std::int32_t> history() const {
+    return history_;
+  }
+  void SetHistory(std::span<const std::int32_t> tokens) {
+    history_.assign(tokens.begin(), tokens.end());
+  }
   void set_mtp_rows(std::size_t rows) { mtp_rows_ = rows; }
   /// Device trunk hidden of position position() - 1 [3072].
   [[nodiscard]] float* h_last() const { return h_last_; }
@@ -142,10 +160,15 @@ private:
   std::vector<std::shared_ptr<mem::Region>> regions_;
   std::vector<std::shared_ptr<mem::Region>> mtp_regions_;
   std::size_t mtp_rows_{0};
+  std::vector<std::int32_t> history_;
+  /// Records `rows` tokens run from position pos0 (history known only
+  /// while contiguous).
+  void Record(std::size_t pos0, const std::int32_t* tokens, int rows);
   float* h_last_{};
   std::size_t bytes_{0};
   std::size_t pos_{0};
   float* logits_{};
+  bool logits_screened_{false};
 };
 
 class Engine {
@@ -156,18 +179,15 @@ public:
   /// transient ScratchArena set (PrefillPassRows).
   static constexpr int kNarrowPassRows = 4096;
   /// Most rows one Verify runs (the token plus its drafts).
-  static constexpr int kMaxVerifyRows = 4;
-  /// Draft head rows: the 131072 most frequent tokens (merge-rank order).
-  /// Measured at depth 2: the same acceptance as the full head on wikitext
-  /// and code (64.1% / 63.4%) for half its 855 MB read; 65536 already loses
-  /// acceptance. Verification always uses the full head.
-  static constexpr int kDraftVocab = 131072;
+  static constexpr int kMaxVerifyRows = 8;
   /// Greedy MTP policy: up to kDraftDepth drafts, a further draft only after
   /// one the MTP head gives at least kDraftGate probability. Measured (600
   /// prompt tokens, 256 generated, wikitext / code): depth 2 54.0 / 51.2
   /// tok/s, depth 3 ungated 51.8 / -, gated 0.5 54.3 / 51.6, 0.7 55.6 /
   /// 52.8, 0.85 55.4 / 52.2.
   static constexpr int kDraftDepth = 3;
+  /// Most drafts a long context match proposes (NemoChonkMtpDraftBackend).
+  static constexpr int kLookupDepth = kMaxVerifyRows - 1;
   static constexpr float kDraftGate = 0.7f;
   /// Most boundaries one PrefillThrough captures inside its pass.
   static constexpr int kMaxPassCheckpoints = hipk::RowCaptures::kMax;
@@ -272,7 +292,7 @@ public:
   /// session must follow, in any order, before any other pass.
   void VerifyBatch(std::span<Session* const> sessions,
                    std::span<const std::span<const std::int32_t>> tokens,
-                   float* logits_out);
+                   float* logits_out, std::optional<float> screen = {});
   /// Drops the verifications not yet accepted (their sessions are then
   /// invalid).
   void AbandonVerify() noexcept;
@@ -280,18 +300,26 @@ public:
   /// position() - 1 from h_last and `token`, the next token the session
   /// will run; that row is exact and stays. Step i > 0 runs row
   /// position() - 1 + i from step i - 1's MTP hidden and `token`, step i -
-  /// 1's draft; it is scratch until Accept recomputes it. Returns the
-  /// step's device logits, valid until the next step i: of the first
-  /// `vocab` tokens only (the output head's rows are in merge-rank order, so
-  /// a prefix is the most frequent tokens; verification always uses all).
-  [[nodiscard]] const float* MtpDraft(Session& s, std::int32_t token, int step,
-                                      int vocab = Config::kVocab);
+  /// 1's draft; it is scratch until Accept recomputes it. The signs of the
+  /// output head rank the whole vocabulary; the best kShortlist rows (the
+  /// best kShortlist / 128 of each 2048 ids) get their Q8 logits.
+  void MtpDraft(Session& s, std::int32_t token, int step);
   /// Runs `tokens` (at most kMaxVerifyRows) like Decode, recording the
   /// recurrent state after each row so that Accept can keep any prefix.
   /// Logits of every row go to `logits_out` [rows][vocab]. Accept must
   /// follow before any other call on this engine.
+  /// With `screen` (an engine with a drafter), the rows' logits are screened
+  /// (hipk::ScreenHead with that margin): the values of every row that can
+  /// come within it of the row's maximum are the full head's, the others
+  /// -inf (0: greedy verification, the argmax).
   void Verify(Session& s, std::span<const std::int32_t> tokens,
-              float* logits_out);
+              float* logits_out, std::optional<float> screen = {});
+  /// Makes `row` (logits of the session's frontier, as Verify left them) the
+  /// session's logits; `screened` as Verify's `screen`.
+  void SetFrontierLogits(Session& s, const float* row, bool screened);
+  /// Recomputes a screened session's logits with the full head (from
+  /// h_last); no-op otherwise.
+  void FullLogits(Session& s);
   /// Keeps the first `keep` (1..rows) rows of the last Verify: the session
   /// stands after them, as if Decode had run just those tokens.
   void Accept(Session& s, int keep);
@@ -305,14 +333,25 @@ public:
   /// Argmax of each of `rows` logits rows to the host (synchronizes).
   void ArgmaxHost(const float* logits, int rows, std::int32_t* ids);
 
-  /// A greedy draft step: MtpDraft, then its argmax among the first `vocab`
-  /// tokens and that token's probability under the draft (synchronizes).
+  /// Rows the shortlist head rescores exactly.
+  static constexpr int kShortlist = 1536;
+  /// A greedy draft step: MtpDraft, then the shortlist's best token (lower
+  /// position on ties) and its probability under the softmax of the
+  /// shortlist's logits (synchronizes).
   struct DraftPick {
     std::int32_t token;
     float prob;
   };
   [[nodiscard]] DraftPick MtpDraftGreedy(Session& s, std::int32_t token,
-                                         int step, int vocab = kDraftVocab);
+                                         int step);
+  /// Most candidates MtpDraftTop returns.
+  static constexpr int kMaxDraftTop = 64;
+  /// A sampled draft step: MtpDraft, then the `k` (at most kMaxDraftTop)
+  /// largest shortlist logits, best first (larger logit, then lower
+  /// position), their ids to `ids` and logits to `logits` on the host
+  /// (synchronizes).
+  void MtpDraftTop(Session& s, std::int32_t token, int step, int k,
+                   std::int32_t* ids, float* logits);
 
 private:
   struct Scratch;
@@ -371,7 +410,8 @@ private:
           float* y, int ldy, int rows, hipk::Epilogue ep);
   /// Mm of an HC read that holds F16 values when `x_f16` (prompt passes).
   /// Logits of `rows` rows of x (kEmbd floats each) into `logits`.
-  void Head(Scratch& sc, const float* x, float* logits, int rows);
+  void Head(Scratch& sc, const float* x, float* logits, int rows,
+            std::optional<float> screen = {});
   void MmRead(Scratch& sc, const hipk::Q8Matrix& w, const float* x, bool x_f16,
               int ldx, float* y, int ldy, int rows, hipk::Epilogue ep);
   /// Attention mixer of an MQA block on `xa` into sc.upd.
@@ -382,11 +422,10 @@ private:
   void MoeFfn(const DeviceBlock& b, Scratch& sc, int rows, const float* xf,
               bool xf_f16, const float* xs);
   /// MTP head over `rows` rows from MTP row `mpos0`: tokens (device), trunk
-  /// or MTP hidden `h` [rows][3072]. The last row's MTP hidden and logits go
-  /// to `hidden_out` / `logits_out` when non-null.
+  /// or MTP hidden `h` [rows][3072]. The last row's normed MTP hidden goes
+  /// to `hidden_out` when non-null.
   void MtpRows(Session& s, Scratch& sc, const std::int32_t* tokens,
                const float* h, int rows, std::size_t mpos0, float* hidden_out,
-               float* logits_out, int vocab = Config::kVocab,
                bool kv_only = false);
   /// After a pass of sc rows at `pos0` that keeps `keep` rows: runs the MTP
   /// rows up to position pos0 + keep - 2 and saves h_last.
@@ -419,14 +458,29 @@ private:
   const float* mtp_head_norm_{};
   void* mtp_arena_{nullptr};
   std::size_t mtp_bytes_{0};
-  float* mtp_logits_{};  // [kMaxVerifyRows][vocab]
-  /// The draft head: a 4-bit copy of the first kDraftVocab output rows.
-  std::uint8_t* draft_qs_{};
-  __half* draft_d_{};
-  hipk::Q4Matrix draft_head_{};
+  /// The shortlist head: signs of every output row rank the vocabulary,
+  /// the Q8 rows rescore the best kShortlist.
+  std::uint32_t* sign_bits_{};
+  float* sign_scale_{};
+  hipk::SignMatrix sign_head_{};
+  /// Q4 screen of the output head (greedy verification; with a drafter).
+  hipk::ScreenMatrix screen_head_{};
+  void* screen_scratch_{nullptr};
+  float* col_scratch_{nullptr};  // ColGemvQ8 partial sums
+  /// Device buffers of derived weights (screen head, column copies).
+  std::vector<void*> owned_;
+  /// The down projection of a relu2 FFN: decode's column GEMV (zero inputs
+  /// skipped) when it applies, else Mm.
+  void Down(Scratch& sc, const DeviceBlock& b, const hipk::Q8Matrix& w,
+            int rows);
+  float* sl_scores_{};        // [kVocab]
+  std::int32_t* sl_ids_{};    // [kShortlist]
+  float* sl_logits_{};        // [kShortlist]
   float* mtp_hidden_{};       // [kMaxVerifyRows][3072]
   std::int32_t* pick_ids_{};  // [kMaxVerifyRows] device argmax results
   float* pick_prob_{};        // [kMaxVerifyRows]
+  std::int32_t* top_ids_{};   // [kMaxDraftTop] device MtpDraftTop results
+  float* top_vals_{};         // [kMaxDraftTop]
   float* batch_logits_{};     // [kMaxBatchRows][vocab]
   float* batch_snap_{};       // lanes 1.. of VerifyBatch (lane 0: snap_)
   float* lane_h_{};           // [kMaxVerifyRows][3072]: a lane's xh_all
