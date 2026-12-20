@@ -64,6 +64,7 @@ public:
 };
 
 struct NativeSlot final : cache::Slot {
+  std::unique_ptr<NemoSession> owned_session;
   std::size_t position{0};
   NemoSession* session{nullptr};
   bool restore_ok{true};
@@ -114,10 +115,13 @@ public:
   static constexpr cache::ComponentId kStateId{1};
 
   NativeAdapter(std::shared_ptr<NemoModel> model, std::size_t state_bytes,
-                std::string identity)
+                std::string identity, std::uint32_t max_context,
+                bool use_mtp)
       : model_(std::move(model)),
         state_bytes_(state_bytes),
-        identity_(std::move(identity)) {
+        identity_(std::move(identity)),
+        max_context_(max_context),
+        use_mtp_(use_mtp) {
     component_ = cache::ComponentDescriptor{
         .id = kStateId,
         .layout_version = 1,
@@ -145,7 +149,15 @@ public:
 
   [[nodiscard]] std::unique_ptr<cache::Slot> CreateSlot(
       cache::MutationGuard&) override {
-    return std::make_unique<NativeSlot>();
+    auto slot = std::make_unique<NativeSlot>();
+    std::string error;
+    slot->owned_session =
+        model_->CreateSession(max_context_, use_mtp_, &error);
+    if (!slot->owned_session)
+      throw std::runtime_error("failed to create NemoChonk cache session: " +
+                               error);
+    slot->session = slot->owned_session.get();
+    return slot;
   }
 
   [[nodiscard]] std::vector<cache::ComponentPosition> Positions(
@@ -250,13 +262,15 @@ private:
   std::shared_ptr<NemoModel> model_;
   std::size_t state_bytes_{0};
   std::string identity_;
+  std::uint32_t max_context_{0};
+  bool use_mtp_{false};
   cache::ComponentDescriptor component_{};
   std::vector<cache::ComponentDescriptor> descriptors_;
 };
 
 struct NemoChonkState final : ext::TextRunnerState {
   std::shared_ptr<NemoModel> model;
-  std::unique_ptr<NemoSession> session;
+  NemoSession* session{nullptr};
   NativeSlot* slot{nullptr};
   std::vector<std::int32_t> history;
   bool history_ok{false};
@@ -265,27 +279,19 @@ struct NemoChonkState final : ext::TextRunnerState {
   bool greedy_eval{false};
 
   NemoChonkState(std::shared_ptr<NemoModel> model_in, NativeSlot* slot_in,
-                 std::uint32_t max_context, bool use_mtp)
-      : model(std::move(model_in)), slot(slot_in) {
-    std::string error;
-    session = model->CreateSession(max_context, use_mtp, &error);
-    if (!session) {
-      throw std::runtime_error("failed to create NemoChonk session: " + error);
-    }
-    slot->session = session.get();
-    slot->position = 0;
+                 std::uint32_t, bool)
+      : model(std::move(model_in)), session(slot_in->session), slot(slot_in) {
+    if (session == nullptr)
+      throw std::runtime_error("NemoChonk cache slot has no session");
+    slot->position = session->Position();
     slot->restore_ok = true;
-  }
-
-  ~NemoChonkState() override {
-    if (slot != nullptr && slot->session == session.get())
-      slot->session = nullptr;
   }
 
   void Invalidate() noexcept override {
     if (session) {
       std::string error;
       (void)session->Reset(&error);
+      slot->position = 0;
     }
     history.clear();
     history_ok = false;
@@ -293,7 +299,6 @@ struct NemoChonkState final : ext::TextRunnerState {
     copy_backoff = {};
     greedy_eval = false;
     if (slot != nullptr) {
-      slot->position = 0;
       slot->restore_ok = true;
       slot->prompt_context.reset();
     }
@@ -578,8 +583,8 @@ public:
   CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                 std::size_t) const override {
     auto resources = std::make_unique<ext::ComponentCacheResources>();
-    resources->adapter =
-        std::make_unique<NativeAdapter>(model_, state_bytes_, identity_);
+    resources->adapter = std::make_unique<NativeAdapter>(
+        model_, state_bytes_, identity_, max_context_, use_mtp_);
     resources->stream = [] { return std::make_unique<NullStream>(); };
     resources->allocate = [&ledger](const cache::PayloadRequest& request)
         -> cache::ComponentCaptureBuffer {
