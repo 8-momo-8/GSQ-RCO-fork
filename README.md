@@ -5,6 +5,7 @@ Downstream fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) optimized f
 ## Quick start
 
 - **Recommended model:** [Qwen4-35B-A3B-Plato-v5-Heretic-Uncensored-GGUF](https://huggingface.co/smoothovalrock/Qwen4-35B-A3B-Plato-v5-Heretic-Uncensored-GGUF) — **UD-Q4_K_M** (both shards) + `mmproj-BF16.gguf`
+- **NemoChonk uncensored model:** [8-momo-8/nemochonk-mx4i-uncensored](https://huggingface.co/8-momo-8/nemochonk-mx4i-uncensored) — NemoChonk Nano 95B-A7B MX4I uncensored, run on `gfx1151` / `gfx1150` with this fork
 - **Alternate model:** [Chameleon GSQ](https://huggingface.co/8-momo-8/chameleon)
 - **Engine branch:** `gsq-rco-iq3` (tag `v0.42.0-gsq-rco.8`; engine commit `b45be14d`)
 - **Latest results:** [release update below](#latest-release-update-v0420-gsq-rco8-2026-12-17) · [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md)
