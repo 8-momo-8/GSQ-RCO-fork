@@ -9,10 +9,12 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "src/families/qwen/kernels/ops/token.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
@@ -1225,6 +1227,220 @@ void CheckQ6KHeadWmma() {
     (void)hipFree(p);
 }
 
+/// The fused greedy Q6_K head writes per-block max/id partials instead of the
+/// full logits. Its result must equal the full head plus Argmax (ids and the
+/// winning logit bits), including lowest-id ties and NaN rows, and the
+/// unpenalized GreedyMtpPredictions path on finite logits.
+void CheckQ6KHeadArgmax() {
+  struct HeadCandidate {
+    float value;
+    std::int32_t index;
+  };
+  constexpr int rows = 1027, cols = 2048, tokens = 32;
+  constexpr std::size_t kBlockBytes = 128 + 64 + 16 + 2;  // block_q6_K
+  const std::size_t blocks = std::size_t{rows} * (cols / 256);
+  auto half_bits = [](std::uint16_t bits) {
+    __half h;
+    std::memcpy(&h, &bits, sizeof(h));
+    return h;
+  };
+  auto set_row_d = [&](std::vector<std::uint8_t>& w, int row,
+                       std::uint16_t bits) {
+    const __half h = half_bits(bits);
+    for (int b = 0; b < cols / 256; ++b)
+      std::memcpy(
+          w.data() + (std::size_t{row} * (cols / 256) + b) * kBlockBytes + 208,
+          &h, sizeof(h));
+  };
+  std::vector<std::uint8_t> base(blocks * kBlockBytes);
+  std::uint32_t seed = 1717;
+  for (std::size_t b = 0; b < blocks; ++b) {
+    auto* blk = base.data() + b * kBlockBytes;
+    for (int i = 0; i < 128 + 64; ++i)
+      blk[i] = static_cast<std::uint8_t>(NextRandom(&seed));
+    for (int i = 0; i < 16; ++i)
+      blk[192 + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(
+          static_cast<int>(NextRandom(&seed) % 255) - 127));
+    const __half d = __float2half(0.0005F + 0.001F * (b % 7));
+    std::memcpy(blk + 208, &d, sizeof(d));
+  }
+  std::vector<float> x(std::size_t{tokens} * cols);
+  for (auto& v : x)
+    v = Uniform(&seed, 1.0F);
+  auto* dx = Upload(x);
+  void* dq = nullptr;
+  CheckHip(hipMalloc(&dq, qwen4exp_mmq_q8_1_bytes(tokens, cols)), "hipMalloc");
+  if (qwen4exp_mmq_quantize_q8_1(dx, dq, tokens, cols, nullptr))
+    throw std::runtime_error("argmax head input quantization failed");
+  constexpr int kWidths[] = {1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 32};
+  const std::uint32_t kParts = q::kArgmaxParts;
+  auto* full = static_cast<float*>(nullptr);
+  const std::size_t logit_count = std::size_t{tokens} * rows;
+  CheckHip(hipMalloc(&full, logit_count * sizeof(float)), "head logits");
+  int max_parts = 0;
+  for (const int n : kWidths)
+    max_parts =
+        std::max(max_parts, qwen4exp_mmq_q6_K_head_argmax_parts(rows, n, cols));
+  if (max_parts <= 0)
+    throw std::runtime_error("bad argmax head parts");
+  HeadCandidate* partials = nullptr;
+  HeadCandidate* fused = nullptr;
+  q::ArgmaxCandidate* scratch = nullptr;
+  std::int32_t* ref_ids = nullptr;
+  std::uint32_t* greedy_ids = nullptr;
+  q::ArgmaxCandidate* greedy_out = nullptr;
+  std::vector<float> greedy_scratch(q::MtpCandidateWorkspaceSize(rows));
+  CheckHip(hipMalloc(&partials,
+                     std::size_t{tokens} * max_parts * sizeof(HeadCandidate)),
+           "head partials");
+  CheckHip(hipMalloc(&fused, tokens * sizeof(HeadCandidate)), "head fused");
+  CheckHip(hipMalloc(&scratch, tokens * kParts * sizeof(*scratch)),
+           "head scratch");
+  CheckHip(hipMalloc(&ref_ids, tokens * sizeof(*ref_ids)), "head ids");
+  CheckHip(hipMalloc(&greedy_ids, tokens * sizeof(*greedy_ids)), "greedy ids");
+  CheckHip(hipMalloc(&greedy_out, tokens * sizeof(*greedy_out)), "greedy out");
+  float* greedy_scratch_dev = nullptr;
+  CheckHip(
+      hipMalloc(&greedy_scratch_dev, greedy_scratch.size() * sizeof(float)),
+      "greedy scratch");
+
+  auto check_variant = [&](const char* name, const std::vector<std::uint8_t>& w,
+                           const void* input, bool finite_only) {
+    auto* dw = Upload(w);
+    bool ok = true;
+    for (const int n : kWidths) {
+      if (qwen4exp_mmq_q6_K_head_wmma_preq(dw, input, full, rows, n, cols,
+                                           nullptr))
+        throw std::runtime_error("full Q6_K head failed");
+      if (qwen4exp_mmq_q6_K_head_wmma_argmax_preq(dw, input, partials, rows, n,
+                                                  cols, nullptr))
+        throw std::runtime_error("fused Q6_K argmax head failed");
+      const int parts = qwen4exp_mmq_q6_K_head_argmax_parts(rows, n, cols);
+      if (parts <= 0 || qwen4exp_mmq_q6_K_head_argmax_finish_preq(
+                            partials, fused, n, parts, nullptr))
+        throw std::runtime_error("fused Q6_K argmax finish failed");
+      q::Argmax(full, scratch, ref_ids, n, rows, nullptr);
+      if (finite_only) {
+        gufo::hip::LaunchBatchedGPUArgmax(
+            full, greedy_ids, n, rows,
+            {greedy_scratch_dev, greedy_scratch.size()}, nullptr);
+        q::GatherArgmaxCandidates(full, greedy_ids, greedy_out, n, rows,
+                                  nullptr);
+      }
+      const auto host_full = Download(full, std::size_t{n} * rows);
+      const auto host_fused = Download(fused, n);
+      const auto ids = Download(ref_ids, n);
+      std::vector<q::ArgmaxCandidate> gpu_out;
+      if (finite_only)
+        gpu_out = Download(greedy_out, n);
+      for (int t = 0; t < n; ++t) {
+        const float* row = host_full.data() + std::size_t{t} * rows;
+        const std::int32_t id = ids[t];
+        const float expected = row[id];
+        if (host_fused[t].index != id ||
+            std::memcmp(&host_fused[t].value, &expected, sizeof(float)) != 0) {
+          std::cerr << name << " n=" << n << " t=" << t << " fused {"
+                    << host_fused[t].value << ',' << host_fused[t].index
+                    << "} ref {" << expected << ',' << id << "}\n";
+          ok = false;
+          break;
+        }
+        if (finite_only &&
+            (gpu_out[t].index != id ||
+             std::memcmp(&gpu_out[t].value, &expected, sizeof(float)) != 0)) {
+          std::cerr << name << " n=" << n << " t=" << t
+                    << " greedy path differs from Argmax\n";
+          ok = false;
+          break;
+        }
+      }
+      if (ok && n == 1) {
+        const auto hp = Download(partials, parts);
+        const int block_rows = (cols == 2048 && n <= 2) ? 32 / n : 32;
+        for (int b = 0; b < parts; ++b) {
+          const int lo = b * block_rows;
+          const int hi = std::min(rows, lo + block_rows);
+          HeadCandidate expect{-INFINITY,
+                               std::numeric_limits<std::int32_t>::max()};
+          for (int i = lo; i < hi; ++i) {
+            const float v = host_full[i];
+            if (std::isnan(v))
+              continue;
+            if (v > expect.value || (v == expect.value && i < expect.index))
+              expect = {v, i};
+          }
+          if (b == 0 && std::isnan(host_full[0]))
+            expect = {host_full[0], 0};
+          if (hp[b].index != expect.index ||
+              std::memcmp(&hp[b].value, &expect.value, sizeof(float)) != 0) {
+            std::cerr << name << " partial b=" << b << " differs\n";
+            ok = false;
+            break;
+          }
+        }
+      }
+      if (!ok)
+        break;
+    }
+    CheckHip(hipFree(dw), "free weights");
+    return ok;
+  };
+
+  bool ok = check_variant("random", base, dq, /*finite_only=*/true);
+  {
+    // A tie across the 32-row partial boundary keeps the lower id.
+    auto tie = base;
+    set_row_d(tie, 31, 0x5C00);  // half 256 -> +overflowing logit? stays finite
+    for (int b = 0; b < cols / 256; ++b)
+      std::memcpy(
+          tie.data() + (std::size_t{32} * (cols / 256) + b) * kBlockBytes,
+          tie.data() + (std::size_t{31} * (cols / 256) + b) * kBlockBytes,
+          kBlockBytes);
+    ok = check_variant("tie", tie, dq, true) && ok;
+  }
+  {
+    auto row0_nan = base;
+    set_row_d(row0_nan, 0, 0x7E00);
+    ok = check_variant("row0-nan", row0_nan, dq, false) && ok;
+  }
+  {
+    auto row5_nan = base;
+    set_row_d(row5_nan, 5, 0x7E00);
+    ok = check_variant("row5-nan", row5_nan, dq, true) && ok;
+  }
+  {
+    // A NaN activation scale makes every logit of token 31 NaN; Argmax
+    // returns 0 and the fused finish must agree.
+    void* dq_nan = nullptr;
+    const std::size_t bytes = qwen4exp_mmq_q8_1_bytes(tokens, cols);
+    CheckHip(hipMalloc(&dq_nan, bytes), "hipMalloc nan q8");
+    CheckHip(hipMemcpy(dq_nan, dq, bytes, hipMemcpyDeviceToDevice),
+             "copy nan q8");
+    std::vector<std::uint8_t> host_q8(bytes);
+    CheckHip(hipMemcpy(host_q8.data(), dq_nan, bytes, hipMemcpyDeviceToHost),
+             "download nan q8");
+    const std::size_t row_bytes = qwen4exp_mmq_q8_1_bytes(1, cols);
+    const std::uint16_t nan_bits = 0x7E00;
+    std::memcpy(host_q8.data() + std::size_t{tokens - 1} * row_bytes, &nan_bits,
+                sizeof(nan_bits));
+    CheckHip(hipMemcpy(dq_nan, host_q8.data(), bytes, hipMemcpyHostToDevice),
+             "upload nan q8");
+    ok = check_variant("all-nan-token", base, dq_nan, false) && ok;
+    CheckHip(hipFree(dq_nan), "free nan q8");
+  }
+  if (!ok)
+    throw std::runtime_error("fused Q6_K head argmax differs");
+  std::cout << "fused Q6_K head argmax: widths 1..32 match full logits + "
+               "Argmax and GreedyMtpPredictions (ties/NaN)\n";
+  for (void* ptr :
+       {static_cast<void*>(dx), dq, static_cast<void*>(full),
+        static_cast<void*>(partials), static_cast<void*>(fused),
+        static_cast<void*>(scratch), static_cast<void*>(ref_ids),
+        static_cast<void*>(greedy_ids), static_cast<void*>(greedy_out),
+        static_cast<void*>(greedy_scratch_dev)})
+    (void)hipFree(ptr);
+}
+
 /// Routing over `experts` with host-built tile maps for one token range.
 struct Routing {
   std::vector<std::int32_t> ids;
@@ -1809,6 +2025,7 @@ int main() {
     CheckGatedDecodeShape();
     CheckQ6KHeadWidths();
     CheckQ6KHeadWmma();
+    CheckQ6KHeadArgmax();
     CheckGatedWideShape();
     bool routes = true;
     for (const auto gate : {q::WeightType::kQ4_K, q::WeightType::kQ5_K})

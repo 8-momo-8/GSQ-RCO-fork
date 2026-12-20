@@ -2463,7 +2463,9 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     std::size_t stable, bool stop_at_eos, bool persist,
     std::size_t state_tokens, mem::StateReservation* reservation,
     const RestoreRunner& run_copies, std::uint64_t waited_checkpoint,
-    std::shared_ptr<void>* pinned_slot, bool capture, RequestLora lora) {
+    std::shared_ptr<void>* pinned_slot, std::optional<bool> capture,
+    RequestLora lora) {
+  const bool capture_enabled = capture.value_or(reuse);
   if (cancelled && cancelled())
     return {};
   auto* const pin = pinned_slot && *pinned_slot
@@ -2510,7 +2512,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
               found.selected->live->slot.value - 1 == pin->slot)
             live = *found.selected->live;
         }
-      } else if (capture && found.selected && found.selected->live) {
+      } else if (capture_enabled && found.selected && found.selected->live) {
         // A read-only lease keeps no frontier when it ends, so continuing
         // an idle one in place would discard that session's live state.
         const auto location = *found.selected->live;
@@ -2604,7 +2606,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         }
         // A read-only lease that takes the frontier it matches cold would
         // discard it anyway: continue it in place instead of recomputing.
-        if (!capture && entry && found.selected && found.selected->live &&
+        if (!capture_enabled && entry && found.selected &&
+            found.selected->live &&
             entry ==
                 impl_->entries.at(found.selected->live->slot.value - 1).get())
           live = *found.selected->live;
@@ -2670,7 +2673,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         impl_.get(), entry, std::move(slot), prompt, input, adapted, stable));
     auto& request = *lease->impl_;
     request.persist = persist;
-    request.capture = capture;
+    request.capture = capture_enabled;
     // Claim the request's tokens before a restore or prefill writes them.
     // An older frontier's need falls to them; its pages past them stay
     // charged until reclaimed.
@@ -4218,7 +4221,8 @@ std::size_t ComponentTextCache::ReclaimableStateBytes() const {
 std::optional<ComponentTextCache::StateClaim> ComponentTextCache::ReserveState(
     std::size_t bytes, std::span<const ContinuationToken> prompt,
     const TextPromptContext* context, std::chrono::milliseconds write_wait,
-    bool reuse, std::size_t stable, bool capture) {
+    bool reuse, std::size_t stable, std::optional<bool> capture) {
+  const bool capture_enabled = capture.value_or(reuse);
   StateClaim claim{.reservation = mem::StateReservation(bytes)};
   if (claim.reservation.ok())
     return claim;
@@ -4261,7 +4265,7 @@ std::optional<ComponentTextCache::StateClaim> ComponentTextCache::ReserveState(
   // otherwise continue the frontier as a capturing request would. A race
   // after this estimate (a session committing, another reservation) can
   // still leave the reclaim short after it freed idle frontiers.
-  if (!capture && claim.pinned_slot) {
+  if (!capture_enabled && claim.pinned_slot) {
     const auto& ledger = mem::StateLedger::Process();
     mem::StateReservation beside(bytes);
     std::size_t ready = 0;

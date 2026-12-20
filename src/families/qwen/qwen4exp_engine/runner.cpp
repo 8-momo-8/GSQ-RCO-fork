@@ -1310,11 +1310,14 @@ std::shared_ptr<ext::TextModelRunner> CreateGgufRunner(
   }
   const std::uint32_t qwen4exp_native_context =
       reader->GetMetadataUint32("qwen4exp.context_length").value_or(0);
-  const std::string gguf_mtp_path = traits.ResolveMtpPath(
-      *reader, options.model_path,
-      options.speculative.backend == ext::TextSpeculativeBackend::kAuto
-          ? std::string{}
-          : options.speculative.draft_model_path);
+  const auto speculative_backend = options.speculative.backend;
+  const std::string gguf_mtp_path =
+      UsesMtpBackend(speculative_backend)
+          ? traits.ResolveMtpPath(
+                *reader, options.model_path,
+                RequestedGgufMtpPath(speculative_backend,
+                                     options.speculative.draft_model_path))
+          : std::string{};
   const auto gguf_fingerprints = [&](const Model&, bool use_mtp,
                                      Fingerprints* ids,
                                      std::string* fingerprint_error) {

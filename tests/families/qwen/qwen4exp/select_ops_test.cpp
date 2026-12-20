@@ -444,6 +444,8 @@ int main() {
          ok;
     ok = Run(129, 131069, 0, true, 0, true) && ok;  // deep, partial word
     ok = Run(1, 9001, 0x0BADF00DU) && ok;           // decode
+    ok = Run(40, 2000, 0xDEADBEEFU) && ok;          // prompt within budget
+    ok = Run(40, 2016, 0xDEADBEF0U) && ok;          // first tile within
     ok = Run(40, 2040, 0xDEADBEEFU) && ok;          // straddles the budget
     ok = Run(3, 6000, 0x5EED5EEDU, true) && ok;     // all scores tie at zero
     // A threshold tie group that fits exactly, then one that needs the

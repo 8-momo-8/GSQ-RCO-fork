@@ -578,7 +578,9 @@ __global__ void __launch_bounds__(256)
 }
 // The kk-th largest key (1-based) among the keys key(i), i < count, MSB first
 // in four 8-bit passes over a 256-bin LDS histogram (1024 threads); *above
-// gets the number of keys larger than it.
+// gets the number of keys larger than it. Keys up to eight per thread stay
+// in registers across the passes.
+constexpr int kTkMaxGroups = 256, kTkThreads = 1024, kTkEqList = 1024;
 template<class K>
 __device__ uint32_t radix_kth(K key, int count, int kk, unsigned* hist,
                               int* above) {
@@ -586,49 +588,102 @@ __device__ uint32_t radix_kth(K key, int count, int kk, unsigned* hist,
   __shared__ int s_kk;
   uint32_t prefix = 0, mask = 0;
   int left = kk;
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    if (threadIdx.x < 256)
-      hist[threadIdx.x] = 0;
-    __syncthreads();
-    for (int i = threadIdx.x; i < count; i += blockDim.x) {
-      const uint32_t x = key(i);
-      if ((x & mask) == prefix)
-        atomicAdd(&hist[(x >> shift) & 255], 1u);
+  const int t = threadIdx.x;
+  if (count <= kTkThreads * 8) {
+    uint32_t k8[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int i = t + j * kTkThreads;
+      k8[j] = i < count ? key(i) : 0u;
     }
-    __syncthreads();
-    if (threadIdx.x < 32) {  // wave 0: bins 8l..8l+7, from the top
-      const int l = threadIdx.x;
-      unsigned v[8], sum = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      if (t < 256)
+        hist[t] = 0;
+      __syncthreads();
 #pragma unroll
-      for (int b = 0; b < 8; ++b) {
-        v[b] = hist[255 - (8 * l + b)];
-        sum += v[b];
+      for (int j = 0; j < 8; ++j) {
+        const int i = t + j * kTkThreads;
+        if (i < count && ((k8[j] & mask) == prefix))
+          atomicAdd(&hist[(k8[j] >> shift) & 255], 1u);
       }
-      unsigned inc = sum;  // inclusive scan of the lanes' sums
+      __syncthreads();
+      if (t < 32) {  // wave 0: bins 8l..8l+7, from the top
+        const int l = t;
+        unsigned v[8], sum = 0;
 #pragma unroll
-      for (int o = 1; o < 32; o <<= 1) {
-        const unsigned t = __shfl_up(inc, o, 32);
-        if (l >= o)
-          inc += t;
-      }
-      const unsigned before = inc - sum;
-      if (before < (unsigned)left && inc >= (unsigned)left) {
-        unsigned run = before;
         for (int b = 0; b < 8; ++b) {
-          if (run + v[b] >= (unsigned)left) {
-            s_prefix = prefix | ((uint32_t)(255 - (8 * l + b)) << shift);
-            s_kk = left - (int)run;
-            break;
+          v[b] = hist[255 - (8 * l + b)];
+          sum += v[b];
+        }
+        unsigned inc = sum;  // inclusive scan of the lanes' sums
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+          const unsigned tt = __shfl_up(inc, o, 32);
+          if (l >= o)
+            inc += tt;
+        }
+        const unsigned before = inc - sum;
+        if (before < (unsigned)left && inc >= (unsigned)left) {
+          unsigned run = before;
+          for (int b = 0; b < 8; ++b) {
+            if (run + v[b] >= (unsigned)left) {
+              s_prefix = prefix | ((uint32_t)(255 - (8 * l + b)) << shift);
+              s_kk = left - (int)run;
+              break;
+            }
+            run += v[b];
           }
-          run += v[b];
         }
       }
+      __syncthreads();
+      prefix = s_prefix;
+      left = s_kk;
+      mask |= 255u << shift;
     }
-    __syncthreads();
-    prefix = s_prefix;
-    left = s_kk;
-    mask |= 255u << shift;
-    __syncthreads();
+  } else {
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      if (t < 256)
+        hist[t] = 0;
+      __syncthreads();
+      for (int i = t; i < count; i += blockDim.x) {
+        const uint32_t x = key(i);
+        if ((x & mask) == prefix)
+          atomicAdd(&hist[(x >> shift) & 255], 1u);
+      }
+      __syncthreads();
+      if (t < 32) {
+        const int l = t;
+        unsigned v[8], sum = 0;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+          v[b] = hist[255 - (8 * l + b)];
+          sum += v[b];
+        }
+        unsigned inc = sum;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+          const unsigned tt = __shfl_up(inc, o, 32);
+          if (l >= o)
+            inc += tt;
+        }
+        const unsigned before = inc - sum;
+        if (before < (unsigned)left && inc >= (unsigned)left) {
+          unsigned run = before;
+          for (int b = 0; b < 8; ++b) {
+            if (run + v[b] >= (unsigned)left) {
+              s_prefix = prefix | ((uint32_t)(255 - (8 * l + b)) << shift);
+              s_kk = left - (int)run;
+              break;
+            }
+            run += v[b];
+          }
+        }
+      }
+      __syncthreads();
+      prefix = s_prefix;
+      left = s_kk;
+      mask |= 255u << shift;
+    }
   }
   *above = kk - left;
   return prefix;
@@ -639,7 +694,6 @@ __device__ uint32_t radix_kth(K key, int count, int kk, unsigned* hist,
 // those equal to T (enough for the lowest ids among ties). Their values go
 // to LDS; the KOUT-th largest of them V; the values above V and the lowest
 // ids equal to V, ordered.
-constexpr int kTkMaxGroups = 256, kTkThreads = 1024, kTkEqList = 1024;
 template<int KOUT>
 __global__ void __launch_bounds__(kTkThreads)
     k_tk_select(const float* __restrict__ x, int ld, int n, int ng,
@@ -654,16 +708,25 @@ __global__ void __launch_bounds__(kTkThreads)
   __shared__ int sel_i[KOUT];
   const int row = blockIdx.x, t = threadIdx.x, l = t % 32, w = t / 32;
   const uint32_t* g = gk + (size_t)row * ng;
+  const bool g_shared = ng <= kTkMaxGroups * 32;
+  if (g_shared) {
+    for (int i = t; i < ng; i += kTkThreads)
+      ck[i] = g[i];
+    __syncthreads();
+  }
   int gt_groups;
   const uint32_t T =
-      radix_kth([&](int i) { return g[i]; }, ng, KOUT, hist, &gt_groups);
+      g_shared ? radix_kth([&](int i) { return ck[i]; }, ng, KOUT, hist,
+                            &gt_groups)
+               : radix_kth([&](int i) { return g[i]; }, ng, KOUT, hist,
+                            &gt_groups);
   // ordered compaction of the groups (> T first, then == T), thread t owning
   // a contiguous run of groups
   const int per = (ng + kTkThreads - 1) / kTkThreads;
   const int g0 = t * per, g1 = min(ng, g0 + per);
   int ngt = 0, neq = 0;
   for (int i = g0; i < g1; ++i) {
-    const uint32_t k = g[i];
+    const uint32_t k = g_shared ? ck[i] : g[i];
     ngt += k > T;
     neq += k == T;
   }
@@ -692,7 +755,7 @@ __global__ void __launch_bounds__(kTkThreads)
   {
     int ogt = bgt + pgt - ngt, oeq = tgt + beq + peq - neq;
     for (int i = g0; i < g1; ++i) {
-      const uint32_t k = g[i];
+      const uint32_t k = g_shared ? ck[i] : g[i];
       if (k > T)
         glist[ogt++] = i;
       else if (k == T && oeq < kTkMaxGroups)
@@ -767,14 +830,20 @@ __global__ void __launch_bounds__(kTkThreads)
       }
   }
   __syncthreads();
-  if (t < KOUT) {  // rank sort: larger first, then lower id
-    const uint32_t k = sel_k[t];
-    const int id = sel_i[t];
+  if (t < KOUT * 8) {  // rank sort: larger first, then lower id
+    const int i = t >> 3, sub = t & 7;
+    const uint32_t k = sel_k[i];
+    const int id = sel_i[i];
     int r = 0;
-    for (int j = 0; j < KOUT; ++j)
+    for (int j = sub; j < KOUT; j += 8)
       r += sel_k[j] > k || (sel_k[j] == k && sel_i[j] < id);
-    vals[(size_t)row * KOUT + r] = kfloat(k);
-    ids[(size_t)row * KOUT + r] = id;
+#pragma unroll
+    for (int o = 1; o < 8; o <<= 1)
+      r += __shfl_xor(r, o, 32);
+    if (sub == 0) {
+      vals[(size_t)row * KOUT + r] = kfloat(k);
+      ids[(size_t)row * KOUT + r] = id;
+    }
   }
 }
 

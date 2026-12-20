@@ -232,12 +232,10 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // the banks' own reads, and its hash history is not the banks' history.
   // Lazy NPU open on the first qualifying prefill chunk: opening the
   // device at load depresses later GPU decode clocks in-process.
-  // IQ-expert (GSQ-RCO) builds gate NPU compute to n >= 8192 (see
-  // PlanNpuWhole / CanForwardPair): do not open or stage the NPU for a
-  // shorter prompt that will stay on the GPU path.
-  const std::uint32_t npu_min_rows = model_->HasIqExperts() ? 8192u : 4096u;
-  if (mode == ForwardMode::kPrefill && !speculative && n >= npu_min_rows &&
-      model_->EnsureNpuStaged()) {
+  // NPU compute starts at n >= 8192 (see PlanNpuWhole / CanForwardPair): do
+  // not open or stage the NPU for a shorter prompt that stays on the GPU.
+  if (mode == ForwardMode::kPrefill && !speculative &&
+      n >= kNpuWholeMinRows && model_->EnsureNpuStaged()) {
     (void)EnsureNpuBuffers();
   }
   bool paired = false;
@@ -264,6 +262,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
         executor->defer_residual_ = false;
         executor->res_deferred_ = false;
         executor->moe_pending_ = false;
+        executor->moe_vec_pending_ = false;
         executor->DropReadyQ8();
       }
     }
@@ -520,7 +519,7 @@ bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
   }
   // Mixed-quant (GSQ-RCO) parts stage exact F16/F32 rows; same bf8 tiles.
   const std::uint32_t group_tokens = npu->tokens();
-  if (n_tokens < 8192 || n_tokens > options_.max_batch) {
+  if (n_tokens < kNpuWholeMinRows || n_tokens > options_.max_batch) {
     return false;
   }
   if (session.owner_ != this ||
@@ -1717,6 +1716,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.
+    // MTP tail-catch-up at the end of Forward() reads every row's last-layer
+    // residual (hidden_source over tokens.subspan(1)), so its sessions keep
+    // the full attention row set.
     const bool last_attention = prefill_phase && !session.mtp_enabled_ &&
                                 il + 1 == c.num_layers && n_logits == 1 &&
                                 bank_checkpoints.empty();
@@ -1754,8 +1756,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     const float* next_inject =
         next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
     // Cache updates precede the FFN. Without MTP, only requested head rows
-    // and each checkpoint's frontier row consume the final layer's residual.
-    // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
+    // and each checkpoint's frontier row consume the final layer's residual;
+    // MTP's end-of-pass catch-up consumes all rows, so its sessions keep the
+    // full final-layer FFN. Keep aligned tiles and at least 96 rows to retain
+    // the wide arithmetic.
     const auto needed = std::max(96U, n_logits);
     const auto skipped = prefill_phase && !session.mtp_enabled_ &&
                                  il + 1 == c.num_layers && n > needed
@@ -2022,7 +2026,7 @@ bool Executor::FfnOutput(const DeviceLayer& l, std::uint32_t rows,
                       ((l.shexp_gate.type == GgmlType::kQ8_0 &&
                         l.shexp_up.type == GgmlType::kQ8_0) ||
                        shexp_half) &&
-                      !HasSharedInputLora(l);
+                      !HasSharedInputLora(l) && !FusedMoeF32(l, rows);
   Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
           &l.hc_ffn);
   mix_next_ = &l.router;
@@ -2072,6 +2076,11 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
   const Config& c = config();
   const MixerHeads& heads = model_->trunk_heads();
   if (chain && (session.chain_rows_ != 0 || session.gdn_conv_pending_ != 0)) {
+    const std::uint32_t conv = session.gdn_conv_pending_;
+    const std::size_t conv_elems =
+        conv != 0 ? static_cast<std::size_t>(c.ssm_conv_kernel - 1) *
+                        heads.SsmConvChannels()
+                  : 0;
     GdnChainLayers layers;
     for (const auto& l : session.linear_) {
       if (l.state == nullptr)
@@ -2081,24 +2090,36 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
         return false;
       }
       layers.state[layers.count] = l.state;
-      layers.ring[layers.count++] = l.ring;
+      layers.ring[layers.count] = l.ring;
+      if (conv != 0) {
+        layers.conv[layers.count] = l.conv_state;
+        layers.conv_src[layers.count] = l.conv_snapshots.rows[conv - 1];
+      }
+      ++layers.count;
     }
-    ApplyGdnChains(layers, session.chain_start_, session.chain_rows_,
-                   heads.ssm_k, heads.ssm_v, stream);
+    const bool fused =
+        conv_elems <= UINT32_MAX &&
+        ApplyGdnChains(layers, session.chain_start_, session.chain_rows_,
+                       heads.ssm_k, heads.ssm_v, stream,
+                       static_cast<std::uint32_t>(conv_elems));
+    if (!fused)
+      ApplyGdnChains(layers, session.chain_start_, session.chain_rows_,
+                     heads.ssm_k, heads.ssm_v, stream);
     session.chain_start_ =
         (session.chain_start_ + session.chain_rows_) % kGdnChainSlots;
     session.chain_rows_ = 0;
-    if (const auto conv = std::exchange(session.gdn_conv_pending_, 0)) {
-      const std::size_t conv_elems =
-          static_cast<std::size_t>(c.ssm_conv_kernel - 1) *
-          heads.SsmConvChannels();
-      for (const auto& l : session.linear_) {
-        if (l.state != nullptr &&
-            !Check(hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[conv - 1],
-                                  conv_elems * sizeof(float),
-                                  hipMemcpyDeviceToDevice, stream),
-                   "conv rollback", error_msg))
-          return false;
+    if (conv != 0) {
+      session.gdn_conv_pending_ = 0;
+      if (!fused) {
+        for (const auto& l : session.linear_) {
+          if (l.state != nullptr &&
+              !Check(
+                  hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[conv - 1],
+                                 conv_elems * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream),
+                  "conv rollback", error_msg))
+            return false;
+        }
       }
     }
     if (!Check(hipGetLastError(), "recurrent chain", error_msg) ||

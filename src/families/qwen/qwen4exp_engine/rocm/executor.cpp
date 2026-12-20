@@ -2032,7 +2032,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   layout.control = state.Fixed(sizeof(Session::Control));
   if (options_.text_lora)
     layout.lora_scratch = state.Fixed(hip::kLoraScratchBytes);
-  if (mode == core::SessionMode::kSpeculative) {
+  if (mode == core::SessionMode::kSpeculative && has_mtp()) {
     // Wide copy verification keeps every verified trunk hidden row for the
     // draft catch-up (target_hidden); h is the draft block's own row.
     layout.mtp_target_hidden = state.Fixed(

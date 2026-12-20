@@ -191,8 +191,8 @@ public:
       bool persist = true, std::size_t state_tokens = 0,
       mem::StateReservation* reservation = nullptr,
       const RestoreRunner& run_copies = {}, std::uint64_t waited_checkpoint = 0,
-      std::shared_ptr<void>* pinned_slot = nullptr, bool capture = true,
-      RequestLora lora = {});
+      std::shared_ptr<void>* pinned_slot = nullptr,
+      std::optional<bool> capture = std::nullopt, RequestLora lora = {});
   // Whether sessions share their demand-mapped state (#715).
   [[nodiscard]] bool shared_state() const noexcept;
   // Whether restores copy where decode work cannot hold them up, and so may
@@ -211,7 +211,8 @@ public:
       std::size_t bytes, std::span<const ContinuationToken> prompt,
       const TextPromptContext* context,
       std::chrono::milliseconds write_wait = {}, bool reuse = true,
-      std::size_t stable = static_cast<std::size_t>(-1), bool capture = true);
+      std::size_t stable = static_cast<std::size_t>(-1),
+      std::optional<bool> capture = std::nullopt);
   // Frees state pages of sessions until `bytes` can be charged to the
   // shared budget: first pages mapped past each session's need (no state
   // lost), then the live frontiers of idle sessions, the cheapest to lose

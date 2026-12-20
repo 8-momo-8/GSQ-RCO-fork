@@ -236,9 +236,43 @@ void TestSelectCopyRowsMatchesMainExhaustive() {
   }
 }
 
+void TestGgufMtpPathSelection() {
+  using gufo::ext::TextSpeculativeBackend;
+  const std::string drafter = "/models/qwen4-dflash2.gguf";
+  const std::string mtp = "/models/qwen4-mtp.gguf";
+  // Only explicit MTP asks ResolveMtpPath for a sidecar path.
+  Require(qfn::RequestedGgufMtpPath(TextSpeculativeBackend::kMtp, mtp) == mtp,
+          "explicit MTP lost its sidecar path");
+  Require(qfn::RequestedGgufMtpPath(TextSpeculativeBackend::kMtp, "").empty(),
+          "explicit MTP invented a sidecar path");
+  // Auto resolves the model's embedded MTP block, never the DFlash2 drafter.
+  Require(
+      qfn::RequestedGgufMtpPath(TextSpeculativeBackend::kAuto, drafter).empty(),
+      "auto requested the DFlash2 drafter as MTP path");
+  // An explicit DFlash2 backend must not pass its drafter to MTP resolution.
+  Require(qfn::RequestedGgufMtpPath(TextSpeculativeBackend::kDFlash, drafter)
+              .empty(),
+          "DFlash2 requested its drafter as MTP path");
+  Require(qfn::RequestedGgufMtpPath(TextSpeculativeBackend::kDSpark, drafter)
+              .empty(),
+          "DSpark requested its drafter as MTP path");
+  Require(qfn::RequestedGgufMtpPath(TextSpeculativeBackend::kDisabled, drafter)
+              .empty(),
+          "disabled speculation requested an MTP path");
+  // Only MTP and auto resolve an MTP path at all.
+  Require(qfn::UsesMtpBackend(TextSpeculativeBackend::kMtp) &&
+              qfn::UsesMtpBackend(TextSpeculativeBackend::kAuto),
+          "MTP/auto backend stopped resolving MTP");
+  Require(!qfn::UsesMtpBackend(TextSpeculativeBackend::kDFlash) &&
+              !qfn::UsesMtpBackend(TextSpeculativeBackend::kDSpark) &&
+              !qfn::UsesMtpBackend(TextSpeculativeBackend::kDisabled),
+          "non-MTP backend resolved MTP");
+}
+
 }  // namespace
 
 int main() {
   TestSelectCopyRows();
   TestSelectCopyRowsMatchesMainExhaustive();
+  TestGgufMtpPathSelection();
 }

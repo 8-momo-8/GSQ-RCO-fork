@@ -631,6 +631,39 @@ public:
   /// synchronization.
   [[nodiscard]] bool BatchGreedyPredictions(
       std::span<ArgmaxCandidate> predictions, std::string* error_msg) const;
+  /// A decode batch member's greedy verification rows for
+  /// BatchVerificationSelections. `sampler` is the request sampler before the
+  /// anchor is accepted; `offset` is its first row in the completed batch.
+  struct BatchGreedyRows {
+    std::uint32_t offset;
+    std::uint32_t rows;
+    const sampling::SamplerState* sampler;
+    std::int32_t anchor;
+    std::span<const std::int32_t> drafts;
+  };
+  /// A decode batch member's compact sampled verification rows. When selected,
+  /// `output` receives the packed candidate rows and `offsets` their penalty
+  /// prefix offsets, matching SampledMtpCandidates.
+  struct BatchSampledRows {
+    std::uint32_t offset;
+    std::uint32_t rows;
+    const sampling::SamplerState* sampler;
+    std::int32_t anchor;
+    std::span<const std::int32_t> drafts;
+    std::vector<sampling::LogitCandidate>* output;
+    std::array<std::uint32_t, 8>* offsets;
+  };
+  /// Batches a decode cohort's greedy (penalized or unpenalized) and compact
+  /// sampled verification selections into one stream synchronization. Small
+  /// selection downloads stage through the deferred-row logits buffer; rows
+  /// that cannot take this route leave their `computed` flag clear for the
+  /// single-session path.
+  [[nodiscard]] bool BatchVerificationSelections(
+      std::uint32_t total_rows, std::span<const BatchGreedyRows> greedy,
+      std::span<const BatchSampledRows> sampled,
+      std::span<std::uint8_t> greedy_computed,
+      std::span<std::uint8_t> sampled_computed,
+      std::span<ArgmaxCandidate> predictions, std::string* error_msg) const;
   /// Between BeginDeferredRows and FlushDeferredRows, one-row downloads of
   /// SelectBatchLogits and Rollback's frontier rows go to their own rows of
   /// the pinned logits buffer, and their passes skip the closing
@@ -1115,6 +1148,9 @@ private:
   /// Whether MoeExperts takes the routed F16 WMMA route, whose epilogue the
   /// following combine absorbs (see Moe).
   bool WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const;
+  /// Whether a wide prefill pass takes the F32 routed epilogue fused into the
+  /// following combine (HcCombineMoeF32).
+  bool FusedMoeF32(const DeviceLayer& l, std::uint32_t n_tokens) const;
   /// Runs routed experts after the router and shared expert are ready.
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   std::uint32_t n_tokens, std::string* error_msg) const;

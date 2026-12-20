@@ -116,10 +116,22 @@ struct AttnArgs {
   bool causal = false;  // block row r sees block rows 0..r
 };
 inline constexpr int kAttnSplits = 32;
-/// The split count Attn takes for `nkeys` keys (context rows + 8).
-inline int AttnSplits(int nkeys) {
+/// The split cap for an attention batch of `sessions` sessions: the launch
+/// grid already multiplies by the session count, so fewer splits per session
+/// keep it full while cutting partial-workspace writes and reads. C1/C2 keep
+/// up to 16, C3/C4 8, C5-C8 4 (never below 2).
+inline int AttnSplitCap(int sessions) {
+  int cap = kAttnSplits / 2;
+  for (; sessions > 2 && cap > 2; sessions = (sessions + 1) / 2)
+    cap /= 2;
+  return cap;
+}
+/// The split count Attn takes for `nkeys` keys (context rows + 8) of a batch
+/// of `sessions` sessions.
+inline int AttnSplits(int nkeys, int sessions = 1) {
   const int n = (nkeys + 127) / 128;
-  return n < 2 ? 2 : n > kAttnSplits ? kAttnSplits : n;
+  const int cap = AttnSplitCap(sessions);
+  return n < 2 ? 2 : n > cap ? cap : n;
 }
 /// The block attention of up to kMaxSelect sessions in one launch (each
 /// with its own split workspace).

@@ -137,9 +137,10 @@ bool DefaultStages::LinearAttention(const StageContext& ctx,
 }
 
 bool DefaultStages::MoeDefersEpilogue(const StageContext& ctx) const {
-  return !impl_->executor->KeepsOutputs() &&
-         impl_->executor->WmmaExperts(LayerAccess::Device(ctx.layer),
-                                      ctx.n_tokens);
+  const auto& e = *impl_->executor;
+  return !e.KeepsOutputs() &&
+         (e.WmmaExperts(LayerAccess::Device(ctx.layer), ctx.n_tokens) ||
+          e.FusedMoeF32(LayerAccess::Device(ctx.layer), ctx.n_tokens));
 }
 
 bool DefaultStages::MoeFfn(const StageContext& ctx, const MoeRouting& routing,

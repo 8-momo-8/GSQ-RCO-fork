@@ -555,6 +555,41 @@ void TestCachePersistOption() {
 }
 
 void TestCacheCaptureOption() {
+  for (const bool stream : {false, true}) {
+    {
+      FakeBackend backend;
+      auto response = gufo::server::HandleOpenAiChat(
+          Request(
+              std::string(
+                  R"({"model":"test-model","messages":[{"role":"user","content":"hello"}],"stream":)") +
+              (stream ? "true" : "false") + R"(,"cache_prompt":false})"),
+          backend);
+      Expect(response.status == 200,
+             "cache_prompt=false is accepted with capture omitted");
+      if (response.streaming_body)
+        response.streaming_body([](std::string_view) { return true; });
+      Expect(!backend.last_request.cache_prompt &&
+                 !backend.last_request.cache_capture,
+             "cache_prompt=false implies cache_capture=false");
+    }
+    {
+      FakeBackend backend;
+      auto response = gufo::server::HandleOpenAiChat(
+          Request(
+              std::string(
+                  R"({"model":"test-model","messages":[{"role":"user","content":"hello"}],"stream":)") +
+              (stream ? "true" : "false") +
+              R"(,"cache_prompt":false,"cache_capture":true})"),
+          backend);
+      Expect(response.status == 200,
+             "explicit cache_capture overrides no-cache");
+      if (response.streaming_body)
+        response.streaming_body([](std::string_view) { return true; });
+      Expect(!backend.last_request.cache_prompt &&
+                 backend.last_request.cache_capture,
+             "explicit cache_capture=true survives cache_prompt=false");
+    }
+  }
   for (bool stream : {false, true}) {
     for (const auto value : {"true", "false", "null", "0", "\"false\""}) {
       FakeBackend backend;

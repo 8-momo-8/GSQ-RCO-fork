@@ -998,6 +998,11 @@ struct TextRunnerPool::Request::Impl {
   void CapturePromptSnapshot(bool wait = true) noexcept {
     if (!lease->capturing())
       return;
+    // A single execution slot has no peer work to overlap a capture with, so
+    // it runs on this worker instead of spawning a thread and parking the
+    // request in the scheduler's capture queue.
+    if (!overlap_snapshots)
+      wait = true;
     if (boundary_capture) {
       if (!wait && snapshot_future.wait_for(std::chrono::seconds(0)) !=
                        std::future_status::ready)
@@ -2334,8 +2339,9 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
     std::shared_ptr<const TextPromptContext> context, bool reuse_prompt,
     std::size_t cache_prefix_tokens, bool stop_at_eos, bool persist,
     StateTicket* state, const RestoreCopyRunner& run_copies,
-    std::uint64_t waited_checkpoint, bool capture, RequestLora lora,
-    std::size_t shared_prefix_tokens) {
+    std::uint64_t waited_checkpoint, std::optional<bool> capture,
+    RequestLora lora, std::size_t shared_prefix_tokens) {
+  const bool capture_enabled = capture.value_or(reuse_prompt);
   sampling_config.Validate();
   if (prompt.empty()) {
     throw std::invalid_argument("text runner prompt must not be empty");
@@ -2357,7 +2363,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
         prompt, is_cancelled, context, reuse_prompt, cache_prefix_tokens,
         stop_at_eos, persist, state ? state->tokens : 0,
         state ? &state->reservation : nullptr, run_copies, waited_checkpoint,
-        state ? &state->pinned_slot : nullptr, capture, lora);
+        state ? &state->pinned_slot : nullptr, capture_enabled, lora);
     if (!lease)
       return {};
     Request request(std::make_unique<Request::Impl>(
@@ -2366,7 +2372,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
         shared_prefix_tokens, capacity() > 1));
     request.impl_->lora = std::move(lora);
     request.impl_->cancelled = is_cancelled;
-    if (reuse_prompt && capture) {
+    if (reuse_prompt && capture_enabled) {
       const auto common = impl_->component_cache->CachedPrefixTokens(
           request.prompt(), request.impl_->CacheInputs(), true);
       if (common >=
@@ -2439,7 +2445,7 @@ std::size_t TextRunnerPool::MaxPromptTokens() const {
 std::optional<TextRunnerPool::StateTicket> TextRunnerPool::ReserveState(
     std::size_t tokens, std::span<const TextRunnerToken> prompt,
     const TextPromptContext* context, bool reuse_prompt,
-    std::size_t cache_prefix_tokens, bool capture) {
+    std::size_t cache_prefix_tokens, std::optional<bool> capture) {
   auto& cache = *impl_->component_cache;
   const std::size_t bytes = cache.StateBytesFor(tokens);
   auto claim = cache.ReserveState(bytes, prompt, context,

@@ -354,6 +354,8 @@ def run_request(
     clock: Callable[[], float] = time.perf_counter,
     endpoint_profile: str = "gufo",
     cache_prompt: bool | None = None,
+    cache_capture: bool | None = None,
+    enable_thinking: bool | None = None,
     messages: list[dict[str, str]] | None = None,
     extra_body: dict[str, Any] | None = None,
     raw: bool = False,
@@ -381,8 +383,17 @@ def run_request(
     if cache_prompt is not None:
         # Both Gufo and llama-server honor this request-level cache policy.
         payload["cache_prompt"] = cache_prompt
+    if cache_capture is not None:
+        payload["cache_capture"] = cache_capture
     if extra_body:
         payload.update(extra_body)
+    if enable_thinking is not None and not raw:
+        # Keep chat-template thinking explicit when comparing servers whose
+        # defaults differ, without touching the benchmark sampling controls.
+        kwargs = payload.get("chat_template_kwargs")
+        merged = dict(kwargs) if isinstance(kwargs, dict) else {}
+        merged["enable_thinking"] = bool(enable_thinking)
+        payload["chat_template_kwargs"] = merged
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     request = urllib.request.Request(
         base_url.rstrip("/") + ("/v1/completions" if raw else "/v1/chat/completions"),
@@ -707,6 +718,8 @@ def _run_round(
     run_nonce: str,
     endpoint_profile: str = "gufo",
     cache_prompt: bool | None = None,
+    cache_capture: bool | None = None,
+    enable_thinking: bool | None = None,
 ) -> RoundObservation:
     start_gate = threading.Barrier(concurrency + 1)
 
@@ -729,6 +742,8 @@ def _run_round(
             start_gate=start_gate,
             endpoint_profile=endpoint_profile,
             cache_prompt=cache_prompt,
+            cache_capture=cache_capture,
+            enable_thinking=enable_thinking,
         )
 
     samples = _run_workers(execute, concurrency, start_gate)
@@ -748,6 +763,8 @@ def _run_corpus_round(
     group_index: int,
     endpoint_profile: str = "gufo",
     cache_prompt: bool | None = None,
+    cache_capture: bool | None = None,
+    enable_thinking: bool | None = None,
     pin_slots: bool = False,
 ) -> RoundObservation:
     if len(cases) != concurrency:
@@ -775,6 +792,8 @@ def _run_corpus_round(
             start_gate=start_gate,
             endpoint_profile=endpoint_profile,
             cache_prompt=cache_prompt,
+            cache_capture=cache_capture,
+            enable_thinking=enable_thinking,
             extra_body={"id_slot": index} if pin_slots else None,
         )
 
@@ -1081,6 +1100,8 @@ def run_benchmark(
     prompt_repeat: int = 1,
     endpoint_profile: str = "gufo",
     cache_prompt: bool | None = None,
+    cache_capture: bool | None = None,
+    enable_thinking: bool | None = None,
     notes: list[str] | None = None,
 ) -> dict[str, Any]:
     if not model:
@@ -1111,6 +1132,8 @@ def run_benchmark(
                 run_nonce=run_nonce,
                 endpoint_profile=endpoint_profile,
                 cache_prompt=cache_prompt,
+                cache_capture=cache_capture,
+                enable_thinking=enable_thinking,
             )
         rounds = [
             _run_round(
@@ -1125,6 +1148,8 @@ def run_benchmark(
                 run_nonce=run_nonce,
                 endpoint_profile=endpoint_profile,
                 cache_prompt=cache_prompt,
+                cache_capture=cache_capture,
+                enable_thinking=enable_thinking,
             )
             for repetition in range(repetitions)
         ]
@@ -1164,6 +1189,8 @@ def run_benchmark(
             "concurrency": concurrency_levels,
             "endpointProfile": endpoint_profile,
             "cachePrompt": cache_prompt,
+            "cacheCapture": cache_capture,
+            "enableThinking": enable_thinking,
         },
         "notes": list(notes or []),
         "metricDefinitions": {
@@ -1199,13 +1226,11 @@ def run_benchmark(
     }
 
 
-# Output tokens of an untimed warm-up round.
-WARMUP_MAX_TOKENS = 16
-
-
 def _prepare_round(*, base_url: str, model: str, cases: list[PromptCase], preparation_tokens: int,
                    temperature: float, timeout_seconds: float, concurrency: int, repetition: int,
-                   endpoint_profile: str, pin_slots: bool, group_index: int = 0) -> RoundObservation:
+                   endpoint_profile: str, pin_slots: bool, group_index: int = 0,
+                   cache_capture: bool | None = None,
+                   enable_thinking: bool | None = None) -> RoundObservation:
     """Finish every prompt of a cohort (zero or one output token) before its decode round."""
     prepared = _run_corpus_round(
         base_url=base_url, model=model, cases=cases,
@@ -1213,6 +1238,7 @@ def _prepare_round(*, base_url: str, model: str, cases: list[PromptCase], prepar
         timeout_seconds=timeout_seconds, concurrency=concurrency,
         repetition=repetition, group_index=group_index,
         endpoint_profile=endpoint_profile, cache_prompt=True,
+        cache_capture=cache_capture, enable_thinking=enable_thinking,
         pin_slots=pin_slots,
     )
     if any(sample.completion_tokens != preparation_tokens for sample in prepared.samples):
@@ -1239,6 +1265,8 @@ def run_corpus_benchmark(
     corpus_layout: str = "distinct",
     endpoint_profile: str = "gufo",
     cache_prompt: bool | None = None,
+    cache_capture: bool | None = None,
+    enable_thinking: bool | None = None,
     reference: dict[str, Any] | None = None,
     notes: list[str] | None = None,
     prefill_first: bool = False,
@@ -1292,13 +1320,14 @@ def run_corpus_benchmark(
                     preparation_tokens=preparation_tokens, temperature=temperature,
                     timeout_seconds=timeout_seconds, concurrency=concurrency,
                     repetition=-(warmup + 1), endpoint_profile=endpoint_profile,
-                    pin_slots=pin_slots,
+                    pin_slots=pin_slots, cache_capture=cache_capture,
+                    enable_thinking=enable_thinking,
                 )
             _run_corpus_round(
                 base_url=base_url,
                 model=model,
                 cases=groups[0],
-                max_tokens=min(max_tokens, WARMUP_MAX_TOKENS),
+                max_tokens=max_tokens,
                 temperature=temperature,
                 timeout_seconds=timeout_seconds,
                 concurrency=concurrency,
@@ -1306,6 +1335,8 @@ def run_corpus_benchmark(
                 group_index=0,
                 endpoint_profile=endpoint_profile,
                 cache_prompt=cache_prompt,
+                cache_capture=cache_capture,
+                enable_thinking=enable_thinking,
                 pin_slots=pin_slots,
             )
 
@@ -1324,6 +1355,8 @@ def run_corpus_benchmark(
                         timeout_seconds=timeout_seconds, concurrency=concurrency,
                         repetition=-(repetition + 1), group_index=group_index,
                         endpoint_profile=endpoint_profile, pin_slots=pin_slots,
+                        cache_capture=cache_capture,
+                        enable_thinking=enable_thinking,
                     )
                     preparations.append({
                         "repetition": repetition, "group": group_index,
@@ -1347,6 +1380,8 @@ def run_corpus_benchmark(
                         group_index=group_index,
                         endpoint_profile=endpoint_profile,
                         cache_prompt=cache_prompt,
+                        cache_capture=cache_capture,
+                        enable_thinking=enable_thinking,
                         pin_slots=pin_slots,
                     )
                 )
@@ -1421,7 +1456,7 @@ def run_corpus_benchmark(
                 else "cycle-from-start"
             ),
             "warmupPolicy": "prepared-first-cohort" if prefill_first else "first-cohort",
-            "warmupMaxOutputTokens": min(max_tokens, WARMUP_MAX_TOKENS),
+            "warmupMaxOutputTokens": max_tokens,
             "preparationMaxOutputTokens": preparation_tokens if prefill_first else None,
             "maxOutputTokens": max_tokens,
             "temperature": temperature,
@@ -1430,6 +1465,8 @@ def run_corpus_benchmark(
             "concurrency": concurrency_levels,
             "endpointProfile": endpoint_profile,
             "cachePrompt": cache_prompt,
+            "cacheCapture": cache_capture,
+            "enableThinking": enable_thinking,
             "prefillFirst": prefill_first,
             "pinnedReferenceSlots": pin_slots,
         },
@@ -1713,6 +1750,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable prompt reuse for every request",
     )
     parser.add_argument(
+        "--cache-capture",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Send cache_capture explicitly; default follows the server's "
+            "cache_prompt rule"
+        ),
+    )
+    parser.add_argument(
+        "--enable-thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Send chat_template_kwargs.enable_thinking explicitly; "
+            "--no-enable-thinking disables it"
+        ),
+    )
+    parser.add_argument(
         "--reference-report",
         type=Path,
         help=(
@@ -1772,6 +1827,8 @@ def main(argv: list[str] | None = None) -> int:
             "--reference-report require --suite"
         )
     cache_prompt = False if args.no_cache_prompt else None
+    cache_capture = args.cache_capture
+    enable_thinking = args.enable_thinking
     if args.suite is not None and args.prompt_repeat not in (None, 1):
         raise SystemExit("--prompt-repeat is not used with --suite")
     prompt = args.prompt or DEFAULT_PROMPT
@@ -1801,6 +1858,8 @@ def main(argv: list[str] | None = None) -> int:
             prompt_repeat=prompt_repeat,
             endpoint_profile=args.endpoint_profile,
             cache_prompt=cache_prompt,
+            cache_capture=cache_capture,
+            enable_thinking=enable_thinking,
             notes=args.note,
         )
     else:
@@ -1836,6 +1895,8 @@ def main(argv: list[str] | None = None) -> int:
             corpus_layout=args.corpus_layout,
             endpoint_profile=args.endpoint_profile,
             cache_prompt=cache_prompt,
+            cache_capture=cache_capture,
+            enable_thinking=enable_thinking,
             reference=reference,
             notes=args.note,
         )

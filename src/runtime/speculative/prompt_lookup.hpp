@@ -2,6 +2,7 @@
 #define GUFO_CORE_SPECULATIVE_PROMPT_LOOKUP_HPP_
 
 #include <algorithm>
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -59,6 +60,15 @@ public:
   /// list entry spliced in.
   static constexpr std::size_t kSpliceCandidates = 64;
   static constexpr std::size_t kSpliceMaxField = 64;
+  /// Counter-aware copies: a numeric token run is anchored by at least
+  /// kCounterMinAnchor unchanged context tokens before it and
+  /// kCounterAnchorAfter unchanged template tokens after it. A strict copy
+  /// (low copy trust beside DFlash2) keeps the sampled match gate instead.
+  static constexpr std::size_t kCounterMinAnchor = kKeyTokens;
+  static constexpr std::size_t kCounterAnchorAfter = 2;
+  /// Longer numeric runs are not treated as incrementing identifiers/line
+  /// numbers; parsing them stops before uint64_t overflow concerns.
+  static constexpr std::size_t kCounterMaxDigits = 9;
 
   struct Match {
     std::size_t start{0};   ///< committed index of the first proposal
@@ -235,6 +245,346 @@ public:
   /// committed history has grown beyond a sampled request's source boundary.
   [[nodiscard]] std::size_t IndexedTokens() const { return prev_.size(); }
 
+  /// Counter-aware continuation (greedy extension): finds an earlier
+  /// occurrence of the context before an incrementing decimal run and a
+  /// still earlier occurrence one less, both anchored by unchanged context
+  /// before and kCounterAnchorAfter tokens after the run, and proposes the
+  /// next increment plus the latest source's continuation in `out`. A
+  /// two-digit carry (19 -> 20 -> 21) is formatted through the supplied
+  /// digit-token table; optional leading zeros keep their width. A context
+  /// that already ends in part or all of the next number consumes that
+  /// prefix and keeps only its remainder and the unchanged template, which
+  /// also bridges a short repeated line whose full new number is no longer
+  /// an exact source key. `strict_anchor` keeps the sampled match gate for
+  /// low-trust DFlash2 copies. `out` is cleared when no proposal is made;
+  /// `rewrote` reports whether an emitted token differs from the latest
+  /// source continuation (a template bridge may only copy unchanged tokens).
+  /// The target's exact verification remains authoritative.
+  [[nodiscard]] Match FindCounter(std::span<const TokenId> committed,
+                                  std::span<const TokenId> tail,
+                                  std::size_t minimum, bool strict_anchor,
+                                  const std::array<TokenId, 10>& digits,
+                                  std::size_t limit, std::vector<TokenId>& out,
+                                  bool* rewrote = nullptr) const {
+    out.clear();
+    if (rewrote != nullptr)
+      *rewrote = false;
+    const std::size_t context = committed.size() + tail.size();
+    if (context < kKeyTokens || limit == 0 || minimum > limit)
+      return {};
+    const auto at = [&](std::size_t i) {
+      return i < committed.size() ? committed[i] : tail[i - committed.size()];
+    };
+    const auto digit_of = [&](TokenId t) -> int {
+      for (int d = 0; d < 10; ++d) {
+        if (digits[d] == t)
+          return d;
+      }
+      return -1;
+    };
+    // Trailing digits of the context are a generated prefix of the next
+    // counter value (the anchor can be its first digit, or more).
+    std::size_t consumed = 0;
+    while (consumed < kCounterMaxDigits && consumed < context &&
+           digit_of(at(context - 1 - consumed)) >= 0)
+      ++consumed;
+    if (consumed == kCounterMaxDigits && consumed < context &&
+        digit_of(at(context - 1 - consumed)) >= 0)
+      return {};
+    const std::size_t anchor_end = context - consumed;
+    if (anchor_end < kKeyTokens)
+      return {};
+    const std::size_t available =
+        request_start_ == kNoResume
+            ? context
+            : context - std::min(context, request_start_);
+    if (consumed > available)
+      return {};
+    const std::size_t anchor_available = available - consumed;
+    const std::size_t required =
+        strict_anchor ? kSampledMinMatch : kCounterMinAnchor;
+    if (anchor_available < required)
+      return {};
+    const std::size_t max_anchor = std::min(kMaxMatch, anchor_available);
+    TokenId key_tokens[kKeyTokens];
+    for (std::size_t i = 0; i < kKeyTokens; ++i)
+      key_tokens[i] = at(anchor_end - kKeyTokens + i);
+
+    struct Candidate {
+      std::size_t end{0};     ///< source continuation start
+      std::size_t anchor{0};  ///< unchanged anchor tokens matched
+    };
+    const auto parse_candidate = [&](std::uint32_t end, Candidate& c) {
+      if (end >= committed.size())
+        return false;
+      std::size_t len = kKeyTokens;
+      while (len < max_anchor && end > len &&
+             committed[end - len - 1] == at(anchor_end - len - 1))
+        ++len;
+      if (len < required)
+        return false;
+      c = {.end = end, .anchor = len};
+      return true;
+    };
+    std::array<Candidate, kMaxCandidates> candidates{};
+    std::size_t count = 0;
+    std::uint32_t end = head_.Find(Key(std::span<const TokenId>(key_tokens)));
+    for (std::size_t seen = 0;
+         seen < kMaxCandidates && end != kNone && end < prev_.size(); ++seen) {
+      const std::uint32_t next_end = prev_[end];
+      Candidate candidate;
+      if (count < candidates.size() && parse_candidate(end, candidate))
+        candidates[count++] = candidate;
+      end = next_end;
+    }
+    if (count < 2)
+      return {};
+
+    constexpr std::size_t kMaxFormatted = kCounterMaxDigits + 2;
+    const auto format_value =
+        [&](std::uint64_t value, bool padded, std::size_t width,
+            std::array<TokenId, kMaxFormatted>& tokens) -> std::size_t {
+      if (value == 0) {
+        tokens[0] = digits[0];
+        return 1;
+      }
+      std::array<int, kMaxFormatted> reversed{};
+      std::size_t digits_count = 0;
+      while (value != 0 && digits_count < reversed.size()) {
+        reversed[digits_count++] = static_cast<int>(value % 10);
+        value /= 10;
+      }
+      if (value != 0)
+        return 0;
+      if (padded && digits_count < width) {
+        if (width > reversed.size())
+          return 0;
+        for (std::size_t i = digits_count; i < width; ++i)
+          reversed[i] = 0;
+        digits_count = width;
+      }
+      for (std::size_t i = 0; i < digits_count; ++i)
+        tokens[i] = digits[reversed[digits_count - 1 - i]];
+      return digits_count;
+    };
+    const auto parse_run = [&](std::size_t pos, std::uint64_t& value,
+                               std::size_t& dlen, std::size_t& after,
+                               bool& padded) -> bool {
+      value = 0;
+      dlen = 0;
+      std::size_t at_pos = pos;
+      while (at_pos < committed.size()) {
+        const int digit = digit_of(committed[at_pos]);
+        if (digit < 0)
+          break;
+        if (dlen >= kCounterMaxDigits)
+          return false;
+        value = value * 10 + static_cast<std::uint64_t>(digit);
+        ++dlen;
+        ++at_pos;
+      }
+      if (dlen == 0)
+        return false;
+      after = at_pos;
+      padded = digit_of(committed[pos]) == 0 && dlen > 1;
+      return true;
+    };
+    const auto anchored_after = [&](std::size_t newer_after,
+                                    std::size_t older_after) {
+      if (newer_after + kCounterAnchorAfter > committed.size() ||
+          older_after + kCounterAnchorAfter > committed.size())
+        return false;
+      for (std::size_t k = 0; k < kCounterAnchorAfter; ++k) {
+        if (committed[newer_after + k] != committed[older_after + k])
+          return false;
+      }
+      return true;
+    };
+
+    for (std::size_t i = 0; i < count; ++i) {
+      for (std::size_t j = i + 1; j < count; ++j) {
+        out.clear();
+        std::array<TokenId, kMaxFormatted> next_digits{};
+        std::size_t next_count = 0;
+        std::size_t new_after = 0;
+        std::size_t old_after = 0;
+        std::size_t start = 0;
+        bool changed = false;
+        bool pair = false;
+        if (consumed != 0) {
+          std::uint64_t new_value = 0, old_value = 0;
+          std::size_t new_dlen = 0, old_dlen = 0;
+          bool new_padded = false, old_padded = false;
+          if (!parse_run(candidates[i].end, new_value, new_dlen, new_after,
+                         new_padded) ||
+              !parse_run(candidates[j].end, old_value, old_dlen, old_after,
+                         old_padded) ||
+              old_value == std::numeric_limits<std::uint64_t>::max() ||
+              new_value != old_value + 1 ||
+              !anchored_after(new_after, old_after))
+            continue;
+          next_count =
+              format_value(new_value + 1, new_padded, new_dlen, next_digits);
+          if (next_count == 0 || consumed > next_count)
+            continue;
+          bool matches = true;
+          for (std::size_t k = 0; k < consumed; ++k) {
+            if (at(anchor_end + k) != next_digits[k]) {
+              matches = false;
+              break;
+            }
+          }
+          if (!matches)
+            continue;
+          for (std::size_t k = consumed; k < next_count && out.size() < limit;
+               ++k) {
+            out.push_back(next_digits[k]);
+            if (k >= new_dlen ||
+                committed[candidates[i].end + k] != next_digits[k])
+              changed = true;
+          }
+          start = candidates[i].end + std::min(consumed, new_dlen);
+          pair = true;
+        } else {
+          // The context ends before the incrementing run: the newer and older
+          // occurrences share an unchanged template up to the run (a line end
+          // before the next numbered line, or any anchored literal before the
+          // next identifier).
+          std::size_t new_pos = candidates[i].end;
+          std::size_t old_pos = candidates[j].end;
+          for (std::size_t scan = 0;
+               scan < kMaxMatch && new_pos < committed.size() &&
+               old_pos < committed.size();
+               ++scan) {
+            const bool new_digit = digit_of(committed[new_pos]) >= 0;
+            const bool old_digit = digit_of(committed[old_pos]) >= 0;
+            if (new_digit && old_digit) {
+              std::uint64_t new_value = 0, old_value = 0;
+              std::size_t new_dlen = 0, old_dlen = 0;
+              std::size_t new_run_after = 0, old_run_after = 0;
+              bool new_padded = false, old_padded = false;
+              if (!parse_run(new_pos, new_value, new_dlen, new_run_after,
+                             new_padded) ||
+                  !parse_run(old_pos, old_value, old_dlen, old_run_after,
+                             old_padded))
+                break;
+              if (new_value == old_value && new_dlen == old_dlen) {
+                bool same = true;
+                for (std::size_t k = 0; k < new_dlen; ++k) {
+                  if (committed[new_pos + k] != committed[old_pos + k]) {
+                    same = false;
+                    break;
+                  }
+                }
+                if (!same)
+                  break;
+                new_pos = new_run_after;
+                old_pos = old_run_after;
+                continue;
+              }
+              if (old_value == std::numeric_limits<std::uint64_t>::max() ||
+                  new_value != old_value + 1 ||
+                  !anchored_after(new_run_after, old_run_after))
+                break;
+              next_count = format_value(new_value + 1, new_padded, new_dlen,
+                                        next_digits);
+              if (next_count == 0)
+                break;
+              for (std::size_t p = candidates[i].end;
+                   p < new_pos && out.size() < limit; ++p)
+                out.push_back(committed[p]);
+              for (std::size_t k = 0; k < next_count && out.size() < limit;
+                   ++k) {
+                out.push_back(next_digits[k]);
+                if (k >= new_dlen || committed[new_pos + k] != next_digits[k])
+                  changed = true;
+              }
+              new_after = new_run_after;
+              old_after = old_run_after;
+              start = candidates[i].end;
+              pair = true;
+              break;
+            }
+            if (committed[new_pos] == committed[old_pos]) {
+              ++new_pos;
+              ++old_pos;
+              continue;
+            }
+            break;
+          }
+          if (!pair)
+            continue;
+        }
+        // Continue with the latest occurrence's template; a later incrementing
+        // run is rewritten while both occurrences remain aligned and anchored.
+        // Anything else copies the latest source, as the ordinary lookup
+        // would.
+        std::size_t new_cur = new_after;
+        std::size_t old_cur = old_after;
+        while (out.size() < limit && new_cur < committed.size()) {
+          const bool new_digit = digit_of(committed[new_cur]) >= 0;
+          const bool old_digit =
+              old_cur < committed.size() && digit_of(committed[old_cur]) >= 0;
+          if (new_digit && old_digit) {
+            std::uint64_t new_value = 0, old_value = 0;
+            std::size_t new_dlen = 0, old_dlen = 0;
+            std::size_t new_run_after = 0, old_run_after = 0;
+            bool new_padded = false, old_padded = false;
+            if (parse_run(new_cur, new_value, new_dlen, new_run_after,
+                          new_padded) &&
+                parse_run(old_cur, old_value, old_dlen, old_run_after,
+                          old_padded)) {
+              if (new_value == old_value) {
+                for (std::size_t p = new_cur;
+                     p < new_run_after && out.size() < limit; ++p)
+                  out.push_back(committed[p]);
+                new_cur = new_run_after;
+                old_cur = old_run_after;
+                continue;
+              }
+              if (old_value != std::numeric_limits<std::uint64_t>::max() &&
+                  new_value == old_value + 1 &&
+                  anchored_after(new_run_after, old_run_after)) {
+                std::array<TokenId, kMaxFormatted> run_digits{};
+                const std::size_t run_count = format_value(
+                    new_value + 1, new_padded, new_dlen, run_digits);
+                if (run_count != 0) {
+                  for (std::size_t k = 0; k < run_count && out.size() < limit;
+                       ++k) {
+                    out.push_back(run_digits[k]);
+                    if (k >= new_dlen ||
+                        committed[new_cur + k] != run_digits[k])
+                      changed = true;
+                  }
+                  new_cur = new_run_after;
+                  old_cur = old_run_after;
+                  continue;
+                }
+              }
+            }
+          }
+          if (old_cur < committed.size() &&
+              committed[new_cur] == committed[old_cur]) {
+            out.push_back(committed[new_cur]);
+            ++new_cur;
+            ++old_cur;
+            continue;
+          }
+          while (out.size() < limit && new_cur < committed.size())
+            out.push_back(committed[new_cur++]);
+          break;
+        }
+        if (out.size() < minimum)
+          continue;
+        if (rewrote != nullptr)
+          *rewrote = changed;
+        return {.start = start, .length = candidates[i].anchor};
+      }
+    }
+    out.clear();
+    return {};
+  }
+
   /// Best match for the context `committed` + `tail` among the indexed
   /// committed tokens, or a zero-length match. `tail` holds the uncommitted
   /// chain (anchor and drafts); `committed` must extend the indexed prefix.
@@ -300,8 +650,7 @@ public:
       const bool allowed =
           require_resume
               ? resumes && length >= minimum
-              : length >= minimum ||
-                    (resumes && length >= kResumeMinMatch);
+              : length >= minimum || (resumes && length >= kResumeMinMatch);
       if (end < prev_.size() && length > best.length && allowed &&
           accept_source(end)) {
         best = {end, length};

@@ -382,6 +382,7 @@ const std::vector<Case>& ChatCases() {
        "  vision_id\n"
        "  no cache_prompt\n"
        "  no cache_persist\n"
+       "  no cache_capture\n"
        "  progress\n"
        "  stop a\n"
        "  stop b\n"
@@ -650,6 +651,25 @@ const std::vector<Case>& ChatCases() {
        "accepted model=m max=-\n"
        "  user content=hi\n"
        "  no cache_capture\n"
+       "  sampling\n"
+       "log: model:m"},
+      {"chat: cache_prompt false implies read-only",
+       ChatApi::kChat,
+       {},
+       User(R"("hi")") + R"(,"cache_prompt":false})",
+       "accepted model=m max=-\n"
+       "  user content=hi\n"
+       "  no cache_prompt\n"
+       "  no cache_capture\n"
+       "  sampling\n"
+       "log: model:m"},
+      {"chat: cache_capture true overrides no-cache",
+       ChatApi::kChat,
+       {},
+       User(R"("hi")") + R"(,"cache_prompt":false,"cache_capture":true})",
+       "accepted model=m max=-\n"
+       "  user content=hi\n"
+       "  no cache_prompt\n"
        "  sampling\n"
        "log: model:m"},
       {"chat: cache_capture invalid",

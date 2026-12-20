@@ -2030,27 +2030,36 @@ void Finish(TextRunnerPool::Request& request, std::size_t budget = 64) {
     (void)request.Prefill(budget);
 }
 void PromptReuseCanBeDisabledPerRequest() {
-  auto runner = std::make_shared<Runner>();
-  TextRunnerPool pool(runner, 1);
-  std::vector<TextRunnerToken> prompt{1, 2};
-  {
-    auto initial = pool.Acquire(prompt);
-    Finish(initial);
-    prompt.push_back(Generate(initial));
-    (void)initial.Commit();
+  for (const bool capture : {false, true}) {
+    auto runner = std::make_shared<Runner>();
+    TextRunnerPool pool(runner, 1);
+    std::vector<TextRunnerToken> prompt{1, 2};
+    {
+      auto initial = pool.Acquire(prompt);
+      Finish(initial);
+      prompt.push_back(Generate(initial));
+      (void)initial.Commit();
+    }
+    prompt.push_back(7);
+    auto cold = pool.Acquire(
+        prompt, sampling::SamplingConfig{}, {}, {}, false, 0, true, true,
+        nullptr, {}, 0, capture ? std::optional<bool>(true) : std::nullopt);
+    Expect(!cold.cache_hit() && cold.cached_prompt_tokens() == 0,
+           "cache_prompt=false bypasses live and retained frontiers");
+    Expect(cold.Prefill(8).consumed_tokens == prompt.size(),
+           "disabled reuse processes every prompt token");
+    (void)cold.Commit();
+    prompt.push_back(8);
+    auto retained = pool.Acquire(prompt);
+    if (capture)
+      Expect(
+          retained.cached_prompt_tokens() == prompt.size() - 1,
+          "an explicit cache_capture no-reuse request can populate the cache");
+    else
+      Expect(retained.cached_prompt_tokens() == 3,
+             "cache_prompt=false captures nothing unless overridden");
+    retained.Invalidate();
   }
-  prompt.push_back(7);
-  auto cold = pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, false);
-  Expect(!cold.cache_hit() && cold.cached_prompt_tokens() == 0,
-         "cache_prompt=false bypasses live and retained frontiers");
-  Expect(cold.Prefill(8).consumed_tokens == prompt.size(),
-         "disabled reuse processes every prompt token");
-  (void)cold.Commit();
-  prompt.push_back(8);
-  auto retained = pool.Acquire(prompt);
-  Expect(retained.cached_prompt_tokens() == prompt.size() - 1,
-         "a no-reuse request can populate the cache for later requests");
-  retained.Invalidate();
 }
 void StableChatPrefixSurvivesInterruptedFraming() {
   const TemporaryDirectory temp("gufo-component-stable-test");

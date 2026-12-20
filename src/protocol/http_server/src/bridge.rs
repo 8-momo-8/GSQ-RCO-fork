@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use hyper::body::{Body, Frame, SizeHint};
 use hyper::upgrade::OnUpgrade;
@@ -92,6 +92,8 @@ pub(crate) enum ResponseBody {
         done: bool,
         yielded_chunk: bool,
         pending_abort: bool,
+        coalesce: bool,
+        pending_end: Option<bool>,
     },
 }
 
@@ -128,6 +130,8 @@ impl Body for ResponseBody {
                 done,
                 yielded_chunk,
                 pending_abort,
+                coalesce,
+                pending_end,
                 ..
             } => {
                 if *done {
@@ -137,14 +141,60 @@ impl Body for ResponseBody {
                     *done = true;
                     return Poll::Ready(Some(Err(StreamAbortError)));
                 }
+                if let Some(complete) = pending_end.take() {
+                    if complete {
+                        *done = true;
+                        return Poll::Ready(None);
+                    } else if *yielded_chunk {
+                        *yielded_chunk = false;
+                        *pending_abort = true;
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    } else {
+                        *done = true;
+                        return Poll::Ready(Some(Err(StreamAbortError)));
+                    }
+                }
                 match rx.poll_recv(cx) {
-                    Poll::Ready(Some(StreamItem::Chunk(bytes))) => {
+                    Poll::Ready(Some(StreamItem::Chunk(mut bytes))) => {
                         if let Some(sleep) = heartbeat.as_mut() {
                             sleep.as_mut().reset(Instant::now() + *heartbeat_interval);
                         }
                         if bytes.is_empty() {
                             cx.waker().wake_by_ref();
                             return Poll::Pending;
+                        }
+                        // SSE handlers enqueue complete event frames back to
+                        // back during a burst. Drain what is already queued
+                        // into one transport frame; the byte stream and its
+                        // event framing are unchanged.
+                        if *coalesce {
+                            let mut extra = Vec::new();
+                            let mut total = bytes.len();
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(StreamItem::Chunk(next)) => {
+                                        if next.is_empty() {
+                                            continue;
+                                        }
+                                        total += next.len();
+                                        extra.push(next);
+                                    }
+                                    Ok(StreamItem::End(complete)) => {
+                                        *pending_end = Some(complete);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if !extra.is_empty() {
+                                let mut joined = BytesMut::with_capacity(total);
+                                joined.extend_from_slice(&bytes);
+                                for part in extra {
+                                    joined.extend_from_slice(&part);
+                                }
+                                bytes = joined.freeze();
+                            }
                         }
                         *yielded_chunk = true;
                         Poll::Ready(Some(Ok(Frame::data(bytes))))
@@ -319,6 +369,7 @@ impl GufoHttpResponder {
             force_close: self.force_close || self.is_head,
             chunk_rx: Some(chunk_rx),
             heartbeat_interval,
+            coalesce: is_sse,
             on_heartbeat: Arc::clone(&on_heartbeat),
             cancel: Arc::clone(&self.cancel),
         };
@@ -389,6 +440,7 @@ struct PendingStreamHead {
     force_close: bool,
     chunk_rx: Option<mpsc::Receiver<StreamItem>>,
     heartbeat_interval: Duration,
+    coalesce: bool,
     on_heartbeat: Arc<Mutex<Option<HeartbeatCallback>>>,
     cancel: Arc<GufoHttpCancel>,
 }
@@ -452,6 +504,8 @@ impl GufoHttpStream {
             done: false,
             yielded_chunk: false,
             pending_abort: false,
+            coalesce: head.coalesce,
+            pending_end: None,
         };
         let Ok(response) = builder.body(body) else {
             self.connected = false;

@@ -71,6 +71,21 @@ void mul_mat_q6k_head_wmma_dispatch(const void* weights,
                                     const block_q8_1* input, float* output,
                                     int k, int rows, int tokens,
                                     int input_stride, hipStream_t stream);
+// Fused greedy argmax output mode of the same head projection: each
+// workgroup writes one {float value; int32_t index} partial per token at
+// partials[token * parts + block] instead of full logits; parts is
+// mul_mat_q6k_head_argmax_parts(rows, tokens, k). The finish kernel reduces
+// the partials into the ArgmaxCandidate layout, matching ArgmaxPartialKernel
+// and ArgmaxFinishKernel byte for byte.
+int mul_mat_q6k_head_argmax_parts(int rows, int tokens, int k);
+void mul_mat_q6k_head_wmma_argmax_dispatch(const void* weights,
+                                           const block_q8_1* input,
+                                           void* partials, int k, int rows,
+                                           int tokens, int input_stride,
+                                           hipStream_t stream);
+void mul_mat_q6k_head_argmax_finish_dispatch(const void* partials, void* out,
+                                             int tokens, int parts,
+                                             hipStream_t stream);
 void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
                              const block_q8_1* input, const int32_t* ids, float* output,
                              int k, int rows, int tokens, int experts_used,

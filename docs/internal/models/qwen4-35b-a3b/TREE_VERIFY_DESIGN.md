@@ -56,6 +56,13 @@ Progress since first draft:
 - The adaptive width policy is not the bottleneck: API canonical bench
   (Swift UD-Q4_K_XL, c1) adaptive 81.8 tok/s vs forced width 3 at 83.7,
   width 7 at 69.4 (acceptance 0.60 adaptive vs 0.24 at width 7).
+- Restored TreeBuilder + greedy candidate diagnostic measured on the local
+  Plato v5 Heretic UD-Q4_K_M + dymoo DFlash2 `attn_mix` drafter,
+  `pp2048` 3662 tok/s and `tg128` 79.02 tok/s (56/125 accepted): over 71
+  greedy cycles, expected accepted drafts with an 8-node chain was 88.68
+  versus 117.48 for the best-first tree (**+32.5%** at the same node
+  budget; median per-cycle ratio 1.31). This is model/drafter-specific
+  headroom; tree-aware verification kernels are still required.
 
 ## Tree verification (the acceptance lever)
 

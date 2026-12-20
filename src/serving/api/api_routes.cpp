@@ -733,7 +733,9 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
       return InvalidCompatibilityRequest("'cache_persist' must be a boolean");
     cache_persist = value->as_bool();
   }
-  bool cache_capture = true;
+  // cache_capture defaults to cache_prompt: a no-cache request captures
+  // nothing unless the client explicitly asks to populate the cache.
+  bool cache_capture = cache_prompt;
   if (const auto* value = body.find("cache_capture");
       value != nullptr && !value->is_null()) {
     if (!value->is_bool())
@@ -1133,7 +1135,9 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
       return InvalidCompatibilityRequest("'cache_persist' must be a boolean");
     cache_persist = value->as_bool();
   }
-  bool cache_capture = true;
+  // cache_capture defaults to cache_prompt: a no-cache request captures
+  // nothing unless the client explicitly asks to populate the cache.
+  bool cache_capture = cache_prompt;
   if (const auto* value = body.find("cache_capture");
       value != nullptr && !value->is_null()) {
     if (!value->is_bool())

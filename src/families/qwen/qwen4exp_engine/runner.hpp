@@ -87,6 +87,23 @@ template<typename FitFn>
   return shared_held.value_or(shared_fallback.value_or(8));
 }
 
+/// Whether a speculative backend loads an MTP draft (explicit MTP or auto's
+/// embedded MTP block).
+[[nodiscard]] inline bool UsesMtpBackend(
+    ext::TextSpeculativeBackend backend) noexcept {
+  return backend == ext::TextSpeculativeBackend::kMtp ||
+         backend == ext::TextSpeculativeBackend::kAuto;
+}
+
+/// The MTP sidecar path a GGUF runner requests from
+/// ModelTraits::ResolveMtpPath. Only explicit MTP names one; auto resolves
+/// the model's own MTP block, and DFlash2/DSpark/off request none.
+[[nodiscard]] inline std::string RequestedGgufMtpPath(
+    ext::TextSpeculativeBackend backend, const std::string& draft_model_path) {
+  return backend == ext::TextSpeculativeBackend::kMtp ? draft_model_path
+                                                      : std::string{};
+}
+
 #if defined(ENGINE_ENABLE_HIP)
 /// The serving runner of the model `traits` describes, launching through
 /// `ops` (both outlive the runner), over a GGUF artifact.

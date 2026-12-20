@@ -27,8 +27,27 @@ if (NOT ENGINE_ENABLE_HIP)
   return()
 endif()
 
+add_library(gufo_qwen_dflash2 STATIC EXCLUDE_FROM_ALL
+  dflash2.cpp
+  rocm/dflash2.hip)
+set_source_files_properties(rocm/dflash2.hip
+  TARGET_DIRECTORY gufo_qwen_dflash2
+  PROPERTIES LANGUAGE HIP)
+set_target_properties(gufo_qwen_dflash2 PROPERTIES
+  POSITION_INDEPENDENT_CODE ON)
+target_compile_options(gufo_qwen_dflash2 PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O2>
+  $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-command-line-argument>)
+target_include_directories(gufo_qwen_dflash2 PUBLIC
+  ${PROJECT_SOURCE_DIR})
+target_link_libraries(gufo_qwen_dflash2 PUBLIC
+  gufo_logging
+  gufo_platform
+  gufo_core
+  gufo_qwen_hip_common
+  hip::host)
+
 set(QWEN4EXP_ENGINE_HIP_SOURCES
-  rocm/dflash2.hip
   rocm/draft_head.hip.cpp
   rocm/kernels.hip.cpp
   rocm/kernels_attention.hip.cpp
@@ -41,7 +60,6 @@ set(QWEN4EXP_ENGINE_HIP_SOURCES
   rocm/w8a8_wave64.hip)
 add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   continuation_adapter.cpp
-  dflash2.cpp
   drivers.cpp
   engine.cpp
   engine_batch.cpp
@@ -81,6 +99,7 @@ target_include_directories(gufo_qwen_qwen4exp_engine SYSTEM PUBLIC
 target_include_directories(gufo_qwen_qwen4exp_engine PUBLIC
   ${PROJECT_SOURCE_DIR})
 target_link_libraries(gufo_qwen_qwen4exp_engine PUBLIC
+  gufo_qwen_dflash2
   gufo_logging
   gufo_platform
   gufo_distributed_hip

@@ -2,9 +2,11 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <exception>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
@@ -146,6 +148,7 @@ void Executor::UseScratch(const Scratch& scratch) const {
   half_src_ = nullptr;
   xn_half_ = false;
   moe_pending_ = false;
+  moe_vec_pending_ = false;
 }
 
 bool Executor::AllocateBatch(std::string* error) const {
@@ -2074,6 +2077,293 @@ bool Executor::BatchGreedyPredictions(std::span<ArgmaxCandidate> predictions,
       error);
   const bool completed = Check(hipStreamSynchronize(stream_), error);
   return copied && completed;
+}
+
+bool Executor::BatchVerificationSelections(
+    std::uint32_t total_rows, std::span<const BatchGreedyRows> greedy,
+    std::span<const BatchSampledRows> sampled,
+    std::span<std::uint8_t> greedy_computed,
+    std::span<std::uint8_t> sampled_computed,
+    std::span<ArgmaxCandidate> predictions, std::string* error) const {
+  if (greedy_computed.size() != greedy.size() ||
+      sampled_computed.size() != sampled.size())
+    return Fail(error, "invalid batched verification selection request");
+  std::fill(greedy_computed.begin(), greedy_computed.end(), 0);
+  std::fill(sampled_computed.begin(), sampled_computed.end(), 0);
+  const auto vocab = config().vocab_size;
+  if (!greedy.empty() &&
+      (total_rows == 0 || total_rows > batch_rows_ ||
+       total_rows > kArgmaxParts || predictions.size() < total_rows ||
+       s_.mtp_argmax == nullptr || s_.mtp_ids == nullptr))
+    return Fail(error, "invalid batched greedy verification request");
+  const auto logits_row = [&](std::uint32_t offset) {
+    return batch_logits_ + static_cast<std::size_t>(offset) * vocab;
+  };
+
+  struct GreedyPlan {
+    std::size_t item{0};
+    std::uint32_t offset{0};
+    std::uint32_t rows{0};
+    std::uint32_t base{0};
+    float repeat{1.0F};
+    float frequency{0.0F};
+    float presence{0.0F};
+    GreedyPenaltyRows penalties{};
+  };
+  std::vector<GreedyPlan> greedy_plans;
+  std::vector<sampling::TokenPenalty> greedy_penalties;
+  bool any_unpenalized = false;
+  for (std::size_t i = 0; i < greedy.size(); ++i) {
+    const auto& item = greedy[i];
+    if (item.sampler == nullptr || item.rows == 0 || item.rows > 7 ||
+        item.drafts.size() != item.rows || item.offset > total_rows ||
+        item.rows > total_rows - item.offset)
+      return Fail(error, "invalid batched greedy verification request");
+    if (!item.sampler->config().penalties_enabled()) {
+      any_unpenalized = true;
+      greedy_computed[i] = 1;
+      continue;
+    }
+    try {
+      sampling::SamplerState post = *item.sampler;
+      post.Accept(static_cast<sampling::TokenId>(item.anchor));
+      auto tentative = post.WithoutConstraint();
+      std::vector<sampling::TokenPenalty> penalties;
+      penalties.reserve(item.rows * (post.penalties().size() + item.rows));
+      GreedyPenaltyRows counts{};
+      counts.offsets[0] = 0;
+      for (std::uint32_t row = 0; row < item.rows; ++row) {
+        const auto values = tentative.penalties();
+        penalties.insert(penalties.end(), values.begin(), values.end());
+        counts.offsets[row + 1] = static_cast<std::uint32_t>(penalties.size());
+        if (row + 1 < item.rows)
+          tentative.Accept(static_cast<sampling::TokenId>(item.drafts[row]));
+      }
+      GreedyPlan plan;
+      plan.item = i;
+      plan.offset = item.offset;
+      plan.rows = item.rows;
+      plan.base = static_cast<std::uint32_t>(greedy_penalties.size());
+      const auto& sampling_config = post.config();
+      plan.repeat = sampling_config.repeat_penalty;
+      plan.frequency = sampling_config.frequency_penalty;
+      plan.presence = sampling_config.presence_penalty;
+      plan.penalties = counts;
+      greedy_penalties.insert(greedy_penalties.end(), penalties.begin(),
+                              penalties.end());
+      greedy_plans.push_back(plan);
+      greedy_computed[i] = 1;
+    } catch (const std::exception&) {
+      // FinishDecode reports this member's failure on its own path.
+      greedy_computed[i] = 0;
+    }
+  }
+
+  struct SampledPlan {
+    std::size_t item{0};
+    std::uint32_t offset{0};
+    std::uint32_t rows{0};
+    std::uint32_t count{0};
+    std::size_t stage_offset{0};
+    GreedyPenaltyRows penalties{};
+    std::vector<sampling::TokenPenalty> host_penalties;
+  };
+  std::vector<SampledPlan> sampled_plans;
+  const auto row_capacity =
+      options_.max_speculative > 0 ? options_.max_speculative - 1 : 0;
+  const std::size_t candidate_capacity =
+      std::min<std::size_t>(7, row_capacity) *
+      (kMtpCandidates + kCompactPenaltyLimit);
+  for (std::size_t i = 0; i < sampled.size(); ++i) {
+    const auto& item = sampled[i];
+    if (item.sampler == nullptr || item.output == nullptr ||
+        item.offsets == nullptr || item.rows == 0 || item.rows > 7 ||
+        item.rows >= options_.max_speculative ||
+        item.drafts.size() != item.rows || item.offset > batch_rows_ ||
+        item.rows > batch_rows_ - item.offset || verification_ids_ == nullptr ||
+        verification_scratch_ids_ == nullptr ||
+        verification_candidates_ == nullptr)
+      continue;
+    try {
+      sampling::SamplerState post = *item.sampler;
+      post.Accept(static_cast<sampling::TokenId>(item.anchor));
+      // Constraints keep their per-request mask staging and download path.
+      if (!CanCompactMtpVerification(post) || post.HasConstraint())
+        continue;
+      auto tentative = post.WithoutConstraint();
+      SampledPlan plan;
+      plan.item = i;
+      plan.offset = item.offset;
+      plan.rows = item.rows;
+      plan.penalties.offsets[0] = 0;
+      plan.host_penalties.reserve(item.rows *
+                                  (post.penalties().size() + item.rows));
+      for (std::uint32_t row = 0; row < item.rows; ++row) {
+        const auto values = tentative.penalties();
+        plan.host_penalties.insert(plan.host_penalties.end(), values.begin(),
+                                   values.end());
+        plan.penalties.offsets[row + 1] =
+            static_cast<std::uint32_t>(plan.host_penalties.size());
+        if (row + 1 < item.rows)
+          tentative.Accept(static_cast<sampling::TokenId>(item.drafts[row]));
+      }
+      const auto count =
+          std::size_t{item.rows} * kMtpCandidates + plan.host_penalties.size();
+      if (count > candidate_capacity || count > UINT32_MAX)
+        continue;
+      plan.count = static_cast<std::uint32_t>(count);
+      sampled_plans.push_back(std::move(plan));
+    } catch (const std::exception&) {
+      // FinishDecode reports this member's failure on its own path.
+    }
+  }
+
+  // Small selection downloads reuse the deferred-row logits staging buffer.
+  const std::size_t stage_bytes =
+      static_cast<std::size_t>(options_.max_logit_rows) * vocab * sizeof(float);
+  std::size_t greedy_stage_bytes = 0;
+  bool stage_greedy = false;
+  if (!greedy.empty() && !greedy_plans.empty()) {
+    const std::size_t bytes =
+        static_cast<std::size_t>(total_rows) * sizeof(ArgmaxCandidate);
+    if (bytes <= stage_bytes) {
+      greedy_stage_bytes = bytes;
+      stage_greedy = true;
+    }
+  } else if (!greedy.empty() && any_unpenalized) {
+    const std::size_t bytes =
+        static_cast<std::size_t>(total_rows) * sizeof(ArgmaxCandidate);
+    if (bytes <= stage_bytes) {
+      greedy_stage_bytes = bytes;
+      stage_greedy = true;
+    }
+  }
+  const bool has_greedy_result = any_unpenalized || !greedy_plans.empty();
+  std::vector<SampledPlan> active_sampled;
+  if (greedy_stage_bytes <= stage_bytes) {
+    const std::size_t capacity =
+        (stage_bytes - greedy_stage_bytes) / sizeof(sampling::LogitCandidate);
+    std::size_t used = 0;
+    for (auto& plan : sampled_plans) {
+      if (plan.count <= capacity - used) {
+        plan.stage_offset = used;
+        used += plan.count;
+        active_sampled.push_back(std::move(plan));
+      }
+    }
+  }
+
+  std::size_t penalty_slots = greedy_penalties.size();
+  for (const auto& plan : active_sampled)
+    penalty_slots = std::max(penalty_slots, plan.host_penalties.size());
+  if (penalty_slots > verification_penalty_capacity_) {
+    const auto capacity =
+        std::max(penalty_slots, 2 * verification_penalty_capacity_);
+    sampling::TokenPenalty* allocated = nullptr;
+    if (!Check(hip::AllocateDevice(&allocated,
+                                   capacity * sizeof(sampling::TokenPenalty)),
+               error))
+      return false;
+    (void)hipFree(verification_penalties_);
+    verification_penalties_ = allocated;
+    verification_penalty_capacity_ = capacity;
+  }
+
+  if (!has_greedy_result && active_sampled.empty())
+    return true;
+  bool ok = true;
+  bool launched = false;
+  if (any_unpenalized) {
+    launched = true;
+    gufo::hip::LaunchBatchedGPUArgmax(
+        batch_logits_, s_.mtp_ids, total_rows, vocab,
+        {reinterpret_cast<float*>(s_.mtp_scratch_ids),
+         MtpCandidateWorkspaceSize(vocab)},
+        stream_);
+    GatherArgmaxCandidates(batch_logits_, s_.mtp_ids, s_.mtp_argmax, total_rows,
+                           vocab, stream_);
+  }
+  if (!greedy_plans.empty()) {
+    launched = true;
+    if (!greedy_penalties.empty() &&
+        !Check(hipMemcpyAsync(
+                   verification_penalties_, greedy_penalties.data(),
+                   greedy_penalties.size() * sizeof(sampling::TokenPenalty),
+                   hipMemcpyHostToDevice, stream_),
+               error))
+      ok = false;
+    for (const auto& plan : greedy_plans) {
+      if (!ok)
+        break;
+      GreedyPenaltyRows rows = plan.penalties;
+      rows.penalties = verification_penalties_ != nullptr
+                           ? verification_penalties_ + plan.base
+                           : nullptr;
+      PenalizedArgmax(
+          logits_row(plan.offset), rows, plan.repeat, plan.frequency,
+          plan.presence,
+          reinterpret_cast<PenaltyArgmaxCandidate*>(s_.mtp_scratch_ids),
+          s_.mtp_argmax + plan.offset, plan.rows, vocab, stream_);
+    }
+  }
+  if (has_greedy_result && ok) {
+    launched = true;
+    ArgmaxCandidate* destination =
+        stage_greedy ? reinterpret_cast<ArgmaxCandidate*>(logits_host_)
+                     : predictions.data();
+    if (!Check(hipMemcpyAsync(destination, s_.mtp_argmax,
+                              std::size_t{total_rows} * sizeof(ArgmaxCandidate),
+                              hipMemcpyDeviceToHost, stream_),
+               error))
+      ok = false;
+  }
+  auto* stage = reinterpret_cast<sampling::LogitCandidate*>(
+      reinterpret_cast<std::uint8_t*>(logits_host_) + greedy_stage_bytes);
+  for (const auto& plan : active_sampled) {
+    if (!ok)
+      break;
+    launched = true;
+    if (!plan.host_penalties.empty() &&
+        !Check(hipMemcpyAsync(
+                   verification_penalties_, plan.host_penalties.data(),
+                   plan.host_penalties.size() * sizeof(sampling::TokenPenalty),
+                   hipMemcpyHostToDevice, stream_),
+               error)) {
+      ok = false;
+      break;
+    }
+    GreedyPenaltyRows rows = plan.penalties;
+    rows.penalties = verification_penalties_;
+    VerificationCandidates(logits_row(plan.offset), rows, verification_ids_,
+                           verification_scratch_ids_, verification_candidates_,
+                           plan.rows, vocab, stream_);
+    if (!Check(hipMemcpyAsync(
+                   stage + plan.stage_offset, verification_candidates_,
+                   std::size_t{plan.count} * sizeof(sampling::LogitCandidate),
+                   hipMemcpyDeviceToHost, stream_),
+               error)) {
+      ok = false;
+      break;
+    }
+  }
+  if (!ok) {
+    if (launched)
+      (void)hipStreamSynchronize(stream_);
+    return false;
+  }
+  if (launched && !Check(hipStreamSynchronize(stream_), error))
+    return false;
+  if (has_greedy_result && stage_greedy)
+    std::copy_n(reinterpret_cast<const ArgmaxCandidate*>(logits_host_),
+                total_rows, predictions.begin());
+  for (const auto& plan : active_sampled) {
+    auto& item = sampled[plan.item];
+    item.output->resize(plan.count);
+    std::copy_n(stage + plan.stage_offset, plan.count, item.output->data());
+    std::copy_n(plan.penalties.offsets, 8, item.offsets->begin());
+    sampled_computed[plan.item] = 1;
+  }
+  return true;
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

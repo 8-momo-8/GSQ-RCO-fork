@@ -193,6 +193,7 @@ void LogBackpressure(const std::shared_ptr<ScheduledRequest>& request,
   const std::size_t piece_bytes = QueuedPieceCost(piece);
   std::string_view reason;
   std::size_t buffered = 0;
+  bool notify = false;
   {
     const std::lock_guard<std::mutex> lock(request->output_mutex);
     if (request->buffered_output_bytes > request->max_buffered_output_bytes ||
@@ -209,6 +210,7 @@ void LogBackpressure(const std::shared_ptr<ScheduledRequest>& request,
         request->result.max_buffered_output_bytes =
             std::max(request->result.max_buffered_output_bytes,
                      request->buffered_output_bytes);
+        notify = request->output_pieces.empty();
         request->output_pieces.push_back(std::move(piece));
       } catch (...) {
         request->output_budget->Release(piece_bytes);
@@ -218,7 +220,8 @@ void LogBackpressure(const std::shared_ptr<ScheduledRequest>& request,
     }
   }
   if (reason.empty()) {
-    request->output_condition.notify_one();
+    if (notify)
+      request->output_condition.notify_one();
     return true;
   }
   // Reported after releasing output_mutex: the line names which budget refused
@@ -3154,13 +3157,13 @@ TextGenerationScheduler::Result TextGenerationScheduler::Request::Wait(
   std::exception_ptr callback_failure;
   Result result;
   std::exception_ptr scheduler_failure;
+  std::vector<OutputPiece> pieces;
 
   while (true) {
-    OutputPiece piece;
     std::optional<TextGenerationBackend::PromptProgress> progress;
     bool start = false;
-    bool has_piece = false;
     bool terminal = false;
+    pieces.clear();
     {
       std::unique_lock<std::mutex> lock(impl_->request->output_mutex);
       const auto ready = [&] {
@@ -3185,13 +3188,18 @@ TextGenerationScheduler::Result TextGenerationScheduler::Request::Wait(
       } else if (impl_->request->pending_progress.has_value()) {
         progress = std::exchange(impl_->request->pending_progress, {});
       } else if (!impl_->request->output_pieces.empty()) {
-        has_piece = true;
-        const std::size_t piece_bytes =
-            QueuedPieceCost(impl_->request->output_pieces.front());
-        piece = std::move(impl_->request->output_pieces.front());
-        impl_->request->output_pieces.pop_front();
-        impl_->request->buffered_output_bytes -= piece_bytes;
-        impl_->request->output_budget->Release(piece_bytes);
+        // Drain the whole queued batch under one lock so a fast burst (for
+        // example several speculative tokens ready before the consumer wakes)
+        // does not take the mutex and wake the transport once per piece.
+        pieces.reserve(impl_->request->output_pieces.size());
+        while (!impl_->request->output_pieces.empty()) {
+          const std::size_t piece_bytes =
+              QueuedPieceCost(impl_->request->output_pieces.front());
+          pieces.push_back(std::move(impl_->request->output_pieces.front()));
+          impl_->request->output_pieces.pop_front();
+          impl_->request->buffered_output_bytes -= piece_bytes;
+          impl_->request->output_budget->Release(piece_bytes);
+        }
       } else if (impl_->request->terminal) {
         result = impl_->request->result;
         scheduler_failure = impl_->request->failure;
@@ -3218,18 +3226,22 @@ TextGenerationScheduler::Result TextGenerationScheduler::Request::Wait(
         deliver([&](bool) { return on_start(); }, true);
       continue;
     }
-    if (progress.has_value() && deliver_pieces && on_progress) {
+    if (progress.has_value() && deliver_pieces && on_progress)
       deliver(on_progress, *progress);
-    }
-    if (has_piece && deliver_pieces && on_token) {
-      if (impl_->trace.has_value())
-        impl_->trace->piece_ends.push_back(
-            (impl_->trace->piece_ends.empty()
-                 ? 0
-                 : impl_->trace->piece_ends.back()) +
-            piece.text.size());
-      deliver(on_token, TokenPiece(piece.text, piece.logprobs ? &*piece.logprobs
-                                                              : nullptr));
+    if (deliver_pieces && on_token) {
+      for (auto& piece : pieces) {
+        if (!deliver_pieces)
+          break;
+        if (impl_->trace.has_value())
+          impl_->trace->piece_ends.push_back(
+              (impl_->trace->piece_ends.empty()
+                   ? 0
+                   : impl_->trace->piece_ends.back()) +
+              piece.text.size());
+        deliver(on_token,
+                TokenPiece(piece.text,
+                           piece.logprobs ? &*piece.logprobs : nullptr));
+      }
     }
     if (terminal) {
       break;
@@ -3397,7 +3409,8 @@ TextGenerationScheduler::Request TextGenerationScheduler::Submit(
       RequestLora(std::move(metadata.lora), request->prompt_context.get());
   request->cache_prompt = metadata.cache_prompt;
   request->cache_persist = metadata.cache_persist;
-  request->cache_capture = metadata.cache_capture;
+  request->cache_capture =
+      metadata.cache_capture.value_or(metadata.cache_prompt);
   request->cache_prefix_tokens = metadata.cache_prefix_tokens;
   request->shared_prefix_tokens = metadata.shared_prefix_tokens;
   // A client replays the previous answer as text, and the next prompt's

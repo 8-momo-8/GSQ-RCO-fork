@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
@@ -64,7 +66,7 @@ __device__ __forceinline__ float IqSigmoid(float x) {
 }
 
 /// Activation values per LDS stage, stages per 256-weight block and token
-/// rows per tile.
+/// rows per map entry.
 constexpr int kIqStageK = 64;
 constexpr int kIqStages = 256 / kIqStageK;
 constexpr int kIqSlots = 128;
@@ -503,6 +505,108 @@ struct IqFormat<WeightType::kIQ4_XS> {
   }
 };
 
+/// Per-process copies of the decoded codebooks, built once by
+/// InitIqTablesKernel from the same Fill routines the kernel used to run per
+/// workgroup. Down workgroups copy their format's table into LDS instead of
+/// rebuilding it; the longer K loop of a gate/up pair amortizes Fill and its
+/// smaller source tables stay faster to expand per workgroup.
+using IqTables2Xxs = IqFormat<WeightType::kIQ2_XXS>::Tables;
+using IqTables2Xs = IqFormat<WeightType::kIQ2_XS>::Tables;
+using IqTables2S = IqFormat<WeightType::kIQ2_S>::Tables;
+using IqTables3Xxs = IqFormat<WeightType::kIQ3_XXS>::Tables;
+using IqTables3S = IqFormat<WeightType::kIQ3_S>::Tables;
+using IqTables4Xs = IqFormat<WeightType::kIQ4_XS>::Tables;
+
+__device__ __attribute__((aligned(16))) IqTables2Xxs gIqTables2Xxs;
+__device__ __attribute__((aligned(16))) IqTables2Xs gIqTables2Xs;
+__device__ __attribute__((aligned(16))) IqTables2S gIqTables2S;
+__device__ __attribute__((aligned(16))) IqTables3Xxs gIqTables3Xxs;
+__device__ __attribute__((aligned(16))) IqTables3S gIqTables3S;
+__device__ __attribute__((aligned(16))) IqTables4Xs gIqTables4Xs;
+
+template<WeightType kType>
+struct IqTableSource;
+
+template<>
+struct IqTableSource<WeightType::kIQ2_XXS> {
+  static __device__ __forceinline__ const IqTables2Xxs& Get() {
+    return gIqTables2Xxs;
+  }
+};
+template<>
+struct IqTableSource<WeightType::kIQ2_XS> {
+  static __device__ __forceinline__ const IqTables2Xs& Get() {
+    return gIqTables2Xs;
+  }
+};
+template<>
+struct IqTableSource<WeightType::kIQ2_S> {
+  static __device__ __forceinline__ const IqTables2S& Get() {
+    return gIqTables2S;
+  }
+};
+template<>
+struct IqTableSource<WeightType::kIQ3_XXS> {
+  static __device__ __forceinline__ const IqTables3Xxs& Get() {
+    return gIqTables3Xxs;
+  }
+};
+template<>
+struct IqTableSource<WeightType::kIQ3_S> {
+  static __device__ __forceinline__ const IqTables3S& Get() {
+    return gIqTables3S;
+  }
+};
+template<>
+struct IqTableSource<WeightType::kIQ4_XS> {
+  static __device__ __forceinline__ const IqTables4Xs& Get() {
+    return gIqTables4Xs;
+  }
+};
+
+__global__ void InitIqTablesKernel() {
+  const int tid = static_cast<int>(threadIdx.x);
+  IqFormat<WeightType::kIQ2_XXS>::Fill(gIqTables2Xxs, tid);
+  IqFormat<WeightType::kIQ2_XS>::Fill(gIqTables2Xs, tid);
+  IqFormat<WeightType::kIQ2_S>::Fill(gIqTables2S, tid);
+  IqFormat<WeightType::kIQ3_XXS>::Fill(gIqTables3Xxs, tid);
+  IqFormat<WeightType::kIQ3_S>::Fill(gIqTables3S, tid);
+  IqFormat<WeightType::kIQ4_XS>::Fill(gIqTables4Xs, tid);
+}
+
+/// Copies a whole codebook table into LDS as 16-byte words.
+template<typename Tables>
+__device__ __forceinline__ void CopyIqTables(Tables& dst, const Tables& src,
+                                             int tid) {
+  static_assert(sizeof(Tables) % 16 == 0, "tables are whole 16-byte words");
+  auto* d = reinterpret_cast<uint4*>(&dst);
+  const auto* s = reinterpret_cast<const uint4*>(&src);
+  constexpr int kWords = static_cast<int>(sizeof(Tables) / 16);
+  for (int i = tid; i < kWords; i += 256)
+    d[i] = s[i];
+}
+
+/// Initializes the process's device tables once per device. All formatted
+/// codebooks are small, fixed and identical to the per-block Fill output.
+bool EnsureIqTables(hipStream_t stream) {
+  int device = 0;
+  if (hipGetDevice(&device) != hipSuccess)
+    return false;
+  static std::mutex mutex;
+  static std::vector<bool> ready;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (device < static_cast<int>(ready.size()) && ready[device])
+    return true;
+  if (device >= static_cast<int>(ready.size()))
+    ready.resize(device + 1, false);
+  hipLaunchKernelGGL(InitIqTablesKernel, dim3(1), dim3(256), 0, stream);
+  if (hipGetLastError() != hipSuccess ||
+      hipStreamSynchronize(stream) != hipSuccess)
+    return false;
+  ready[device] = true;
+  return true;
+}
+
 /// Both halves' sub-blocks in every lane: half h holds sub[h] and takes the
 /// other across lanes.
 template<typename Sub>
@@ -530,7 +634,7 @@ __device__ __forceinline__ void ShareIqSub(const Sub& mine, int h,
 // compact rows [pad_bounds[e] + 128 j, +128) of rows_in (the activation row
 // of each, -1 for padding) and rows_out (its output row). A pair writes
 // silu(gate) * up.
-template<WeightType kType, bool kPair>
+template<WeightType kType, bool kPair, int kMaxTiles>
 __launch_bounds__(256) __global__
     void RoutedIqKernel(const std::uint8_t* __restrict__ w0,
                         const std::uint8_t* __restrict__ w1,
@@ -543,27 +647,42 @@ __launch_bounds__(256) __global__
                         std::uint32_t k) {
   using F = IqFormat<kType>;
   using Block = IqBlock<F::kWords>;
-  constexpr int kTiles = kIqSlots / 16;         // 16-token product tiles
-  constexpr int kParts = 256 / kIqSlots;        // threads staging one token
+  static_assert(kMaxTiles > 0 && kMaxTiles <= kIqSlots / 16);
+  static_assert((kIqSlots / 16) % kMaxTiles == 0);
+  constexpr int kBlockSlots = kMaxTiles * 16;
+  constexpr int kTiles = kMaxTiles;             // 16-token product tiles
+  constexpr int kParts = 256 / kBlockSlots;     // threads staging one token
   constexpr int kVec = kIqStageK / kParts / 8;  // 16-byte words per thread
   constexpr bool kSwizzle = !F::kShareActivations;
-  __shared__ typename F::Tables tables;
+  __shared__ __attribute__((aligned(16))) typename F::Tables tables;
   __shared__ __attribute__((
-      aligned(16))) _Float16 act[2][kIqSlots * kIqActPitch<kSwizzle>];
-  __shared__ std::int32_t row_of[kIqSlots];
+      aligned(16))) _Float16 act[2][kBlockSlots * kIqActPitch<kSwizzle>];
+  __shared__ std::int32_t row_of[kBlockSlots];
 
   const std::int32_t tile = tiles[blockIdx.y];
   const int expert = tile & 0xffff;
-  const int begin = pad_bounds[expert] + (tile >> 16) * kIqSlots;
-  const int bucket = pad_bounds[expert + 1] - begin;
-  const int count = bucket < kIqSlots ? bucket : kIqSlots;
+  const int map_begin = pad_bounds[expert] + (tile >> 16) * kIqSlots;
+  const int bucket = pad_bounds[expert + 1] - map_begin;
+  int begin = map_begin;
+  int count = bucket < kBlockSlots ? bucket : kBlockSlots;
+  if constexpr (kBlockSlots != kIqSlots) {
+    const int part_begin = static_cast<int>(blockIdx.z) * kBlockSlots;
+    if (part_begin >= bucket)
+      return;
+    begin = map_begin + part_begin;
+    const int remaining = bucket - part_begin;
+    count = remaining < kBlockSlots ? remaining : kBlockSlots;
+  }
   const int live = (count + 15) / 16;
   const int tid = static_cast<int>(threadIdx.x);
   const int wave = tid / 32;
   const int lane = tid % 32;
   const int h = lane / 16;
-  F::Fill(tables, tid);
-  if (tid < kIqSlots)
+  if constexpr (kPair)
+    F::Fill(tables, tid);
+  else
+    CopyIqTables(tables, IqTableSource<kType>::Get(), tid);
+  if (tid < kBlockSlots)
     row_of[tid] = tid < count ? rows_out[begin + tid] : -1;
 
   // Half-wave h holds the rows of projection h (gate or up), or the second
@@ -592,8 +711,8 @@ __launch_bounds__(256) __global__
   // stored after them, so one barrier per stage separates the writes from
   // both buffers' reads. Padding tokens keep whatever their rows held: their
   // columns are never stored, and product columns do not mix.
-  const int st = tid % kIqSlots;
-  const int as = kIqStageK / kParts * (tid / kIqSlots);  // first column
+  const int st = tid % kBlockSlots;
+  const int as = kIqStageK / kParts * (tid / kBlockSlots);  // first column
   const std::int32_t in_row = st < count ? rows_in[begin + st] : -1;
   const std::uint16_t* xs =
       in_row >= 0 ? x + static_cast<std::uint64_t>(in_row) * k + as : nullptr;
@@ -748,22 +867,41 @@ __launch_bounds__(256) __global__
   }
 }
 
-template<WeightType kType, bool kPair>
-void LaunchRoutedIq(const void* w0, const void* w1, const __half* x,
+/// `kMaxTiles` caps the live 16-token accumulator tiles in one workgroup,
+/// splitting each 128-slot map entry into kIqSlots / (16 kMaxTiles) workgroups
+/// along grid.z. The map stays 128-slot; every row still accumulates its K
+/// blocks in the same order and with the same 16-token lanes.
+template<WeightType kType, bool kPair, int kMaxTiles>
+bool LaunchRoutedIq(const void* w0, const void* w1, const __half* x,
                     const std::int32_t* tiles, std::uint32_t n_tiles,
                     const std::int32_t* pad_bounds, const std::int32_t* rows_in,
                     const std::int32_t* rows_out, __half* out, std::size_t m,
                     std::size_t k, hipStream_t stream) {
+  if constexpr (!kPair) {
+    if (!EnsureIqTables(stream))
+      return false;
+  }
+  constexpr int kBlockSlots = kMaxTiles * 16;
+  constexpr int kParts = kIqSlots / kBlockSlots;
   const std::size_t rows = kPair ? 128 : 256;
-  const dim3 grid(static_cast<unsigned int>((m + rows - 1) / rows), n_tiles);
+  const dim3 grid(static_cast<unsigned int>((m + rows - 1) / rows), n_tiles,
+                  kParts);
   hipLaunchKernelGGL(
-      (RoutedIqKernel<kType, kPair>), grid, dim3(kThreads), 0, stream,
-      static_cast<const std::uint8_t*>(w0),
+      (RoutedIqKernel<kType, kPair, kMaxTiles>), grid, dim3(kThreads), 0,
+      stream, static_cast<const std::uint8_t*>(w0),
       static_cast<const std::uint8_t*>(w1),
       reinterpret_cast<const std::uint16_t*>(x), tiles, pad_bounds, rows_in,
       rows_out, reinterpret_cast<_Float16*>(out), static_cast<std::uint32_t>(m),
       static_cast<std::uint32_t>(k));
+  return true;
 }
+
+constexpr int kIqPairTiles = kIqSlots / 16;
+/// Down projections use half tiles where the occupancy gain outweighs a split
+/// bucket's second weight pass; the 2-bit formats' cheap decode keeps the full
+/// 8-tile workgroup.
+constexpr int kIqDownTiles = 4;
+constexpr int kIqDownFullTiles = kIqSlots / 16;
 
 /// Whole 256-weight blocks at word-aligned rows, read as 16-byte activation
 /// chunks.
@@ -792,30 +930,25 @@ bool RoutedIqGatedGemm(const void* gate, const void* up, WeightType type,
     return false;
   switch (type) {
     case WeightType::kIQ2_XXS:
-      LaunchRoutedIq<WeightType::kIQ2_XXS, true>(gate, up, x, tiles, n_tiles,
-                                                 pad_bounds, rows_in, rows_out,
-                                                 out, m, k, stream);
-      return true;
+      return LaunchRoutedIq<WeightType::kIQ2_XXS, true, kIqPairTiles>(
+          gate, up, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m, k,
+          stream);
     case WeightType::kIQ2_XS:
-      LaunchRoutedIq<WeightType::kIQ2_XS, true>(gate, up, x, tiles, n_tiles,
-                                                pad_bounds, rows_in, rows_out,
-                                                out, m, k, stream);
-      return true;
+      return LaunchRoutedIq<WeightType::kIQ2_XS, true, kIqPairTiles>(
+          gate, up, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m, k,
+          stream);
     case WeightType::kIQ2_S:
-      LaunchRoutedIq<WeightType::kIQ2_S, true>(gate, up, x, tiles, n_tiles,
-                                               pad_bounds, rows_in, rows_out,
-                                               out, m, k, stream);
-      return true;
+      return LaunchRoutedIq<WeightType::kIQ2_S, true, kIqPairTiles>(
+          gate, up, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m, k,
+          stream);
     case WeightType::kIQ3_XXS:
-      LaunchRoutedIq<WeightType::kIQ3_XXS, true>(gate, up, x, tiles, n_tiles,
-                                                 pad_bounds, rows_in, rows_out,
-                                                 out, m, k, stream);
-      return true;
+      return LaunchRoutedIq<WeightType::kIQ3_XXS, true, kIqPairTiles>(
+          gate, up, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m, k,
+          stream);
     case WeightType::kIQ4_XS:
-      LaunchRoutedIq<WeightType::kIQ4_XS, true>(gate, up, x, tiles, n_tiles,
-                                                pad_bounds, rows_in, rows_out,
-                                                out, m, k, stream);
-      return true;
+      return LaunchRoutedIq<WeightType::kIQ4_XS, true, kIqPairTiles>(
+          gate, up, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m, k,
+          stream);
     default:
       return false;
   }
@@ -830,35 +963,29 @@ bool RoutedIqGemm(const void* w, WeightType type, const __half* x,
     return false;
   switch (type) {
     case WeightType::kIQ2_XXS:
-      LaunchRoutedIq<WeightType::kIQ2_XXS, false>(w, nullptr, x, tiles, n_tiles,
-                                                  pad_bounds, rows_in, rows_out,
-                                                  out, m, k, stream);
-      return true;
+      return LaunchRoutedIq<WeightType::kIQ2_XXS, false, kIqDownFullTiles>(
+          w, nullptr, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m,
+          k, stream);
     case WeightType::kIQ2_XS:
-      LaunchRoutedIq<WeightType::kIQ2_XS, false>(w, nullptr, x, tiles, n_tiles,
-                                                 pad_bounds, rows_in, rows_out,
-                                                 out, m, k, stream);
-      return true;
+      return LaunchRoutedIq<WeightType::kIQ2_XS, false, kIqDownFullTiles>(
+          w, nullptr, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m,
+          k, stream);
     case WeightType::kIQ2_S:
-      LaunchRoutedIq<WeightType::kIQ2_S, false>(w, nullptr, x, tiles, n_tiles,
-                                                pad_bounds, rows_in, rows_out,
-                                                out, m, k, stream);
-      return true;
+      return LaunchRoutedIq<WeightType::kIQ2_S, false, kIqDownTiles>(
+          w, nullptr, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m,
+          k, stream);
     case WeightType::kIQ3_XXS:
-      LaunchRoutedIq<WeightType::kIQ3_XXS, false>(w, nullptr, x, tiles, n_tiles,
-                                                  pad_bounds, rows_in, rows_out,
-                                                  out, m, k, stream);
-      return true;
+      return LaunchRoutedIq<WeightType::kIQ3_XXS, false, kIqDownTiles>(
+          w, nullptr, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m,
+          k, stream);
     case WeightType::kIQ3_S:
-      LaunchRoutedIq<WeightType::kIQ3_S, false>(w, nullptr, x, tiles, n_tiles,
-                                                pad_bounds, rows_in, rows_out,
-                                                out, m, k, stream);
-      return true;
+      return LaunchRoutedIq<WeightType::kIQ3_S, false, kIqDownTiles>(
+          w, nullptr, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m,
+          k, stream);
     case WeightType::kIQ4_XS:
-      LaunchRoutedIq<WeightType::kIQ4_XS, false>(w, nullptr, x, tiles, n_tiles,
-                                                 pad_bounds, rows_in, rows_out,
-                                                 out, m, k, stream);
-      return true;
+      return LaunchRoutedIq<WeightType::kIQ4_XS, false, kIqDownTiles>(
+          w, nullptr, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m,
+          k, stream);
     default:
       return false;
   }

@@ -3775,6 +3775,12 @@ void TestResponseSamplingDefaults() {
   // As in llama-server, null keeps the default.
   body["cache_prompt"] = false;
   ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
+  assert(!server.backend->LastCall().chat.cache_prompt);
+  assert(!server.backend->LastCall().chat.cache_capture);
+  body["cache_capture"] = true;
+  ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
+  assert(server.backend->LastCall().chat.cache_capture);
+  body["cache_capture"] = gufo::json::Value();
   body["cache_prompt"] = gufo::json::Value();
   ExpectStatus(server.Post("/v1/responses", body.dump()), 200);
   assert(server.backend->LastCall().chat.cache_prompt);
@@ -4004,6 +4010,14 @@ void TestRawCompletionCachePrompt() {
     ExpectStatus(
         server.Post(path, R"({"prompt":"hello","cache_prompt":false})"), 200);
     assert(!server.backend->last_cache_prompt);
+    assert(!server.backend->last_cache_capture);
+    ExpectStatus(
+        server.Post(
+            path,
+            R"({"prompt":"hello","cache_prompt":false,"cache_capture":true})"),
+        200);
+    assert(!server.backend->last_cache_prompt &&
+           server.backend->last_cache_capture);
     ExpectStatus(server.Post(path, R"({"prompt":"hello"})"), 200);
     assert(server.backend->last_cache_prompt);
     ExpectStatus(

@@ -17,10 +17,12 @@
 
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/distributed/tp_partition.hpp"
+#include "src/families/qwen/qwen4exp_engine/dflash2_tree.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
@@ -31,6 +33,7 @@
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/runtime/distributed/tp_all_reduce.hpp"
 #include "src/runtime/distributed/tp_communicator.hpp"
+#include "src/runtime/speculative/tree_builder.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -48,10 +51,15 @@ namespace {
 // second set of the row buffers (4.6 GiB), mapped only while they run and
 // freed at the next decode step, so loading costs no more memory than
 // before. Passes beside decoders stay narrow: a decoder would wait for every
-// layer group of a wider pass (1.4 s instead of 0.6 s between tokens). With
-// the tail rows, the widest pass plus the indexer's top-k rows fills a
-// 16,384-row ring.
-constexpr std::uint32_t kWidePrefillChunkTokens = 14208;
+// layer group of a wider pass (1.4 s instead of 0.6 s between tokens).
+// Qwen4 takes 16,384-row wide chunks: with the tail rows, 16K and 32K
+// prompts prefill in exact 16,384-row passes (one and two) without a smaller
+// tail pass (pp16384 +3%, pp32768 +2.5% GPU-only gfx1151; smaller prompts
+// unchanged within run variance). The indexer ring's power-of-two capacity
+// grows from 16,384 to 32,768 rows. Flash-Next keeps 14,208 rows, whose
+// widest pass plus the indexer's top-k rows fills a 16,384-row ring.
+constexpr std::uint32_t kWidePrefillChunkTokens = 16384;
+constexpr std::uint32_t kFlashNextWidePrefillChunkTokens = 14208;
 /// Rows an autoregressive session verifies at once: the anchor and the
 /// grammar's forced tokens after it (Session::PrepareDecode). Eight rows
 /// keep the decode-sized graph shapes and the seven rollback rows.
@@ -64,6 +72,54 @@ void AssignError(std::string* error_msg, std::string_view message) {
   if (error_msg != nullptr) {
     *error_msg = message;
   }
+}
+
+/// Single-token decimal digits of the loaded tokenizer, cached per thread for
+/// the counter-aware greedy copy extension. Invalid for tokenizers that do
+/// not split decimal digits into ten single tokens; the extension then stays
+/// inactive and ordinary lookup is unchanged.
+struct DigitTokens {
+  std::array<std::int32_t, 10> id{};
+  bool valid{false};
+};
+
+DigitTokens ModelDigitTokens(const Model& model) {
+  struct Cache {
+    const tokenization::QwenTokenizer* tokenizer{nullptr};
+    std::size_t vocab{0};
+    std::array<std::int32_t, 10> id{};
+    bool valid{false};
+  };
+  static thread_local Cache cache;
+  const auto& tokenizer = model.tokenizer();
+  const std::size_t vocab = tokenizer.GetVocabSize();
+  if (cache.tokenizer != &tokenizer || cache.vocab != vocab) {
+    cache.tokenizer = &tokenizer;
+    cache.vocab = vocab;
+    cache.valid = true;
+    for (int d = 0; d < 10; ++d) {
+      const char ch = static_cast<char>('0' + d);
+      const auto ids = tokenizer.Encode(std::string_view(&ch, 1),
+                                        {.parse_special_tokens = false});
+      if (ids.size() != 1 ||
+          ids[0] > static_cast<std::uint32_t>(
+                       std::numeric_limits<std::int32_t>::max())) {
+        cache.valid = false;
+        cache.id[d] = -1;
+      } else {
+        cache.id[d] = static_cast<std::int32_t>(ids[0]);
+      }
+    }
+    for (int a = 0; a < 10 && cache.valid; ++a) {
+      if (cache.id[a] < 0)
+        cache.valid = false;
+      for (int b = a + 1; b < 10 && cache.valid; ++b) {
+        if (cache.id[a] == cache.id[b])
+          cache.valid = false;
+      }
+    }
+  }
+  return {cache.id, cache.valid};
 }
 
 constexpr std::array<char, 8> kSessionSnapshotMagic{'Q', 'F', 'N', 'S',
@@ -274,7 +330,6 @@ std::shared_ptr<Model> Model::Load(
     const char* value = std::getenv(name);
     return value == nullptr ? fallback : value[0] != '\0' && value[0] != '0';
   };
-  const char* npu_dir = std::getenv("GUFO_NPU_DIR");
   const bool npu_configured = m->device_->WantsNpu();
   const bool whole_npu =
       env_enabled_or_default("GUFO_NPU_WHOLE", npu_configured);
@@ -303,49 +358,52 @@ std::shared_ptr<Model> Model::Load(
         specials.push_back(static_cast<std::int32_t>(id));
     // A vocabulary with more special tokens than table rows drafts over the
     // full head.
-    if (specials.size() < speculative::kDraftVocabExtraRows &&
-        !m->mtp_weights_) {
+    if (specials.size() < speculative::kDraftVocabExtraRows) {
+      m->draft_specials_ = static_cast<std::uint32_t>(specials.size());
       // DFlash2 (Dflash2::Target::prefix): the drafter keeps the tables.
-      m->draft_specials_ = static_cast<std::uint32_t>(specials.size());
-      m->d2_specials_ = std::move(specials);
-      m->d2_subset_ = true;
-    } else if (specials.size() < speculative::kDraftVocabExtraRows) {
-      // MTP: a request's table also takes each draft vocabulary extension
-      // group (ModelTraits::DraftExtension) once the request commits one of
-      // the group's triggers.
-      auto extension = options.traits->DraftExtension(
-          *m->tokenizer_, m->draft_prefix_, m->device_->output().rows);
-      if (extension.groups.size() > speculative::kDraftExtensionGroups) {
-        if (error_msg != nullptr)
-          *error_msg = "too many draft extension groups";
-        return nullptr;
+      // This is independent of whether an MTP block is also loaded (auto).
+      if (dflash) {
+        m->d2_specials_ = specials;
+        m->d2_subset_ = true;
       }
-      const auto vocab = static_cast<std::size_t>(m->device_->output().rows);
-      m->draft_extension_group_.assign(vocab, 0);
-      m->draft_extension_widens_.assign(vocab, 0);
-      std::vector<std::vector<std::int32_t>> groups;
-      for (std::size_t g = 0; g < extension.groups.size(); ++g) {
-        const auto bit = static_cast<std::uint16_t>(1U << g);
-        auto& group = extension.groups[g];
-        for (const auto id : group.triggers)
-          if (id >= 0 && static_cast<std::size_t>(id) < vocab)
-            m->draft_extension_widens_[static_cast<std::size_t>(id)] |= bit;
-        for (const auto id : group.ids) {
-          if (id < 0 || static_cast<std::size_t>(id) >= vocab ||
-              m->draft_extension_group_[static_cast<std::size_t>(id)] != 0) {
-            if (error_msg != nullptr)
-              *error_msg = "draft extension groups must be disjoint";
-            return nullptr;
-          }
-          m->draft_extension_group_[static_cast<std::size_t>(id)] = bit;
+      if (m->mtp_weights_) {
+        // MTP: a request's table also takes each draft vocabulary extension
+        // group (ModelTraits::DraftExtension) once the request commits one of
+        // the group's triggers.
+        auto extension = options.traits->DraftExtension(
+            *m->tokenizer_, m->draft_prefix_, m->device_->output().rows);
+        if (extension.groups.size() > speculative::kDraftExtensionGroups) {
+          if (error_msg != nullptr)
+            *error_msg = "too many draft extension groups";
+          return nullptr;
         }
-        groups.push_back(std::move(group.ids));
+        const auto vocab =
+            static_cast<std::size_t>(m->device_->output().rows);
+        m->draft_extension_group_.assign(vocab, 0);
+        m->draft_extension_widens_.assign(vocab, 0);
+        std::vector<std::vector<std::int32_t>> groups;
+        for (std::size_t g = 0; g < extension.groups.size(); ++g) {
+          const auto bit = static_cast<std::uint16_t>(1U << g);
+          auto& group = extension.groups[g];
+          for (const auto id : group.triggers)
+            if (id >= 0 && static_cast<std::size_t>(id) < vocab)
+              m->draft_extension_widens_[static_cast<std::size_t>(id)] |= bit;
+          for (const auto id : group.ids) {
+            if (id < 0 || static_cast<std::size_t>(id) >= vocab ||
+                m->draft_extension_group_[static_cast<std::size_t>(id)] != 0) {
+              if (error_msg != nullptr)
+                *error_msg = "draft extension groups must be disjoint";
+              return nullptr;
+            }
+            m->draft_extension_group_[static_cast<std::size_t>(id)] = bit;
+          }
+          groups.push_back(std::move(group.ids));
+        }
+        if (!m->device_->SetDraftVocab(m->draft_prefix_, std::move(specials),
+                                       std::move(groups), error_msg))
+          return nullptr;
+        m->draft_subset_ = true;
       }
-      m->draft_specials_ = static_cast<std::uint32_t>(specials.size());
-      if (!m->device_->SetDraftVocab(m->draft_prefix_, std::move(specials),
-                                     std::move(groups), error_msg))
-        return nullptr;
-      m->draft_subset_ = true;
     }
   }
   if (dflash) {
@@ -384,10 +442,13 @@ std::shared_ptr<Model> Model::Load(
   // A TP=2 prompt pass is at most two narrow batches, whose exchanges
   // overlap (Executor::ForwardPair). Both ranks size it alike; one host's
   // wide passes depend on its free memory.
-  exec.max_batch = options.tp_communicator != nullptr
-                       ? std::min(2 * exec.narrow_batch, options.max_context)
-                       : std::min(kWidePrefillChunkTokens + kPrefillTailTokens,
-                                  options.max_context);
+  const std::uint32_t wide_chunk = c.MatchGeometry() == kFlashNextGeometry
+                                       ? kFlashNextWidePrefillChunkTokens
+                                       : kWidePrefillChunkTokens;
+  exec.max_batch =
+      options.tp_communicator != nullptr
+          ? std::min(2 * exec.narrow_batch, options.max_context)
+          : std::min(wide_chunk + kPrefillTailTokens, options.max_context);
   exec.max_logit_rows =
       m->mtp_weights_ || m->dflash_
           ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
@@ -469,21 +530,24 @@ std::uint32_t Model::PrefillCapacity() const noexcept {
   // Two-bank prefill assembles 8192-token chunks (CanForwardPair); the
   // scheduler's pass width follows this capacity, so widen the narrow chunk
   // to that assembly or serve would only ever feed 4096-row passes and the
-  // pair path would never engage outside bench. Whole-projection plans
-  // need 4096-row passes (PlanNpuWhole), so widen to that minimum when
-  // whole NPU is configured but two-bank is off (UD builds).
+  // pair path would never engage outside bench. Whole-projection plans also
+  // need at least kNpuWholeMinRows.
   const std::uint32_t chunk =
-      two_bank_prefill_    ? std::max<std::uint32_t>(prefill_chunk_, 8192)
-      : whole_npu_prefill_ ? std::max<std::uint32_t>(prefill_chunk_, 4096)
-                           : prefill_chunk_;
+      two_bank_prefill_
+          ? std::max<std::uint32_t>(prefill_chunk_, rocm::kNpuWholeMinRows)
+      : whole_npu_prefill_
+          ? std::max<std::uint32_t>(prefill_chunk_, rocm::kNpuWholeMinRows)
+          : prefill_chunk_;
   return std::min(chunk, options_.max_context);
 }
 
 std::uint32_t Model::PrefillThroughCapacity() const noexcept {
   const std::uint32_t chunk =
-      two_bank_prefill_    ? std::max<std::uint32_t>(prefill_chunk_, 8192)
-      : whole_npu_prefill_ ? std::max<std::uint32_t>(prefill_chunk_, 4096)
-                           : prefill_chunk_;
+      two_bank_prefill_
+          ? std::max<std::uint32_t>(prefill_chunk_, rocm::kNpuWholeMinRows)
+      : whole_npu_prefill_
+          ? std::max<std::uint32_t>(prefill_chunk_, rocm::kNpuWholeMinRows)
+          : prefill_chunk_;
   return std::min(chunk + kPrefillTailTokens, options_.max_context);
 }
 
@@ -1471,6 +1535,11 @@ struct Session::PendingDecode {
   /// This chain's rows of a batch's greedy predictions
   /// (Executor::BatchGreedyPredictions), or null.
   const rocm::ArgmaxCandidate* batch_predictions{nullptr};
+  /// Compact sampled verification rows selected for the whole batch
+  /// (Executor::BatchVerificationSelections), and their penalty offsets.
+  std::vector<sampling::LogitCandidate> batch_candidates;
+  std::array<std::uint32_t, 8> batch_candidate_offsets{};
+  bool batch_candidates_ready{false};
   std::vector<MtpProposal> proposals;
   std::uint32_t base{0};
   bool speculative{false};
@@ -1621,11 +1690,46 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
       view = true;
     }
   }
-  if (match.length == 0) {
-    return false;
-  }
   if (view)
     return AppendViewLookup(pending, match.start, stop_at_eos, minimum);
+  // Greedy counter-aware extension: extrapolate recurring incrementing
+  // identifiers/line numbers from two earlier anchored occurrences. It is
+  // proposal-only and reuses this function's copy budget, resume/trust
+  // observation and fallback to exact lookup/DFlash/MTP; sampled lookup
+  // keeps its established neural-proposal policy unchanged.
+  const std::size_t history = tokens_.size();
+  const std::size_t indexed = source_indexed;
+  const std::size_t room = cap - pending.chain.size();
+  std::vector<std::int32_t> counter;
+  speculative::PromptLookup<>::Match counter_match{};
+  bool counter_rewrote = false;
+  bool counter_ready = false;
+  if (!pending.sampled && room != 0) {
+    const auto digits = ModelDigitTokens(*model_);
+    if (digits.valid) {
+      counter_match =
+          lookup_.FindCounter(tokens_, pending.chain, minimum, long_match,
+                              digits.id, room, counter, &counter_rewrote);
+      counter_ready = counter_match.length != 0 && counter.size() >= minimum;
+    }
+  }
+  const auto append_counter = [&]() {
+    std::size_t count = 0;
+    while (count < counter.size() && count < room) {
+      const std::int32_t token = counter[count++];
+      pending.chain.push_back(token);
+      if (stop_at_eos && model_->IsStopToken(token))
+        break;
+    }
+    pending.lookup = static_cast<std::uint32_t>(count);
+    pending.lookup_start = counter_match.start;
+    pending.lookup_view = false;
+    pending.width = pending.chain.size();
+    return count != 0;
+  };
+  if (match.length == 0) {
+    return counter_ready ? append_counter() : false;
+  }
   // A source that ends where the context does repeats it with period
   // context - match.start: past the committed history, the copy continues
   // from the chain and its own proposals. Within a repeated token or short
@@ -1633,14 +1737,12 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
   // back; capped at the history, it copied one period a cycle and never
   // reached the copy-first or wide-copy widths. A sampled request indexes
   // only its prompt, and its copies stay within that source.
-  const std::size_t history = tokens_.size();
-  const std::size_t indexed = source_indexed;
-  const std::size_t room = cap - pending.chain.size();
   const std::size_t available = pending.sampled || indexed < history
                                     ? std::min(room, indexed - match.start)
                                     : room;
-  if (available < minimum)
-    return false;
+  if (available < minimum) {
+    return counter_ready && counter_rewrote ? append_counter() : false;
+  }
   // Greedy copies of this answer's previous line take the prompt list's next
   // entry where that line had its own (PromptLookup::Splice).
   std::vector<std::int32_t> spliced;
@@ -1651,6 +1753,8 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
           [&](std::int32_t t) { return model_->IsLineBreakToken(t); },
           [&](std::int32_t t) { return model_->IsBlankToken(t); }, spliced) &&
       spliced.size() >= minimum;
+  if (!splice && counter_ready && counter_rewrote)
+    return append_counter();
   const std::size_t copy = splice ? spliced.size() : available;
   std::size_t count = 0;
   for (; count < copy; ++count) {
@@ -2000,6 +2104,22 @@ void Session::D2Append(PendingDecode& pending, const Dflash2::Request& rq,
     }
     if (stop_at_eos && model_->IsStopToken(token))
       break;
+  }
+  // GUFO_D2_TREE diagnostic: build the best-first tree over this cycle's
+  // candidate lattice and log expected accepted drafts vs the chain.
+  // Verification still uses the chain; this measures the headroom a
+  // tree-aware verify would capture (TREE_VERIFY_DESIGN.md).
+  {
+    static const bool tree_log = [] {
+      const char* v = std::getenv("GUFO_D2_TREE");
+      return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (tree_log && !tokens_.empty() && rq.n > 0) {
+      const auto tree = BuildDflash2Tree(tokens_.back(), rq);
+      std::fprintf(stderr, "[d2tree] chain=%.3f tree=%.3f nodes=%zu\n",
+                   tree.chain_expected_accepted, tree.expected_accepted,
+                   tree.count);
+    }
   }
   pending.width = pending.chain.size();
   // copies may continue a fully drafted chain
@@ -2392,6 +2512,9 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->sampled_subset_cost =
       sampled && gpu_verification && pending->draft_subset &&
       std::min(max_tokens, room) > 2 * exec.max_speculative();
+  pending->sampled_subset_cost =
+      sampled && gpu_verification && pending->draft_subset &&
+      std::min(max_tokens, room) > 2 * exec.max_speculative();
   if (!defer_head && !DraftCatchUp(anchor, true, error_msg,
                                    sampled ? &pending->candidates : nullptr,
                                    pending->draft_subset)) {
@@ -2520,6 +2643,15 @@ bool Session::FinishDecode(const DecodeRequest& request,
          !rocm::Executor::CanCompactWideVerification(sampler, k))) {
       if (!download_remaining(0))
         return false;
+    } else if (pending.batch_candidates_ready) {
+      for (std::uint32_t row = 0; row < k - 1; ++row) {
+        const auto first = pending.batch_candidate_offsets[row];
+        const auto count = pending.batch_candidate_offsets[row + 1] - first;
+        candidates[row] = {pending.batch_candidates.data() +
+                               static_cast<std::size_t>(row) * kMtpCandidates +
+                               first,
+                           kMtpCandidates + count};
+      }
     } else if (!exec.SampledMtpCandidates(std::span(candidates).first(k - 1),
                                           sampler, std::span(chain).subspan(1),
                                           error_msg)) {
@@ -2980,31 +3112,85 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     exec.ClearDflashFeatures(false);
   if (!items.empty() && !exec.ForwardBatch(items, error_msg))
     return false;
-  // Greedy verification of every chain in one launch and one download, in
-  // place of one GreedyMtpPredictions call (and synchronization) per
-  // session. Only chains on its unpenalized route of at most seven rows
-  // take it.
-  const auto batch_greedy = [&](const PendingDecode& p,
-                                const DecodeRequest& r) {
-    return p.speculative && p.gpu_greedy && p.chain.size() >= 2 &&
+  // Batch-constant row offsets into the completed pass.
+  std::vector<bool> included(requests.size(), false);
+  std::uint32_t offset = 0;
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    auto& p = pending[i];
+    included[i] =
+        std::any_of(items.begin(), items.end(), [&](const auto& item) {
+          return item.session == requests[i].session->session_.get();
+        });
+    p.batch_offset = offset;
+    p.batched = true;
+    if (included[i])
+      offset += p.chain.size();
+  }
+  // Greedy and compact sampled verification selections download together
+  // once, instead of one GreedyMtpPredictions/SampledMtpCandidates call (and
+  // synchronization) per session. Only chains of at most seven rows take the
+  // compact route; the rest keep their single-session paths.
+  std::size_t batch_rows = 0;
+  for (const auto& item : items)
+    batch_rows += item.tokens.size();
+  std::vector<rocm::Executor::BatchGreedyRows> greedy_rows;
+  std::vector<std::size_t> greedy_request;
+  std::vector<rocm::Executor::BatchSampledRows> sampled_rows;
+  std::vector<std::size_t> sampled_request;
+  bool greedy_penalized = false;
+  const auto compact_verify = [&](const PendingDecode& p) {
+    return p.chain.size() >= 2 &&
            p.chain.size() - 1 <=
-               std::min<std::size_t>(7, exec.max_logit_rows()) &&
-           !r.sampler->config().penalties_enabled();
+               std::min<std::size_t>(7, exec.max_logit_rows());
   };
-  std::vector<rocm::ArgmaxCandidate> predictions;
-  {
-    std::size_t rows = 0;
-    for (const auto& item : items)
-      rows += item.tokens.size();
-    bool any = false;
-    for (std::size_t i = 0; i < requests.size(); ++i)
-      any |= batch_greedy(pending[i], requests[i]);
-    if (any && rows <= rocm::kArgmaxParts) {
-      predictions.resize(rows);
-      if (!exec.BatchGreedyPredictions(predictions, error_msg))
-        return false;
+  for (std::size_t i = 0; i < requests.size(); ++i) {
+    auto& p = pending[i];
+    auto& r = requests[i];
+    if (!included[i])
+      continue;
+    if (p.speculative && p.gpu_greedy && compact_verify(p) &&
+        batch_rows <= rocm::kArgmaxParts) {
+      greedy_request.push_back(i);
+      greedy_penalized |= r.sampler->config().penalties_enabled();
+      greedy_rows.push_back(
+          {p.batch_offset, static_cast<std::uint32_t>(p.chain.size() - 1),
+           r.sampler, p.chain.front(),
+           std::span<const std::int32_t>(p.chain).subspan(1)});
+    }
+    if (p.speculative && p.gpu_verification && !p.gpu_greedy &&
+        compact_verify(p)) {
+      sampled_request.push_back(i);
+      sampled_rows.push_back({p.batch_offset,
+                              static_cast<std::uint32_t>(p.chain.size() - 1),
+                              r.sampler, p.chain.front(),
+                              std::span<const std::int32_t>(p.chain).subspan(1),
+                              &p.batch_candidates, &p.batch_candidate_offsets});
     }
   }
+  std::vector<rocm::ArgmaxCandidate> predictions;
+  if (!greedy_rows.empty())
+    predictions.resize(batch_rows);
+  std::vector<std::uint8_t> greedy_computed(greedy_rows.size(), 0);
+  std::vector<std::uint8_t> sampled_computed(sampled_rows.size(), 0);
+  if (!greedy_rows.empty() || !sampled_rows.empty()) {
+    if (sampled_rows.empty() && !greedy_penalized) {
+      if (!exec.BatchGreedyPredictions(predictions, error_msg))
+        return false;
+      std::fill(greedy_computed.begin(), greedy_computed.end(), 1);
+    } else if (!exec.BatchVerificationSelections(
+                   static_cast<std::uint32_t>(batch_rows), greedy_rows,
+                   sampled_rows, greedy_computed, sampled_computed, predictions,
+                   error_msg)) {
+      return false;
+    }
+  }
+  std::vector<std::uint8_t> greedy_ready(requests.size(), 0);
+  for (std::size_t j = 0; j < greedy_computed.size(); ++j)
+    if (greedy_computed[j] != 0)
+      greedy_ready[greedy_request[j]] = 1;
+  for (std::size_t j = 0; j < sampled_computed.size(); ++j)
+    if (sampled_computed[j] != 0)
+      pending[sampled_request[j]].batch_candidates_ready = true;
   // Frontier and one-row logits come down with one synchronization after
   // the loop (Executor::BeginDeferredRows); FinishDecode does not read them.
   exec.BeginDeferredRows();
@@ -3016,20 +3202,11 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         (void)exec.FlushDeferredRows(nullptr);
     }
   } deferred{exec};
-  std::uint32_t offset = 0;
   for (std::size_t i = 0; i < requests.size(); ++i) {
     auto& p = pending[i];
     const auto& r = requests[i];
     auto& session = *r.session;
-    const bool included =
-        std::any_of(items.begin(), items.end(), [&](const auto& item) {
-          return item.session == session.session_.get();
-        });
-    const auto row_offset = offset;
-    p.batch_offset = row_offset;
-    p.batched = true;
-    if (included)
-      offset += p.chain.size();
+    const auto row_offset = p.batch_offset;
     if (!r.outcome->error.empty())
       continue;
     if (session.session_->Cancelled()) {
@@ -3043,7 +3220,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     float* logits = !p.speculative       ? session.logits_.data()
                     : p.gpu_verification ? nullptr
                                          : session.verify_logits_.data();
-    if (!predictions.empty() && batch_greedy(p, r))
+    if (greedy_ready[i] != 0)
       p.batch_predictions = predictions.data() + row_offset;
     try {
       r.outcome->completed =
@@ -3053,15 +3230,6 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     } catch (const std::exception& exception) {
       r.outcome->error = exception.what();
       r.outcome->exception = std::current_exception();
-    }
-  }
-  deferred.flushed = true;
-  if (std::string flush_error; !exec.FlushDeferredRows(&flush_error)) {
-    for (const auto& r : requests) {
-      if (r.outcome->completed) {
-        r.outcome->completed = false;
-        r.outcome->error = flush_error;
-      }
     }
   }
   deferred.flushed = true;
@@ -3107,6 +3275,17 @@ bool Session::EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
   if (!exec.ForwardBatch(items, error_msg)) {
     return false;
   }
+  // One-row frontier logits come down with one synchronization after the
+  // loop (Executor::BeginDeferredRows).
+  exec.BeginDeferredRows();
+  struct DeferredRows {
+    const rocm::Executor& exec;
+    bool flushed{false};
+    ~DeferredRows() {
+      if (!flushed)
+        (void)exec.FlushDeferredRows(nullptr);
+    }
+  } deferred{exec};
   for (std::size_t i = 0; i < requests.size(); ++i) {
     auto& session = *requests[i].session;
     auto& outcome = *requests[i].outcome;
@@ -3125,6 +3304,15 @@ bool Session::EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
     } catch (const std::exception& exception) {
       outcome.error = exception.what();
       outcome.exception = std::current_exception();
+    }
+  }
+  deferred.flushed = true;
+  if (std::string flush_error; !exec.FlushDeferredRows(&flush_error)) {
+    for (const auto& r : requests) {
+      if (r.outcome->completed) {
+        r.outcome->completed = false;
+        r.outcome->error = flush_error;
+      }
     }
   }
   return true;

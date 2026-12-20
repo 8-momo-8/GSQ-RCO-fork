@@ -1284,6 +1284,11 @@ endfunction()
   add_test(NAME sampling_test COMMAND sampling_test)
   set_tests_properties(sampling_test PROPERTIES LABELS "cpu;sampling")
 
+  add_executable(tree_builder_test tests/runtime/speculative/test_tree_builder.cpp)
+  target_link_libraries(tree_builder_test PRIVATE gufo_core)
+  add_test(NAME tree_builder_test COMMAND tree_builder_test)
+  set_tests_properties(tree_builder_test PROPERTIES LABELS "cpu;speculative")
+
   # The Rust token sampler against a frozen copy of the C++ it replaced.
   add_executable(sampling_parity_test
     tests/runtime/sampling/sampling_parity_test.cpp

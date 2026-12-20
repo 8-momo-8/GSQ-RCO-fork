@@ -837,7 +837,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   const bool moe_vec = std::exchange(moe_vec_pending_, false);
   const bool fuse_next =
       next != nullptr && gamma != nullptr && FusedMixer(*next, n_tokens);
-  if (moe_vec && !fuse_next)
+  if (moe_vec && !fuse_next && !MatrixRows(n_tokens))
     PendingMoeEpilogue(n_tokens);
   // Wide batches hand the next mixer an F16 norm for its epilogue and the
   // same norm quantized into the tiled Q8 layout for its W8A8 down
@@ -850,7 +850,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   const float* fused_inject = xn_half_ && n_tokens >= 96 ? inject_w : nullptr;
   const bool defer = defer_residual_;
   defer_residual_ = false;
-  const bool deferred = res_deferred_;
+  bool deferred = res_deferred_;
   res_deferred_ = false;
   if (moe_pending_) {
     // The MoE epilogue was deferred to this combine (see Moe), and with it
@@ -883,6 +883,35 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        s_.router + c.num_experts, c.num_experts + 1,
                        s_.block_out, n_tokens, c.num_experts_used,
                        c.hidden_size, stream_);
+  }
+  if (moe_vec && MatrixRows(n_tokens)) {
+    // The wide prefill F32 epilogue (MoeEpilogueVec4) fused into the combine
+    // that follows, with the deferred attention update it owes.
+    EnsureRes32(n_tokens);
+    const float* fused_w = deferred ? fused_inject : nullptr;
+    if (wide_mixer_ && MatrixRows(n_tokens) &&
+        HcCombineMoeF32(res, s_.down_e, s_.weights, s_.shexp_out,
+                        s_.router + c.num_experts, c.num_experts + 1,
+                        c.num_experts_used, s_.inject, inject_parts_, gamma,
+                        s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size,
+                        c.hc_count, c.rms_eps, stream_,
+                        deferred ? s_.block_out : nullptr,
+                        deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w,
+                        steer)) {
+      inject_fused_ = fused_w;
+      res16_live_ = false;
+      return;
+    }
+    // Geometry the fused kernel does not cover: settle the deferred update
+    // before materializing the epilogue, then run the separate combine.
+    if (deferred) {
+      HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens,
+                      c.hidden_size, stream_);
+      deferred = false;
+    }
+    MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
+                    s_.router + c.num_experts, c.num_experts + 1, s_.block_out,
+                    n_tokens, c.num_experts_used, c.hidden_size, stream_);
   }
   const bool defer_now = xn_half_ && defer && c.hc_count == 4;
   // A deferring F16 combine only reads the residual: it may stay BF16.
@@ -2354,8 +2383,26 @@ bool Executor::DefaultAttention(
       checkpoints.count != 0 && checkpoints.tokens[0] < n_tokens;
   if (MatrixRows(n_tokens) && attend(0, n_tokens, last_only && !checkpointed)) {
     attn_lap(2);
+    // With last_only, the last layer's FFN keeps the final tile-aligned
+    // 96+ rows and leaves earlier rows unread; the MTP catch-up projects its
+    // own tail. Project only that consumed tail, keeping the 128-row tile
+    // phase of the int8 W8A8 route.
+    std::uint32_t out_start = 0;
+    if (last_only && project_output && n_tokens >= 224 && !l.mixer_split &&
+        !reduce_output_hook_ && l.attn_out.format_state == nullptr &&
+        l.attn_out.type == GgmlType::kQ8_0 &&
+        !DenseF16Route(l.attn_out, n_tokens) &&
+        !(n_tokens >= 1024 && l.attn_out.rows == 2560 &&
+          l.attn_out.cols == 6144)) {
+      out_start = (n_tokens - 96) / 128 * 128;
+    }
+    const auto out_q_dim = static_cast<std::size_t>(heads.AttentionQDim());
     const bool out_ok =
-        !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+        !project_output ||
+        Dense(l.attn_out,
+              s_.ctx + static_cast<std::size_t>(out_start) * out_q_dim,
+              out + static_cast<std::size_t>(out_start) * c.hidden_size,
+              n_tokens - out_start, error_msg);
     attn_lap(3);
     attn_report();
     return out_ok;
@@ -3016,6 +3063,18 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
          (down != GgmlType::kQ6_K || l.ffn_gate_exps.rows % 256 == 0);
 }
 
+bool Executor::FusedMoeF32(const DeviceLayer& l,
+                           std::uint32_t n_tokens) const {
+  const Config& c = config();
+  // MoeExpertsHalf materializes F16 rows through the F16 epilogue path.
+  const bool f16_experts = l.ffn_gate_exps.type == GgmlType::kF16 &&
+                           l.ffn_up_exps.type == GgmlType::kF16 &&
+                           l.ffn_down_exps.type == GgmlType::kF16;
+  return !f16_experts && !WmmaExperts(l, n_tokens) && prefill_phase &&
+         wide_mixer_ && MatrixRows(n_tokens) && c.hc_count == 4 &&
+         c.hidden_size % 128 == 0 && c.hidden_size <= 3 * 4 * 256;
+}
+
 bool Executor::MoeExpertsHalf(const DeviceLayer& l, const float* x, float* out,
                               std::uint32_t n_tokens,
                               std::string* error_msg) const {
@@ -3330,9 +3389,18 @@ void Executor::MoeEpilogueRows(float* out, std::uint32_t n_tokens,
                          stream_);
     }
   } else if (MatrixRows(n_tokens)) {
-    MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
-                    s_.router + c.num_experts, c.num_experts + 1, out, n_tokens,
-                    used, c.hidden_size, stream_);
+    if (prefill_phase && wide_mixer_ && c.hc_count == 4 &&
+        c.hidden_size % 128 == 0 && c.hidden_size <= 3 * 4 * 256 &&
+        !KeepsOutputs() && out == s_.block_out) {
+      // The combine that follows folds this epilogue into its own pass
+      // (HcCombineMoeF32); it and the deferred attention update are applied
+      // there.
+      moe_vec_pending_ = true;
+    } else {
+      MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
+                      s_.router + c.num_experts, c.num_experts + 1, out,
+                      n_tokens, used, c.hidden_size, stream_);
+    }
   } else if (!KeepsOutputs() && moe_defer_ok_ && out == s_.block_out &&
              used <= kFusedMoeEpilogueSlots) {
     // The combine that follows computes it inside the next fused mixer

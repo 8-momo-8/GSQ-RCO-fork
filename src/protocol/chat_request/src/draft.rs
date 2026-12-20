@@ -286,12 +286,16 @@ impl Draft {
             let value = i64::try_from(value).map_err(|_| crate::error::Failure::Internal)?;
             host.emit(Op::MaxTokens, 0, value, &[])?;
         }
+        // A no-cache request is also read-only unless the client explicitly
+        // overrides cache_capture: it neither restores nor retains checkpoints.
+        let cache_capture =
+            self.cache_capture.or_else(|| (self.cache_prompt == Some(false)).then_some(false));
         let flags = [
             (Op::Stream, self.stream),
             (Op::IncludeUsage, self.include_usage),
             (Op::CachePrompt, self.cache_prompt),
             (Op::CachePersist, self.cache_persist),
-            (Op::CacheCapture, self.cache_capture),
+            (Op::CacheCapture, cache_capture),
             (Op::ReturnProgress, self.return_progress),
             (Op::AddVisionId, self.add_vision_id),
         ];

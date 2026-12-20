@@ -81,6 +81,14 @@ set_tests_properties(qwen4exp.dflash2_policy PROPERTIES
   LABELS "qwen4exp;families;qwen;cpu")
 add_dependencies(qwen4exp_tests qwen4exp_dflash2_policy_test)
 
+add_executable(qwen4exp_dflash2_tree_test dflash2_tree_test.cpp)
+target_include_directories(qwen4exp_dflash2_tree_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_dflash2_tree_test PRIVATE gufo_qwen_qwen4exp_engine_host)
+add_test(NAME qwen4exp.dflash2_tree COMMAND qwen4exp_dflash2_tree_test)
+set_tests_properties(qwen4exp.dflash2_tree PROPERTIES
+  LABELS "qwen4exp;families;qwen;cpu")
+add_dependencies(qwen4exp_tests qwen4exp_dflash2_tree_test)
+
 add_executable(qwen4exp_rope_scaling_test rope_scaling_test.cpp)
 target_include_directories(qwen4exp_rope_scaling_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_rope_scaling_test PRIVATE gufo_qwen_qwen4exp_engine_host)
@@ -192,6 +200,14 @@ set_tests_properties(qwen4exp.gdn_ops PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;rdna35")
 add_dependencies(qwen4exp_tests qwen4exp_gdn_ops_test)
 
+add_executable(qwen4exp_gdn_tree_ops_test gdn_tree_ops_test.cpp)
+target_include_directories(qwen4exp_gdn_tree_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_gdn_tree_ops_test PRIVATE qwen4exp_test_hip)
+add_test(NAME qwen4exp.gdn_tree_ops COMMAND qwen4exp_gdn_tree_ops_test)
+set_tests_properties(qwen4exp.gdn_tree_ops PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;rdna35")
+add_dependencies(qwen4exp_tests qwen4exp_gdn_tree_ops_test)
+
 add_executable(qwen4exp_attention_ops_test attention_ops_test.cpp)
 target_include_directories(qwen4exp_attention_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(qwen4exp_attention_ops_test PRIVATE qwen4exp_test_hip)
@@ -199,6 +215,14 @@ add_test(NAME qwen4exp.attention_ops COMMAND qwen4exp_attention_ops_test)
 set_tests_properties(qwen4exp.attention_ops PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;rdna35")
 add_dependencies(qwen4exp_tests qwen4exp_attention_ops_test)
+
+add_executable(qwen4exp_attention_tree_ops_test attention_tree_ops_test.cpp)
+target_include_directories(qwen4exp_attention_tree_ops_test PRIVATE ${PROJECT_SOURCE_DIR})
+target_link_libraries(qwen4exp_attention_tree_ops_test PRIVATE qwen4exp_test_hip)
+add_test(NAME qwen4exp.attention_tree_ops COMMAND qwen4exp_attention_tree_ops_test)
+set_tests_properties(qwen4exp.attention_tree_ops PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;rdna35")
+add_dependencies(qwen4exp_tests qwen4exp_attention_tree_ops_test)
 
 add_executable(qwen4exp_moe_epilogue_ops_test moe_epilogue_ops_test.cpp)
 target_include_directories(qwen4exp_moe_epilogue_ops_test PRIVATE ${PROJECT_SOURCE_DIR})

@@ -74,18 +74,26 @@ struct GdnChainWords {
   std::uint32_t rows;   ///< update rows in the chain
   std::uint32_t flush;  ///< nonzero: store the rebuilt state first
 };
-/// The chains of every linear-attention layer (ApplyGdnChains).
+/// The chains of every linear-attention layer (ApplyGdnChains), with the
+/// convolution history copies of a pending chained rollback.
 struct GdnChainLayers {
   static constexpr int kMax = 40;
   float* state[kMax]{};
   const float* ring[kMax]{};
+  float* conv[kMax]{};
+  const float* conv_src[kMax]{};
   int count{0};
 };
 /// Stores every layer's rebuilt state: `rows` update rows from ring slot
-/// `start`.
-void ApplyGdnChains(const GdnChainLayers& layers, std::uint32_t start,
+/// `start`. With `conv_elems` nonzero, also copies each layer's convolution
+/// history (`conv_src` to `conv`, `conv_elems` floats) in the same launch.
+/// False, with nothing queued, when an address is not 16-byte aligned,
+/// `conv_elems` is not a multiple of four, or there are too many layers; the
+/// caller then applies the state and copies the histories itself.
+bool ApplyGdnChains(const GdnChainLayers& layers, std::uint32_t start,
                     std::uint32_t rows, std::uint32_t k_heads,
-                    std::uint32_t v_heads, hipStream_t stream);
+                    std::uint32_t v_heads, hipStream_t stream,
+                    std::uint32_t conv_elems = 0);
 
 void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,
@@ -239,6 +247,20 @@ bool HcCombineMoeF16(
     const float* prior_out = nullptr, const float* prior_w = nullptr,
     float* inject_out = nullptr, const float* inject_w = nullptr,
     std::uint16_t* res16 = nullptr, bool res16_in = false,
+    const hip::SteeringTerm& steer = {});
+/// HcCombineMoeF16 over F32 routed expert rows: the block output is
+/// MoeEpilogueVec4's result over `expert_out` ([tokens][used][hidden] F32
+/// rows), `weights` and the gated shared expert, formed in registers. The
+/// residual is F32 (`res` must hold the prior residual). Returns false
+/// (launching nothing) for a geometry the fused kernel does not cover.
+bool HcCombineMoeF32(
+    float* res, const float* expert_out, const float* weights,
+    const float* shared_out, const float* gate, std::uint32_t gate_stride,
+    std::uint32_t used, const float* inject, std::uint32_t inject_parts,
+    const float* gamma, __half* xn, void* xn_q8, std::uint32_t n_tokens,
+    std::uint32_t hidden, std::uint32_t streams, float eps, hipStream_t stream,
+    const float* prior_out = nullptr, const float* prior_w = nullptr,
+    float* inject_out = nullptr, const float* inject_w = nullptr,
     const hip::SteeringTerm& steer = {});
 
 /// x[i] = silu(x[i] * scale), in place over `count` floats.
@@ -665,6 +687,76 @@ struct GdnPending {
   float* ring{nullptr};  ///< [kGdnChainSlots][update row]
 };
 
+/// Greedy tree verification Gated DeltaNet operator contracts.
+///
+/// A tree is a DFS-ordered set of up to eight rows processed from the live
+/// committed recurrent state after `base` tokens. `positions[t]` is row t's
+/// absolute token position (`base + depth[t]`); `path[t *
+/// kGdnTreePathStride + d]` is the row index of row t's depth-d ancestor
+/// (including row t itself at depth[t]). The live state, convolution history
+/// and raw rows are read without mutating them. Head dimension is 128 and the
+/// causal convolution has four taps; `channels = 2 * k_heads * 128 + v_heads *
+/// 128`. On a chain-shaped tree the arithmetic matches the linear kernels bit
+/// for bit.
+inline constexpr std::uint32_t kGdnTreeMaxNodes = 8;
+inline constexpr std::uint32_t kGdnTreePathStride = 8;
+
+/// Causal convolution of the raw tree QKV rows (`qkv_stride` floats apart,
+/// `[n_nodes][channels]` when equal to channels) into `conv_out`
+/// (`[n_nodes][channels]`). Each node's window takes positions below `base`
+/// from the live `conv_state` (`[3][channels]`, oldest first) and positions at
+/// or above `base` from its ancestor raw rows through `path`.
+bool GdnConvTree(const float* qkv, std::uint32_t qkv_stride,
+                 const float* conv_w, const float* conv_state,
+                 const std::uint32_t* positions, const std::uint32_t* path,
+                 float* conv_out, std::uint32_t n_nodes, std::uint32_t base,
+                 std::uint32_t channels, hipStream_t stream);
+
+/// Per-row Q/K L2 normalization of GdnConvTree's rows into packed `qn` and
+/// `kn` (`[n_nodes][k_heads][128]`), bit-identical to GdnPrepKernel.
+bool GdnPrepTree(const float* conv_out, float* qn, float* kn,
+                 std::uint32_t n_nodes, std::uint32_t k_heads,
+                 std::uint32_t channels, float eps, hipStream_t stream);
+
+/// Recurrence for every tree node in DFS order. Each node reads its parent's
+/// full recurrent state (the root reads live `state_in`) and writes its own
+/// full state into `state_out` (`[n_nodes][v_heads][128][128]`), its raw
+/// output row into `raw` (`[n_nodes][v_heads][128]`), and its compact update
+/// tuple into `updates` (`[n_nodes][GdnRollbackRowFloats(1, k_heads, v_heads,
+/// 128)]`: keys, decays, betas and errors). Live `state_in` is not modified.
+/// Gate, decay, beta, reduced FMA and last-element arithmetic match
+/// GdnDecodeFusedKernel/GdnKernel.
+bool GdnTree(const float* conv_out, const float* qn, const float* kn,
+             const float* alpha_beta, const float* a, const float* dt,
+             const float* state_in, float* state_out, float* raw,
+             float* updates, const std::uint32_t* positions,
+             const std::uint32_t* path, std::uint32_t n_nodes,
+             std::uint32_t base, std::uint32_t k_heads, std::uint32_t v_heads,
+             hipStream_t stream);
+
+/// Per-node output epilogue in DFS row order: RMSNorm and sigmoid gate of
+/// `raw` (`[n_nodes][v_heads][128]`) with `z` rows `z_stride` apart and
+/// `norm_w`. Writes F32 `out`, tiled Q8 `out_q8`, F16 `out_half` (optionally
+/// padded by `out_half_stride`) or F32 rows with Q8_1 `out_q8_1`, with
+/// GdnEpilogueKernel's arithmetic and layouts.
+bool GdnEpilogueTree(const float* raw, const float* z, std::uint32_t z_stride,
+                     const float* norm_w, float* out, void* out_q8,
+                     __half* out_half, void* out_q8_1,
+                     std::uint32_t out_half_stride, std::uint32_t n_nodes,
+                     std::uint32_t v_heads, float eps, hipStream_t stream);
+
+/// Commits an accepted DFS path (`path[0..keep)` device row indices) onto the
+/// live recurrent state and convolution history: replays the nodes' compact
+/// update tuples with RestoreGdnState's arithmetic, and sets `conv_state` to
+/// the last three accepted raw rows (mixing the live history when `keep < 3`).
+/// `updates` and `qkv` are GdnTree's and GdnConvTree's inputs; `qkv` rows are
+/// `qkv_stride` floats apart.
+bool GdnCommitTree(float* state, const float* updates, float* conv_state,
+                   const float* qkv, std::uint32_t qkv_stride,
+                   const std::uint32_t* path, std::uint32_t keep,
+                   std::uint32_t k_heads, std::uint32_t v_heads,
+                   std::uint32_t channels, hipStream_t stream);
+
 /// Gated DeltaNet over a chunk of tokens for one layer. Runs the causal
 /// conv (with rolling `conv_state`, [kernel-1][channels]) and the recurrence
 /// on `state` ([v_heads][d][d]) sequentially over tokens, parallel over heads
@@ -958,6 +1050,105 @@ void AttentionBatch(const float* q, const std::uint32_t* mask,
                     std::uint32_t dense_extent, AttentionBatchTable table,
                     hipStream_t stream);
 
+/// Greedy tree verification attention and QSA operator contracts.
+///
+/// A verification tree is a DFS-ordered set of up to eight rows (the anchor
+/// root at row 0 and its draft descendants). Each row t has an absolute
+/// position `positions[t] = base + depth[t]`, where `base` is the anchor
+/// position and also the length of the live caches (positions below `base`
+/// come from the live caches, positions at or above `base` come from the
+/// tree scratch). `path[t * kAttentionTreePathStride + d]` is the row index
+/// of row t's depth-d ancestor (row 0 at depth 0), and `ancestors[t]` is the
+/// bitmask of visible tree rows (ancestors and self). All three tables live
+/// in device memory. The arithmetic, tile sizes, splits, reduction and merge
+/// order of these operators match their linear counterparts bit for bit on a
+/// chain-shaped tree.
+inline constexpr std::uint32_t kAttentionTreeMaxNodes = 8;
+inline constexpr std::uint32_t kAttentionTreePathStride = 8;
+
+/// PrepareAttention of `n_nodes` tree rows, writing each node's K/V row into
+/// `k_tree`/`v_tree` ([n_nodes][kv_heads * d] F16) instead of the live cache
+/// and applying RMSNorm and rotary at `positions[t]` per row. The Q/gate
+/// arithmetic matches PrepareAttention. Returns false (launching nothing)
+/// for geometries PrepareAttention refuses or a missing positions table.
+bool PrepareAttentionTree(const float* packed, std::uint32_t stride,
+                          const float* q_gamma, const float* k_gamma, float* q,
+                          float* gate, __half* k_tree, __half* v_tree,
+                          std::uint32_t n_nodes, const std::uint32_t* positions,
+                          std::uint32_t heads, std::uint32_t kv_heads,
+                          std::uint32_t d, std::uint32_t rotary_dim,
+                          float theta, float eps, hipStream_t stream,
+                          const qwen::vision::DeviceRope* rope = nullptr,
+                          bool prefill = false, const YarnRope& yarn = {});
+
+/// NEOX partial rotary of `n_nodes` rows at their per-row absolute
+/// positions; Rope's per-row arithmetic and YaRN handling.
+void RopeTree(float* x, std::uint32_t n_nodes, const std::uint32_t* positions,
+              std::uint32_t heads, std::uint32_t d, std::uint32_t rotary_dim,
+              float theta, hipStream_t stream,
+              const qwen::vision::DeviceRope* rope = nullptr,
+              const YarnRope& yarn = {});
+
+/// Stores raw indexer key rows at their node slot: dst[t] = src[t].
+void StoreRowsTree(const float* src, float* dst, std::uint32_t n_nodes,
+                   std::uint32_t row_dim, hipStream_t stream);
+
+/// Pools the branch blocks that intersect [base, base + max_depth + 1] into
+/// a per-node overlay `blocks[node][overlay_block][dim]` (F16), where
+/// `overlay_blocks` is the number of overlay blocks per node (its row
+/// stride). Block b = first_block + overlay_block takes its raw keys from
+/// the live ring `raw_keys` for positions below `base` and from ancestor
+/// rows of `tree_raw_keys` (`[n_nodes][dim]` F32) for positions at or above
+/// `base`, following `path`. The mean/RMSNorm/rotary/F16 sequence matches
+/// PoolIndexerBlocks bit for bit. Blocks above a row's complete count are
+/// left untouched.
+void PoolTreeBlocks(const float* raw_keys, const float* tree_raw_keys,
+                    const float* gamma, __half* blocks,
+                    const std::uint32_t* positions, const std::uint32_t* path,
+                    std::uint32_t n_nodes, std::uint32_t base,
+                    std::uint32_t first_block, std::uint32_t overlay_blocks,
+                    std::uint32_t ratio, std::uint32_t dim,
+                    std::uint32_t rotary_dim, float theta, float eps,
+                    std::uint32_t capacity, hipStream_t stream,
+                    const qwen::vision::DeviceRope* rope = nullptr,
+                    const YarnRope& yarn = {});
+
+/// SelectBlocks for tree rows at per-row absolute positions. Block lookup
+/// takes live `block_k[b]` for b < first_block and `overlay[node][b -
+/// first_block]` for b >= first_block. Scoring and exact top-`budget` mask
+/// selection use the same arithmetic and lowest-index tie rules as the
+/// narrow SelectBlocks route (F32 scorer, 1024/256-thread mark). `scores`
+/// holds n_nodes * max_blocks floats.
+void SelectBlocksTree(const float* q, const __half* live_blocks,
+                      const __half* overlay_blocks, std::uint32_t* mask,
+                      float* scores, const std::uint32_t* positions,
+                      std::uint32_t n_nodes, std::uint32_t first_block,
+                      std::uint32_t overlay_stride, std::uint32_t heads,
+                      std::uint32_t dim, std::uint32_t ratio,
+                      std::uint32_t budget, std::uint32_t mask_words,
+                      std::uint32_t max_blocks, hipStream_t stream,
+                      std::uint32_t live_blocks_count = 0);
+
+/// Attention for narrow tree rows (widths 1..8). For row t and key position
+/// j, j < base selects the live `k_cache`/`v_cache` row j, while j >= base
+/// selects the tree scratch row `path[t][j - base]`; only ancestors/self
+/// (the ancestor mask and path) are visible. Tiles, tail handling, split
+/// partials, reduction and merge order match Attention bit for bit. With
+/// `lists` (ratio 4), the row selections are compacted once first, exactly
+/// as Attention does.
+void AttentionTree(const float* q, const __half* k_cache, const __half* v_cache,
+                   const __half* k_tree, const __half* v_tree,
+                   const std::uint32_t* mask, std::uint32_t mask_words,
+                   float* out, float* partials, std::uint32_t splits,
+                   std::uint32_t n_nodes, const std::uint32_t* positions,
+                   const std::uint32_t* path, const std::uint32_t* ancestors,
+                   std::uint32_t base, std::uint32_t heads,
+                   std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
+                   hipStream_t stream, std::uint32_t* lists = nullptr,
+                   std::uint32_t* counts = nullptr,
+                   std::uint32_t list_capacity = 0,
+                   std::uint32_t dense_extent = 0);
+
 /// Maximum visible sparse context for this WMMA geometry, or zero when the
 /// geometry is unsupported. Checkpoint planning uses the same dispatch limit.
 [[nodiscard]] std::uint32_t WmmaCausalAttentionContextLimit(
@@ -988,6 +1179,36 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
                          bool last_only = false);
+
+/// Forced packed eight-query kernels of the Qwen4 geometry (16 query heads
+/// over 2 KV heads, 8 queries x 8 heads = 64 WMMA rows, 4 row tiles): the
+/// sparse union tile (`WmmaCausalAttentionPacked8`), the dense packed tile,
+/// and the legacy sixteen-query dense tile for qualification. They return
+/// false, launching nothing, when the geometry or mask does not fit.
+bool WmmaCausalAttentionPacked8(const float* q, const float* gate,
+                                const __half* k_cache, const __half* v_cache,
+                                const std::uint32_t* mask,
+                                std::uint32_t mask_words, float* out,
+                                std::uint32_t n_tokens, std::uint32_t start_pos,
+                                std::uint32_t heads, std::uint32_t kv_heads,
+                                std::uint32_t d, std::uint32_t ratio,
+                                hipStream_t stream, bool last_only = false);
+bool WmmaCausalAttentionDense8(const float* q, const float* gate,
+                               const __half* k_cache, const __half* v_cache,
+                               const std::uint32_t* mask,
+                               std::uint32_t mask_words, float* out,
+                               std::uint32_t n_tokens, std::uint32_t start_pos,
+                               std::uint32_t heads, std::uint32_t kv_heads,
+                               std::uint32_t d, std::uint32_t ratio,
+                               hipStream_t stream, bool last_only = false);
+bool WmmaCausalAttentionDense16(const float* q, const float* gate,
+                                const __half* k_cache, const __half* v_cache,
+                                const std::uint32_t* mask,
+                                std::uint32_t mask_words, float* out,
+                                std::uint32_t n_tokens, std::uint32_t start_pos,
+                                std::uint32_t heads, std::uint32_t kv_heads,
+                                std::uint32_t d, std::uint32_t ratio,
+                                hipStream_t stream, bool last_only = false);
 
 /// counts[e] = number of (token, slot) pairs routed to expert e.
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,

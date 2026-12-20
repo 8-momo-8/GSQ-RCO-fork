@@ -2407,11 +2407,14 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   static_assert(!(kC12 && (kRawWeights || kHcMix)));
   constexpr int kWeightBlockBytes =
       kRawWeights ? 64 : (kC12 ? static_cast<int>(kC12BlockBytes) : 34);
-  constexpr bool kRegisterWeights = kSsmConv && !kF16Weights && !kC12;
+  constexpr bool kRegisterWeights =
+      (kSsmConv && !kF16Weights && !kC12) ||
+      (kHcMix && !kRawWeights && !kC12);
   // Register-held rows are decoded Q8_0 codes only.
   static_assert(!(kRegisterWeights && kRawWeights));
   static_assert(!kRegisterWeights ||
-                (BM == 256 && BK == 2 && WM == 8 && WN == 1));
+                (BM == 256 && (BK == 2 || (kHcMix && BK == 1)) &&
+                 WM == 8 && WN == 1));
   constexpr int kRowTiles = BM / 16;
   constexpr int kTokTiles = BN / 16;
   constexpr int kWaveRowTiles = kRowTiles / WM;
@@ -2426,12 +2429,21 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   // One K block of one row or token is four 16-byte chunks; the chunks of
   // nearby rows are permuted so a fragment read (one row per lane, 64-byte
   // stride) covers all bank groups.
-  constexpr int kLdsChunks = BK * ((kRegisterWeights ? 0 : BM) + BN) * 4;
+  // HcMix register weights ping-pong the activation stage so the next
+  // commit can overlap warps still reading the current stage.
+  constexpr bool kPipeline = kHcMix && kRegisterWeights;
+  constexpr int kStageBuffers = kPipeline ? 2 : 1;
+  constexpr int kLdsChunks =
+      BK * ((kRegisterWeights ? 0 : BM) + BN) * 4 * kStageBuffers;
   constexpr int kTransposeChunks = 8 *
                                    (kSsmConv ? kSsmProjectionTileTokens : 16) *
                                    36 * sizeof(float) / sizeof(uint4);
-  constexpr int kLdsStorage =
-      kLdsChunks < kTransposeChunks ? kTransposeChunks : kLdsChunks;
+  constexpr int kGateChunks =
+      kHcMix ? (2 * 4 * 16 * ((BM / 4) + 1) * sizeof(float) / sizeof(uint4))
+             : 0;
+  constexpr int kLdsGemm = kLdsChunks < kTransposeChunks ? kTransposeChunks
+                                                          : kLdsChunks;
+  constexpr int kLdsStorage = kLdsGemm < kGateChunks ? kGateChunks : kLdsGemm;
   __shared__ __attribute__((aligned(16))) uint4 s_lds[kLdsStorage];
   auto* s_a = reinterpret_cast<uint4(*)[BM][4]>(s_lds);
   auto* s_b = reinterpret_cast<uint4(*)[BN][4]>(
@@ -2472,8 +2484,9 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     const int idx = (p * 256) + tid;
     const int r = r_block + (kRegisterWeights ? tid : idx / BK);
     a_live[p] = idx < kAUnits && r < m_i;
-    // Interleave the four gate streams within the tile, without repacking
-    // weights. Each group of four rows produces one mixed hidden element.
+    // Interleave the four gate streams within the tile. Each group of four
+    // rows produces one mixed hidden element. Register-weight HcMix reads
+    // the reordered copy made by HcMixF16Gemm instead of these pointers.
     const int weight_row = kHcMix ? (r % 4) * (m_i / 4) + r / 4 : r;
     a_ptr[p] =
         w_bytes + static_cast<std::size_t>(a_live[p] ? weight_row : (m_i - 1)) *
@@ -2534,9 +2547,18 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         // 0x100: a unit past the rows or K, committed as zeros.
         a_d[p] = live ? chunk[(c12_chunk_blocks * 48) + j] : 0x100U;
       } else {
-        const std::uint8_t* blk =
-            a_ptr[p] +
-            (static_cast<std::size_t>(live ? kb : (num_kb - 1)) * 34);
+        const std::uint8_t* blk;
+        if constexpr (kHcMix && kRegisterWeights) {
+          const int kb_src = live ? kb : (num_kb - 1);
+          blk = w_bytes +
+                ((static_cast<std::size_t>(r_block / BM) * num_kb + kb_src) *
+                     BM +
+                 static_cast<std::size_t>(tid)) *
+                    34;
+        } else {
+          blk = a_ptr[p] +
+                (static_cast<std::size_t>(live ? kb : (num_kb - 1)) * 34);
+        }
         a_d[p] = live ? *reinterpret_cast<const std::uint16_t*>(blk) : 0U;
         __builtin_memcpy(&a_codes[p][0], blk + 2, 16);
         __builtin_memcpy(&a_codes[p][1], blk + 18, 16);
@@ -2566,7 +2588,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   // the raw Q8 codes. Each SSM wave owns both of its 16-row output tiles.
   v16h own_a_lo[BK];
   v16h own_a_hi[BK];
-  const auto commit_stage = [&]() {
+  const auto commit_stage = [&](int stage_buf) {
 #pragma unroll
     for (int p = 0; p < kAPer; ++p) {
       const int idx = (p * 256) + tid;
@@ -2654,9 +2676,11 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
       }
       const int t = idx / BK;
       const int kk = idx % BK;
+      const int bstage = kPipeline ? stage_buf * BK : 0;
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
-        s_b[kk][t][swizzle(t, c)] = __builtin_bit_cast(uint4, b_data[p][c]);
+        s_b[bstage + kk][t][swizzle(t, c)] =
+            __builtin_bit_cast(uint4, b_data[p][c]);
       }
     }
   };
@@ -2679,83 +2703,170 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   // the original WMMA order for every live output. One launch preserves
   // weight reuse between neighboring token tiles.
   const auto accumulate = [&]<bool partial>() {
-    fetch_stage(0);
-    for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
-      commit_stage();
+    if constexpr (kPipeline) {
+      fetch_stage(0);
+      commit_stage(0);
       __syncthreads();
-      if (kb0 + BK < num_kb) {
-        fetch_stage(kb0 + BK);
+      int stage_buf = 0;
+      for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
+        if (kb0 + BK < num_kb) {
+          fetch_stage(kb0 + BK);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int kb = 0; kb < BK; ++kb) {
+          v16h a_lo[kWaveRowTiles];
+          v16h a_hi[kWaveRowTiles];
+          if constexpr (kRegisterWeights) {
+            using v8u = __attribute__((__vector_size__(32))) std::uint32_t;
+            const v8u own_lo = __builtin_bit_cast(v8u, own_a_lo[kb]);
+            const v8u own_hi = __builtin_bit_cast(v8u, own_a_hi[kb]);
+            v8u peer_lo;
+            v8u peer_hi;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+              peer_lo[q] = XorLane(own_lo[q], 16);
+              peer_hi[q] = XorLane(own_hi[q], 16);
+            }
+#pragma unroll
+            for (int i = 0; i < kWaveRowTiles; ++i) {
+              a_lo[i] =
+                  __builtin_bit_cast(v16h, half_id == i ? own_lo : peer_lo);
+              a_hi[i] =
+                  __builtin_bit_cast(v16h, half_id == i ? own_hi : peer_hi);
+            }
+          } else {
+#pragma unroll
+            for (int i = 0; i < kWaveRowTiles; ++i) {
+              const int row =
+                  (((wave_row * kWaveRowTiles) + i) * 16) + sub_lane;
+              uint4 c[4];
+#pragma unroll
+              for (int q = 0; q < 4; ++q) {
+                c[q] = s_a[kb][row][swizzle(row, q)];
+              }
+              __builtin_memcpy(&a_lo[i], &c[0], 32);
+              __builtin_memcpy(&a_hi[i], &c[2], 32);
+            }
+          }
+#pragma unroll
+          for (int j = 0; j < kWaveTokTiles; ++j) {
+            if constexpr (partial) {
+              if (token_of(((wave_tok * kWaveTokTiles) + j) * 16) >= batch)
+                continue;
+            }
+            const int t = (((wave_tok * kWaveTokTiles) + j) * 16) + sub_lane;
+            uint4 c[4];
+            const int bkb = (stage_buf & 1) * BK + kb;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+              c[q] = s_b[bkb][t][swizzle(t, q)];
+            }
+            v16h b_lo;
+            v16h b_hi;
+            __builtin_memcpy(&b_lo, &c[0], 32);
+            __builtin_memcpy(&b_hi, &c[2], 32);
+#pragma unroll
+            for (int i = 0; i < kWaveRowTiles; ++i) {
+              if constexpr (kBf16) {
+                // One K16 chain in K order for every token.
+                acc[i][j] = WmmaBf16(a_lo[i], b_lo, acc[i][j]);
+                acc[i][j] = WmmaBf16(a_hi[i], b_hi, acc[i][j]);
+              } else if constexpr (kHalfWeights) {
+                acc[i][j] = Wmma(a_lo[i], b_lo, acc[i][j]);
+                acc_high[i][j] = Wmma(a_hi[i], b_hi, acc_high[i][j]);
+              } else {
+                acc[i][j] = Wmma(a_lo[i], b_lo, acc[i][j]);
+                acc[i][j] = Wmma(a_hi[i], b_hi, acc[i][j]);
+              }
+            }
+          }
+        }
+      if constexpr (kPipeline) {
+        if (kb0 + BK < num_kb) {
+          commit_stage(stage_buf ^ 1);
+        }
+        stage_buf ^= 1;
+        __syncthreads();
       }
-      // Keeps the next stage's loads ahead of the matrix work: scheduled
-      // freely, the compiler sinks them below it and the commit waits on
-      // the full memory latency.
-      __builtin_amdgcn_sched_barrier(0);
+    }
+    } else {
+      fetch_stage(0);
+      for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
+        commit_stage(0);
+        __syncthreads();
+        if (kb0 + BK < num_kb) {
+          fetch_stage(kb0 + BK);
+        }
+        __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-      for (int kb = 0; kb < BK; ++kb) {
-        v16h a_lo[kWaveRowTiles];
-        v16h a_hi[kWaveRowTiles];
-        if constexpr (kRegisterWeights) {
-          using v8u = __attribute__((__vector_size__(32))) std::uint32_t;
-          const v8u own_lo = __builtin_bit_cast(v8u, own_a_lo[kb]);
-          const v8u own_hi = __builtin_bit_cast(v8u, own_a_hi[kb]);
-          v8u peer_lo;
-          v8u peer_hi;
+        for (int kb = 0; kb < BK; ++kb) {
+          v16h a_lo[kWaveRowTiles];
+          v16h a_hi[kWaveRowTiles];
+          if constexpr (kRegisterWeights) {
+            using v8u = __attribute__((__vector_size__(32))) std::uint32_t;
+            const v8u own_lo = __builtin_bit_cast(v8u, own_a_lo[kb]);
+            const v8u own_hi = __builtin_bit_cast(v8u, own_a_hi[kb]);
+            v8u peer_lo;
+            v8u peer_hi;
 #pragma unroll
-          for (int q = 0; q < 8; ++q) {
-            peer_lo[q] = XorLane(own_lo[q], 16);
-            peer_hi[q] = XorLane(own_hi[q], 16);
+            for (int q = 0; q < 8; ++q) {
+              peer_lo[q] = XorLane(own_lo[q], 16);
+              peer_hi[q] = XorLane(own_hi[q], 16);
+            }
+#pragma unroll
+            for (int i = 0; i < kWaveRowTiles; ++i) {
+              a_lo[i] =
+                  __builtin_bit_cast(v16h, half_id == i ? own_lo : peer_lo);
+              a_hi[i] =
+                  __builtin_bit_cast(v16h, half_id == i ? own_hi : peer_hi);
+            }
+          } else {
+#pragma unroll
+            for (int i = 0; i < kWaveRowTiles; ++i) {
+              const int row = (((wave_row * kWaveRowTiles) + i) * 16) + sub_lane;
+              uint4 c[4];
+#pragma unroll
+              for (int q = 0; q < 4; ++q) {
+                c[q] = s_a[kb][row][swizzle(row, q)];
+              }
+              __builtin_memcpy(&a_lo[i], &c[0], 32);
+              __builtin_memcpy(&a_hi[i], &c[2], 32);
+            }
           }
 #pragma unroll
-          for (int i = 0; i < kWaveRowTiles; ++i) {
-            a_lo[i] = __builtin_bit_cast(v16h, half_id == i ? own_lo : peer_lo);
-            a_hi[i] = __builtin_bit_cast(v16h, half_id == i ? own_hi : peer_hi);
-          }
-        } else {
-#pragma unroll
-          for (int i = 0; i < kWaveRowTiles; ++i) {
-            const int row = (((wave_row * kWaveRowTiles) + i) * 16) + sub_lane;
+          for (int j = 0; j < kWaveTokTiles; ++j) {
+            if constexpr (partial) {
+              if (token_of(((wave_tok * kWaveTokTiles) + j) * 16) >= batch)
+                continue;
+            }
+            const int t = (((wave_tok * kWaveTokTiles) + j) * 16) + sub_lane;
             uint4 c[4];
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
-              c[q] = s_a[kb][row][swizzle(row, q)];
+              c[q] = s_b[kb][t][swizzle(t, q)];
             }
-            __builtin_memcpy(&a_lo[i], &c[0], 32);
-            __builtin_memcpy(&a_hi[i], &c[2], 32);
-          }
-        }
+            v16h b_lo;
+            v16h b_hi;
+            __builtin_memcpy(&b_lo, &c[0], 32);
+            __builtin_memcpy(&b_hi, &c[2], 32);
 #pragma unroll
-        for (int j = 0; j < kWaveTokTiles; ++j) {
-          if constexpr (partial) {
-            if (token_of(((wave_tok * kWaveTokTiles) + j) * 16) >= batch)
-              continue;
-          }
-          const int t = (((wave_tok * kWaveTokTiles) + j) * 16) + sub_lane;
-          uint4 c[4];
-#pragma unroll
-          for (int q = 0; q < 4; ++q) {
-            c[q] = s_b[kb][t][swizzle(t, q)];
-          }
-          v16h b_lo;
-          v16h b_hi;
-          __builtin_memcpy(&b_lo, &c[0], 32);
-          __builtin_memcpy(&b_hi, &c[2], 32);
-#pragma unroll
-          for (int i = 0; i < kWaveRowTiles; ++i) {
-            if constexpr (kBf16) {
-              // One K16 chain in K order for every token.
-              acc[i][j] = WmmaBf16(a_lo[i], b_lo, acc[i][j]);
-              acc[i][j] = WmmaBf16(a_hi[i], b_hi, acc[i][j]);
-            } else if constexpr (kHalfWeights) {
-              acc[i][j] = Wmma(a_lo[i], b_lo, acc[i][j]);
-              acc_high[i][j] = Wmma(a_hi[i], b_hi, acc_high[i][j]);
-            } else {
-              acc[i][j] = Wmma(a_lo[i], b_lo, acc[i][j]);
-              acc[i][j] = Wmma(a_hi[i], b_hi, acc[i][j]);
+            for (int i = 0; i < kWaveRowTiles; ++i) {
+              if constexpr (kBf16) {
+                acc[i][j] = WmmaBf16(a_lo[i], b_lo, acc[i][j]);
+                acc[i][j] = WmmaBf16(a_hi[i], b_hi, acc[i][j]);
+              } else if constexpr (kHalfWeights) {
+                acc[i][j] = Wmma(a_lo[i], b_lo, acc[i][j]);
+                acc_high[i][j] = Wmma(a_hi[i], b_hi, acc_high[i][j]);
+              } else {
+                acc[i][j] = Wmma(a_lo[i], b_lo, acc[i][j]);
+                acc[i][j] = Wmma(a_hi[i], b_hi, acc[i][j]);
+              }
             }
           }
         }
+        __syncthreads();
       }
-      __syncthreads();
     }
   };
   if constexpr (kSsmConv || kStrided) {
@@ -2877,12 +2988,15 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   }
 
   if constexpr (kHcMix) {
-    static_assert(BM == 256 && BN == 128 && BK == 1 && WM == 4 && WN == 2);
+    static_assert(BM == 256 && BN == 128 &&
+                  ((BK == 1 && WM == 4 && WN == 2) ||
+                   ((BK == 1 || BK == 2) && WM == 8 && WN == 1)));
     constexpr unsigned kHiddenTile = BM / 4;
     constexpr unsigned kStreamStride = kHiddenTile + 1;
     constexpr unsigned kPlane = 16 * kStreamStride;
-    static_assert(4 * kPlane * sizeof(float) <= sizeof(s_lds));
-    float* gates = reinterpret_cast<float*>(s_lds);
+    constexpr unsigned kBankFloats = 4 * kPlane;
+    static_assert(2 * kBankFloats * sizeof(float) <= sizeof(s_lds));
+    float* gates_base = reinterpret_cast<float*>(s_lds);
     const std::size_t hidden = m / 4;
     // A half-wave writes one token per step; its xn rows load a step ahead.
     const unsigned token_in_tile = tid / (kHiddenTile / 4);
@@ -2908,6 +3022,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
 #pragma unroll
       for (int token_group = 0; token_group < WN; ++token_group) {
         const int step = j * WN + token_group;
+        float* gates = gates_base + ((step & 1) * kBankFloats);
         uint2 xn_raw[4];
         __builtin_memcpy(xn_raw, xn_next, sizeof(xn_raw));
         if (step + 1 < kWaveTokTiles * WN)
@@ -2982,7 +3097,6 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
             }
           }
         }
-        __syncthreads();
       }
     }
     return;
@@ -3167,11 +3281,11 @@ bool AttentionF16GemmImpl(const void* weights, const __half* input,
                                          keys,    values,  position, theta,
                                          eps,     rope,    yarn,     kv_heads};
   // One 256-row tile per query, gate, key or value head (52; 26 on a TP2
-  // rank). Four row tiles per token tile in launch order share each
-  // activation tile's read (8.8 to 7.9 ms at 4,096 tokens); the group must
-  // divide the tile count, so a TP2 rank pairs them. One K block per LDS
-  // stage halves the stage to 24 KB, so three blocks share a WGP instead of
-  // two (7.8 to 7.3 ms); the K order is unchanged.
+  // rank). Row tiles of one token tile are grouped in launch order to share
+  // each activation tile's read: six rows for 36-tile Qwen4, otherwise four
+  // where the group divides the tile count, with TP2 pairs as the fallback.
+  // One K block per LDS stage halves the stage to 24 KB, so three blocks
+  // share a WGP instead of two (7.8 to 7.3 ms); the K order is unchanged.
   // Query and gate rows per head, then the key and the value heads.
   const unsigned row_tiles = 2 * (heads + kv_heads);
   const std::size_t rows = std::size_t{row_tiles} * 256;
@@ -3179,10 +3293,17 @@ bool AttentionF16GemmImpl(const void* weights, const __half* input,
   const bool quads = row_tiles % 4 == 0;
   if (yarn.enabled != 0) {
     if (quads) {
-      LaunchDense<DenseKernel<kW, 256, 128, kW != 0 ? 2 : 1, 8, 1, 4, false,
-                              false, true, false, false, false, true>>(
-          grid, dim3(kThreads), stream, weights, input, nullptr, n_tokens, rows,
-          hidden, nullptr, nullptr, nullptr, nullptr, nullptr, output);
+      if (row_tiles % 6 == 0) {
+        LaunchDense<DenseKernel<kW, 256, 128, kW != 0 ? 2 : 1, 8, 1, 6, false,
+                                false, true, false, false, false, true>>(
+            grid, dim3(kThreads), stream, weights, input, nullptr, n_tokens,
+            rows, hidden, nullptr, nullptr, nullptr, nullptr, nullptr, output);
+      } else {
+        LaunchDense<DenseKernel<kW, 256, 128, kW != 0 ? 2 : 1, 8, 1, 4, false,
+                                false, true, false, false, false, true>>(
+            grid, dim3(kThreads), stream, weights, input, nullptr, n_tokens,
+            rows, hidden, nullptr, nullptr, nullptr, nullptr, nullptr, output);
+      }
     } else {
       LaunchDense<DenseKernel<kW, 256, 128, kW != 0 ? 2 : 1, 8, 1, 2, false,
                               false, true, false, false, false, true>>(
@@ -3192,10 +3313,17 @@ bool AttentionF16GemmImpl(const void* weights, const __half* input,
     return true;
   }
   if (quads) {
-    LaunchDense<DenseKernel<kW, 256, 128, kW != 0 ? 2 : 1, 8, 1, 4, false,
-                            false, true>>(
-        grid, dim3(kThreads), stream, weights, input, nullptr, n_tokens, rows,
-        hidden, nullptr, nullptr, nullptr, nullptr, nullptr, output);
+    if (row_tiles % 6 == 0) {
+      LaunchDense<DenseKernel<kW, 256, 128, kW != 0 ? 2 : 1, 8, 1, 6, false,
+                              false, true>>(
+          grid, dim3(kThreads), stream, weights, input, nullptr, n_tokens, rows,
+          hidden, nullptr, nullptr, nullptr, nullptr, nullptr, output);
+    } else {
+      LaunchDense<DenseKernel<kW, 256, 128, kW != 0 ? 2 : 1, 8, 1, 4, false,
+                              false, true>>(
+          grid, dim3(kThreads), stream, weights, input, nullptr, n_tokens, rows,
+          hidden, nullptr, nullptr, nullptr, nullptr, nullptr, output);
+    }
   } else {
     LaunchDense<DenseKernel<kW, 256, 128, kW != 0 ? 2 : 1, 8, 1, 2, false,
                             false, true>>(
@@ -3233,6 +3361,39 @@ bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
   });
 }
 
+// Reorders HcMix's interleaved Q8_0 rows into the [tile][K block][row in
+// tile] layout read by the register-weight kernel, so adjacent lanes fetch
+// adjacent rows. Each row's scale and codes stay together.
+__global__ void HcFragUpQ8Kernel(const std::uint8_t* __restrict__ src,
+                                std::uint8_t* __restrict__ dst,
+                                std::uint32_t m, std::uint32_t num_kb) {
+  const std::uint32_t p = blockIdx.x * blockDim.x + threadIdx.x;
+  if (p >= m) return;
+  const std::uint32_t quarter = m / 4U;
+  const std::uint32_t stream = p / quarter;
+  const std::uint32_t h = p - stream * quarter;
+  const std::uint32_t row = h * 4U + stream;
+  const std::uint32_t tile = row / 256U;
+  const std::uint32_t row_in = row - tile * 256U;
+  const std::uint8_t* s = src + static_cast<std::size_t>(p) * num_kb * 34U;
+#pragma unroll
+  for (std::uint32_t kb = 0; kb < num_kb; ++kb) {
+    const std::uint32_t di =
+        ((tile * num_kb + kb) * 256U + row_in) * 34U;
+    std::uint8_t* d = dst + di;
+    const std::uint8_t* sb = s + kb * 34U;
+    const auto* sd = reinterpret_cast<const std::uint16_t*>(sb);
+    auto* dd = reinterpret_cast<std::uint16_t*>(d);
+    dd[0] = sd[0];
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      std::uint32_t v;
+      __builtin_memcpy(&v, sb + 2 + w * 4, 4);
+      __builtin_memcpy(d + 2 + w * 4, &v, 4);
+    }
+  }
+}
+
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
@@ -3245,16 +3406,34 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
     return false;
   }
   const dim3 grid((n_tokens + 127) / 128, 4 * hidden / 256);
+  const std::uint32_t m = 4 * hidden;
+  const std::uint32_t num_kb = rank / 32;
+  const std::size_t ordered_bytes =
+      static_cast<std::size_t>(m) * num_kb * 34U;
+  // Per-thread scratch for this call's fragment-order weight copy; grown
+  // shapes release the previous block before reallocating.
+  static thread_local void* ordered = nullptr;
+  static thread_local std::size_t ordered_cap = 0;
+  if (ordered_cap < ordered_bytes) {
+    if (ordered != nullptr) (void)hipFree(ordered);
+    ordered = nullptr;
+    if (hipMalloc(&ordered, ordered_bytes) != hipSuccess) return false;
+    ordered_cap = ordered_bytes;
+  }
+  hipLaunchKernelGGL(HcFragUpQ8Kernel, dim3((m + 255) / 256),
+                     dim3(kThreads), 0, stream,
+                     static_cast<const std::uint8_t*>(up),
+                     static_cast<std::uint8_t*>(ordered), m, num_kb);
   if (grid.y == 32) {
     // Qwen4-35B-A3B's 8192 rows: all 32 row tiles of a token tile in launch
     // order share its activation tile. Only the launch order changes.
-    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 32, true>), grid,
-                       dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                       4 * hidden, rank, xn, mixed_half, mixed_q8);
+    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 8, 1, 32, true>), grid,
+                       dim3(kThreads), 0, stream, ordered, low_rank, mixed,
+                       n_tokens, 4 * hidden, rank, xn, mixed_half, mixed_q8);
   } else {
-    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
-                       dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                       4 * hidden, rank, xn, mixed_half, mixed_q8);
+    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 8, 1, 8, true>), grid,
+                       dim3(kThreads), 0, stream, ordered, low_rank, mixed,
+                       n_tokens, 4 * hidden, rank, xn, mixed_half, mixed_q8);
   }
   if (inject_w != nullptr) {
     const dim3 inject_grid(HcInjectPartsVec4(hidden), n_tokens);
@@ -3485,7 +3664,8 @@ bool DenseF16SsmGemmImpl(const void* w, const __half* x, const float* conv_w,
   if (gpu_rows > m || gpu_rows % 256 != 0) {
     return false;
   }
-  // Row-tile pairs per token tile in launch order (-0.9 %).
+  // Four row tiles per token tile in launch order; every known geometry has
+  // a tile count divisible by four.
   const unsigned token_tiles = (n_tokens + 127) / 128;
   // gpu_rows < m: the tail rows [gpu_rows, m) belong to another device (the
   // NPU computes the Z projection). The GPU computes only the first gpu_rows
@@ -3493,13 +3673,13 @@ bool DenseF16SsmGemmImpl(const void* w, const __half* x, const float* conv_w,
   // so the conv boundary below reads GPU-produced QKV rows only.
   const bool tail_elsewhere = gpu_rows < m;
   if (tail_elsewhere) {
-    LaunchDense<DenseKernel<kW, 256, 128, 2, 8, 1, 2, false, true>>(
+    LaunchDense<DenseKernel<kW, 256, 128, 2, 8, 1, 4, false, true>>(
         dim3(token_tiles, gpu_rows / 256), dim3(kThreads), stream, w, x, qkvz,
         n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
         AttentionProjectionOutput{}, checkpoints, 0, 0, channels);
   } else {
     const unsigned qkv_tiles = z_stream != nullptr ? channels / 256 : m / 256;
-    LaunchDense<DenseKernel<kW, 256, 128, 2, 8, 1, 2, false, true>>(
+    LaunchDense<DenseKernel<kW, 256, 128, 2, 8, 1, 4, false, true>>(
         dim3(token_tiles, qkv_tiles), dim3(kThreads), stream, w, x, qkvz,
         n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
         AttentionProjectionOutput{}, checkpoints, 0, 0, channels);
@@ -3510,7 +3690,7 @@ bool DenseF16SsmGemmImpl(const void* w, const __half* x, const float* conv_w,
       if (hipEventRecord(z_start, stream) != hipSuccess ||
           hipStreamWaitEvent(z_stream, z_start, 0) != hipSuccess)
         z_stream = stream;
-      LaunchDense<DenseKernel<kW, 256, 128, 2, 8, 1, 2, false, true>>(
+      LaunchDense<DenseKernel<kW, 256, 128, 2, 8, 1, 4, false, true>>(
           dim3(token_tiles, m / 256 - qkv_tiles), dim3(kThreads), z_stream, w,
           x, qkvz, n_tokens, m, k, nullptr, nullptr, nullptr, conv_w, convolved,
           AttentionProjectionOutput{}, checkpoints, 0, qkv_tiles, channels);

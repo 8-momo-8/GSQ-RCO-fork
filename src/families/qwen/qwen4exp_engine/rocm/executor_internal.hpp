@@ -506,6 +506,10 @@ struct NpuGroupPlan {
 };
 
 constexpr std::uint32_t kNpuPartialMinRows = 1024;
+/// Whole-projection NPU offload (and its lazy open) starts at 8192 rows:
+/// below this the single-bank runtime-M path is slower than the GPU and
+/// changes block-float rounding; two-bank already covers >=8192.
+constexpr std::uint32_t kNpuWholeMinRows = 8192;
 
 /// Zeroes the F16 activation rows between the last valid row and the padded
 /// end of a partial group, so the NPU never reads stale data.
@@ -556,9 +560,10 @@ inline bool PlanNpuGroups(const DeviceModel& model, const NpuGemm& npu,
 /// 3,706 tok/s) because nothing else could proceed beside it. Chunks are
 /// 512-row multiples of at most 4096 rows; NPU chunks resolve through
 /// DeviceModel::NpuProgramFor (runtime-M partial programs, min 1024).
-/// Returns false (caller falls back) for n < 4096 or unsatisfiable splits:
-/// measured pp2048/pp4096 whole-offload was neutral-to-negative vs the
-/// z-offload path, while pp8192+ (with two-bank) gained 7-10%.
+/// Returns false (caller falls back) for n < kNpuWholeMinRows (8192) or
+/// unsatisfiable splits: measured pp2048/pp4096 whole-offload was
+/// neutral-to-negative vs the z-offload path, while pp8192+ (with two-bank)
+/// gained 7-10%.
 struct NpuWholePlan {
   std::array<std::uint32_t, 16> offset{};
   std::array<std::uint32_t, 16> rows{};
@@ -573,12 +578,10 @@ inline bool PlanNpuWhole(const DeviceModel& model, const NpuGemm& npu,
                          NpuWholePlan* plan) {
   *plan = {};
   const std::uint32_t max_rows = npu.tokens();
-  // IQ-expert (GSQ-RCO) builds keep 4096..8191-token prompts on the exact
-  // GPU path: whole-projection block-float rounding can flip near-tie
-  // greedies there (measured code_4k) while the prefill gain is small.
-  // Two-bank already carries the >=8192 range.
-  const std::uint32_t min_rows = model.HasIqExperts() ? 8192u : 4096u;
-  if (n < min_rows || max_rows == 0 || buffers < 2)
+  // Keep sub-8192 prompts on the exact GPU path: the one-bank runtime-M path
+  // measured slower than HIP and its block-float rounding can flip near-tie
+  // greedies; two-bank already carries the >=8192 range.
+  if (n < kNpuWholeMinRows || max_rows == 0 || buffers < 2)
     return false;
   // At least two chunks (GPU even, NPU odd) and at most one chunk per
   // buffer; the largest chunk fits one NPU program.

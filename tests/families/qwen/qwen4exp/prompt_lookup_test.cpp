@@ -1,5 +1,6 @@
 #include "src/runtime/speculative/prompt_lookup.hpp"
 
+#include <array>
 #include <cstdint>
 #include <iostream>
 #include <span>
@@ -558,6 +559,230 @@ void CheckSpliceLongLine() {
           "a line longer than kSpliceMaxField before the run was spliced");
 }
 
+// Counter-aware lookup proposes the next increment of a recurring identifier
+// or line number only when two earlier occurrences establish +1 and unchanged
+// context anchors both sides of the number. The target still verifies every
+// token, so this is proposal-only.
+void CheckCounterIncrement() {
+  const std::array<std::int32_t, 10> digits = {100, 101, 102, 103, 104,
+                                               105, 106, 107, 108, 109};
+  const std::vector<std::int32_t> prefix = {10, 20, 30};
+  const std::vector<std::int32_t> template_tail = {40, 50, 60};
+  const std::int32_t separator = 70;
+  const auto number = [&](int value) {
+    std::vector<std::int32_t> out;
+    const std::string text = std::to_string(value);
+    for (const char c : text)
+      out.push_back(digits[static_cast<std::size_t>(c - '0')]);
+    return out;
+  };
+  const auto add_line = [&](std::vector<std::int32_t>& tokens, int value) {
+    tokens.insert(tokens.end(), prefix.begin(), prefix.end());
+    const auto ds = number(value);
+    tokens.insert(tokens.end(), ds.begin(), ds.end());
+    tokens.insert(tokens.end(), template_tail.begin(), template_tail.end());
+    tokens.push_back(separator);
+  };
+  Lookup lookup;
+  std::vector<std::int32_t> committed;
+  add_line(committed, 1);
+  add_line(committed, 2);
+  committed.insert(committed.end(), prefix.begin(), prefix.end());
+  lookup.Extend(committed);
+  // The greedy anchor is already the next number's first digit; its consumed
+  // prefix leaves the template to copy after the extrapolated value.
+  const std::vector<std::int32_t> tail = {digits[3]};
+  std::vector<std::int32_t> out;
+  bool rewrote = false;
+  const auto match =
+      lookup.FindCounter(committed, tail, 1, false, digits, 64, out, &rewrote);
+  std::vector<std::int32_t> want = template_tail;
+  want.push_back(separator);
+  want.insert(want.end(), prefix.begin(), prefix.end());
+  Require(match.length >= Lookup::kCounterMinAnchor && !rewrote && out == want,
+          "a consumed single-token increment was not bridged to its template");
+  // A proposal beginning at the counter itself (no consumed digit).
+  std::vector<std::int32_t> before = committed;
+  before.resize(before.size() - prefix.size());
+  lookup.Extend(before);
+  out.clear();
+  rewrote = false;
+  const auto before_match =
+      lookup.FindCounter(before, prefix, 1, false, digits, 64, out, &rewrote);
+  std::vector<std::int32_t> want_full = {digits[3]};
+  want_full.insert(want_full.end(), template_tail.begin(), template_tail.end());
+  want_full.push_back(separator);
+  Require(before_match.length >= Lookup::kCounterMinAnchor && rewrote &&
+              out == want_full,
+          "a counter at the proposal start was not extrapolated");
+
+  // Two-token carry 18 -> 19 -> 20 and 19 -> 20 -> 21.
+  Lookup carry;
+  committed.clear();
+  add_line(committed, 18);
+  add_line(committed, 19);
+  committed.insert(committed.end(), prefix.begin(), prefix.end());
+  carry.Extend(committed);
+  out.clear();
+  rewrote = false;
+  const std::vector<std::int32_t> carry_tail = {digits[2]};
+  const auto carry_match = carry.FindCounter(committed, carry_tail, 1, false,
+                                             digits, 64, out, &rewrote);
+  std::vector<std::int32_t> carry_want = {digits[0]};
+  carry_want.insert(carry_want.end(), template_tail.begin(),
+                    template_tail.end());
+  carry_want.push_back(separator);
+  carry_want.insert(carry_want.end(), prefix.begin(), prefix.end());
+  Require(carry_match.length >= Lookup::kCounterMinAnchor && rewrote &&
+              out == carry_want,
+          "the 19 -> 20 carry was not extrapolated");
+
+  Lookup carry_next;
+  committed.clear();
+  add_line(committed, 19);
+  add_line(committed, 20);
+  committed.insert(committed.end(), prefix.begin(), prefix.end());
+  carry_next.Extend(committed);
+  out.clear();
+  rewrote = false;
+  const auto carry_next_match = carry_next.FindCounter(
+      committed, carry_tail, 1, false, digits, 64, out, &rewrote);
+  carry_want = {digits[1]};
+  carry_want.insert(carry_want.end(), template_tail.begin(),
+                    template_tail.end());
+  carry_want.push_back(separator);
+  carry_want.insert(carry_want.end(), prefix.begin(), prefix.end());
+  Require(carry_next_match.length >= Lookup::kCounterMinAnchor && rewrote &&
+              out == carry_want,
+          "the 20 -> 21 carry was not extrapolated");
+
+  // A carry that grows the token count (9 -> 10) emits the remaining digit
+  // and still anchors the template.
+  Lookup digit_growth;
+  committed.clear();
+  add_line(committed, 8);
+  add_line(committed, 9);
+  committed.insert(committed.end(), prefix.begin(), prefix.end());
+  digit_growth.Extend(committed);
+  out.clear();
+  rewrote = false;
+  const std::vector<std::int32_t> one_tail = {digits[1]};
+  const auto growth_match = digit_growth.FindCounter(
+      committed, one_tail, 1, false, digits, 64, out, &rewrote);
+  std::vector<std::int32_t> growth_want = {digits[0]};
+  growth_want.insert(growth_want.end(), template_tail.begin(),
+                     template_tail.end());
+  growth_want.push_back(separator);
+  growth_want.insert(growth_want.end(), prefix.begin(), prefix.end());
+  Require(growth_match.length >= Lookup::kCounterMinAnchor && rewrote &&
+              out == growth_want,
+          "the 9 -> 10 growth increment was not extrapolated");
+
+  // A counter after the start of the continuation (the next line after a
+  // line break) is rewritten from two previous line ends.
+  Lookup later;
+  committed.clear();
+  add_line(committed, 1);
+  add_line(committed, 2);
+  add_line(committed, 3);
+  later.Extend(committed);
+  out.clear();
+  rewrote = false;
+  const std::vector<std::int32_t> line_anchor = {prefix[0]};
+  const auto later_match = later.FindCounter(committed, line_anchor, 1, false,
+                                             digits, 64, out, &rewrote);
+  std::vector<std::int32_t> later_want = {prefix[1], prefix[2], digits[4]};
+  later_want.insert(later_want.end(), template_tail.begin(),
+                    template_tail.end());
+  later_want.push_back(separator);
+  Require(later_match.length >= Lookup::kCounterMinAnchor && rewrote &&
+              out == later_want,
+          "a later incrementing run was not extrapolated");
+
+  // A divergence after the counter is not extrapolated: the template anchors
+  // differ in their second token.
+  Lookup diverged;
+  committed.clear();
+  add_line(committed, 1);
+  committed.insert(committed.end(), prefix.begin(), prefix.end());
+  const auto second = number(2);
+  committed.insert(committed.end(), second.begin(), second.end());
+  committed.insert(committed.end(), {40, 51, 60, separator});
+  committed.insert(committed.end(), prefix.begin(), prefix.end());
+  diverged.Extend(committed);
+  out.clear();
+  Require(
+      diverged.FindCounter(committed, tail, 1, false, digits, 64, out).length ==
+              0 &&
+          out.empty(),
+      "a changed template anchor still extrapolated");
+
+  // Only one previous occurrence, a non-unit gap and too short an anchor do
+  // not extrapolate.
+  Lookup one;
+  committed.clear();
+  add_line(committed, 2);
+  committed.insert(committed.end(), prefix.begin(), prefix.end());
+  one.Extend(committed);
+  out.clear();
+  Require(
+      one.FindCounter(committed, tail, 1, false, digits, 64, out).length == 0 &&
+          out.empty(),
+      "one previous occurrence extrapolated");
+  Lookup gap;
+  committed.clear();
+  add_line(committed, 1);
+  committed.insert(committed.end(), prefix.begin(), prefix.end());
+  const auto third = number(3);
+  committed.insert(committed.end(), third.begin(), third.end());
+  committed.insert(committed.end(), template_tail.begin(), template_tail.end());
+  committed.push_back(separator);
+  committed.insert(committed.end(), prefix.begin(), prefix.end());
+  gap.Extend(committed);
+  out.clear();
+  Require(
+      gap.FindCounter(committed, tail, 1, false, digits, 64, out).length == 0 &&
+          out.empty(),
+      "a non-unit increment extrapolated");
+  Lookup short_anchor;
+  const std::vector<std::int32_t> two_token_prefix = {10, 20};
+  committed.clear();
+  for (int value = 1; value <= 2; ++value) {
+    committed.insert(committed.end(), {value == 1 ? 80 : 81});
+    committed.insert(committed.end(), two_token_prefix.begin(),
+                     two_token_prefix.end());
+    const auto ds = number(value);
+    committed.insert(committed.end(), ds.begin(), ds.end());
+    committed.insert(committed.end(), template_tail.begin(),
+                     template_tail.end());
+    committed.push_back(separator);
+  }
+  committed.insert(committed.end(), {82});
+  committed.insert(committed.end(), two_token_prefix.begin(),
+                   two_token_prefix.end());
+  short_anchor.Extend(committed);
+  out.clear();
+  Require(short_anchor.FindCounter(committed, tail, 1, false, digits, 64, out)
+                      .length == 0 &&
+              out.empty(),
+          "an unanchored two-token prefix extrapolated");
+
+  // A strict copy (low copy trust beside DFlash2) requires the sampled match
+  // gate instead of the short counter anchor.
+  Lookup strict;
+  committed.clear();
+  add_line(committed, 1);
+  add_line(committed, 2);
+  committed.insert(committed.end(), prefix.begin(), prefix.end());
+  strict.Extend(committed);
+  out.clear();
+  Require(
+      strict.FindCounter(committed, tail, 1, true, digits, 64, out).length ==
+              0 &&
+          out.empty(),
+      "a strict copy extrapolated from a short anchor");
+}
+
 // FindIn matches the context against another source (a view of it): the
 // context's own history is not searched, and the proposal indexes the view.
 void CheckFindInView() {
@@ -628,6 +853,7 @@ int main() {
     CheckNoMatch();
     CheckSplice();
     CheckSpliceLongLine();
+    CheckCounterIncrement();
     CheckFindInView();
     CheckNumberedLines();
   } catch (const std::exception& e) {

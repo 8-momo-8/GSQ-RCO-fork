@@ -45,6 +45,7 @@ gufo_extension_target(
     gufo_ext_core
     gufo_core
     gufo_ext_hip
+    gufo_qwen_dflash2
     hip::host
     Threads::Threads
 )

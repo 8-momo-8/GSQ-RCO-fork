@@ -65,6 +65,20 @@ int qwen4exp_mmq_q6_K_head_wmma_preq(const void* W, const void* X_q8, float* out
 // Rows per qwen4exp_mmq_q6_K_head_wmma_preq launch (32).
 int qwen4exp_mmq_q6_K_head_rows(void);
 
+// Fused greedy argmax of the Q6_K output head: the same projection and exact
+// logit arithmetic as qwen4exp_mmq_q6_K_head_wmma_preq, writing per-workgroup
+// {float value; int32_t index} partials (8 bytes, ArgmaxCandidate layout) at
+// partials[token * parts + block] instead of full logits. parts is
+// qwen4exp_mmq_q6_K_head_argmax_parts(M, N, K). partials holds N * parts
+// candidates; out holds N candidates.
+int qwen4exp_mmq_q6_K_head_argmax_parts(int M, int N, int K);
+int qwen4exp_mmq_q6_K_head_wmma_argmax_preq(const void* W, const void* X_q8,
+                                            void* partials, int M, int N, int K,
+                                            hipStream_t stream);
+int qwen4exp_mmq_q6_K_head_argmax_finish_preq(const void* partials, void* out,
+                                              int N, int parts,
+                                              hipStream_t stream);
+
 // One caller-quantized row of the Q4_K draft head through its two-bit
 // sketch (mul_mat_vec_q4k_sketch_dispatch): rows within `margin` of the
 // largest sketch logit get the exact qwen4exp_mmq_q4_K_dense_vec_preq logit.

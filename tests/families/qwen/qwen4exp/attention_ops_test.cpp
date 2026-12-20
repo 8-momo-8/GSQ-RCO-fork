@@ -1331,6 +1331,186 @@ void CheckChunks(std::uint32_t n, std::uint32_t split) {
     throw std::runtime_error("attention depends on prefill chunk boundary");
 }
 
+double g_packed8_worst[4] = {};
+std::size_t g_packed8_differing[4] = {};
+
+/// Runs one packed-eight / legacy comparison for Qwen4 geometry. `kind` 0 is
+/// the dense window (no mask); 1 is a dense selection mask at a sparse
+/// position (every complete block selected, so the four- and eight-row unions
+/// coincide and the bytes must match); 2 is a random sparse selection and
+/// 3 a budget-bounded sparse selection.
+void CheckPacked8(std::uint32_t n_tokens, std::uint32_t start_pos,
+                  std::uint32_t kind, std::uint32_t seed) {
+  const std::uint32_t n_kv = start_pos + n_tokens;
+  const std::uint32_t max_blocks = (n_kv + kRatio - 1) / kRatio;
+  const std::uint32_t mask_words = (max_blocks + 31) / 32;
+  const std::size_t q_count = static_cast<std::size_t>(n_tokens) * kQWidth;
+  const std::size_t kv_count = static_cast<std::size_t>(n_kv) * kKvWidth;
+  const auto qv = MakeValues(q_count, seed, 4.0F);
+  const auto gate = MakeValues(q_count, seed ^ 0x5555U, 3.0F);
+  std::vector<__half> kh(kv_count), vh(kv_count);
+  {
+    const auto kf = MakeValues(kv_count, seed ^ 0xAAAAU, 1.0F);
+    const auto vf = MakeValues(kv_count, seed ^ 0x3333U, 1.0F);
+    for (std::size_t i = 0; i < kv_count; ++i) {
+      kh[i] = __float2half(kf[i]);
+      vh[i] = __float2half(vf[i]);
+    }
+  }
+  std::vector<std::uint32_t> mask(static_cast<std::size_t>(n_tokens) *
+                                  mask_words);
+  if (kind != 0) {
+    std::uint32_t state = seed ^ 0x77777777U;
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+      const std::uint32_t complete = (start_pos + t + 1) / kRatio;
+      std::uint32_t* row =
+          mask.data() + static_cast<std::size_t>(t) * mask_words;
+      if (kind == 1) {
+        for (std::uint32_t b = 0; b < complete; ++b)
+          row[b / 32] |= 1U << (b % 32);
+      } else if (kind == 3) {
+        std::uint32_t selected = 0;
+        const std::uint32_t want = std::min(512U, complete);
+        while (selected < want) {
+          const auto block = NextRandom(&state) % complete;
+          auto& word = row[block / 32];
+          const auto bit = 1U << (block % 32);
+          if ((word & bit) == 0) {
+            word |= bit;
+            ++selected;
+          }
+        }
+      } else {
+        for (std::uint32_t w = 0; w < mask_words; ++w) {
+          std::uint32_t word = NextRandom(&state) & NextRandom(&state);
+          word &= NextRandom(&state) & NextRandom(&state);
+          row[w] = word;
+        }
+        // Keep bits past this row's complete blocks clear so the mask follows
+        // Attention's contract.
+        for (std::uint32_t b = complete; b < mask_words * 32; ++b)
+          row[b / 32] &= ~(1U << (b % 32));
+      }
+    }
+  }
+  HipBuffer<float> d_q(q_count), d_gate(q_count);
+  HipBuffer<__half> d_k(kv_count), d_v(kv_count);
+  HipBuffer<std::uint32_t> d_mask(mask.size()), d_pos(1);
+  HipBuffer<float> d_ref(q_count), d_out(q_count);
+  Upload(&d_q, qv);
+  Upload(&d_gate, gate);
+  Upload(&d_k, kh);
+  Upload(&d_v, vh);
+  Upload(&d_mask, mask);
+  Upload(&d_pos, std::vector<std::uint32_t>{start_pos});
+  const std::uint32_t* mask_ptr = kind == 0 ? nullptr : d_mask.get();
+  const bool dense = kind == 0;
+  if (dense) {
+    // Legacy sixteen-query dense vs the packed eight-query dense layout.
+    if (!q::WmmaCausalAttentionDense16(d_q.get(), d_gate.get(), d_k.get(),
+                                       d_v.get(), nullptr, mask_words,
+                                       d_ref.get(), n_tokens, start_pos, 16,
+                                       kKvHeads, kDim, kRatio, nullptr))
+      throw std::runtime_error("legacy dense rejected geometry");
+    if (!q::WmmaCausalAttentionDense8(d_q.get(), d_gate.get(), d_k.get(),
+                                      d_v.get(), nullptr, mask_words,
+                                      d_out.get(), n_tokens, start_pos, 16,
+                                      kKvHeads, kDim, kRatio, nullptr))
+      throw std::runtime_error("packed8 dense rejected geometry");
+  } else {
+    // Existing four-query packed sparse vs the eight-query packed sparse.
+    if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), d_k.get(), d_v.get(),
+                                mask_ptr, mask_words, d_ref.get(), n_tokens,
+                                start_pos, 16, kKvHeads, kDim, kRatio, nullptr))
+      throw std::runtime_error("legacy sparse rejected geometry");
+    if (!q::WmmaCausalAttentionPacked8(d_q.get(), d_gate.get(), d_k.get(),
+                                       d_v.get(), mask_ptr, mask_words,
+                                       d_out.get(), n_tokens, start_pos, 16,
+                                       kKvHeads, kDim, kRatio, nullptr))
+      throw std::runtime_error("packed8 sparse rejected geometry");
+  }
+  CheckHip(hipDeviceSynchronize(), "packed8 attention");
+  const auto ref = Download(&d_ref, q_count);
+  const auto out = Download(&d_out, q_count);
+  for (std::size_t i = 0; i < q_count; ++i) {
+    if (!std::isfinite(out[i]))
+      throw std::runtime_error("packed8 attention output is not finite");
+  }
+  double worst = 0.0;
+  std::size_t differing_bytes = 0;
+  for (std::size_t i = 0; i < q_count; ++i) {
+    if (std::memcmp(&ref[i], &out[i], sizeof(float)) != 0) {
+      ++differing_bytes;
+    }
+    worst = std::max(worst, std::abs(static_cast<double>(ref[i] - out[i])));
+  }
+  g_packed8_worst[kind] = std::max(g_packed8_worst[kind], worst);
+  g_packed8_differing[kind] =
+      std::max(g_packed8_differing[kind], differing_bytes);
+  // The dense-selection mask makes the four- and eight-row unions identical:
+  // the kernels must produce the same bytes. The dense window and sparse
+  // selections only change the union tile grouping, which must stay within
+  // the same FP64 envelope as any WMMA rewrite.
+  if ((kind == 0 || kind == 1) && differing_bytes != 0) {
+    throw std::runtime_error("packed8 attention changed dense bytes at start " +
+                             std::to_string(start_pos) + " n " +
+                             std::to_string(n_tokens));
+  }
+  if (worst > 2e-3) {
+    throw std::runtime_error(
+        "packed8 attention disagrees with four-row at "
+        "start " +
+        std::to_string(start_pos) + " n " + std::to_string(n_tokens) +
+        " worst " + std::to_string(worst));
+  }
+  // Replay determinism.
+  if (dense) {
+    if (!q::WmmaCausalAttentionDense8(d_q.get(), d_gate.get(), d_k.get(),
+                                      d_v.get(), nullptr, mask_words,
+                                      d_ref.get(), n_tokens, start_pos, 16,
+                                      kKvHeads, kDim, kRatio, nullptr))
+      throw std::runtime_error("packed8 dense replay rejected geometry");
+  } else if (!q::WmmaCausalAttentionPacked8(
+                 d_q.get(), d_gate.get(), d_k.get(), d_v.get(), mask_ptr,
+                 mask_words, d_ref.get(), n_tokens, start_pos, 16, kKvHeads,
+                 kDim, kRatio, nullptr)) {
+    throw std::runtime_error("packed8 sparse replay rejected geometry");
+  }
+  CheckHip(hipDeviceSynchronize(), "packed8 replay");
+  const auto replay = Download(&d_ref, q_count);
+  if (std::memcmp(out.data(), replay.data(), q_count * sizeof(float)) != 0)
+    throw std::runtime_error("packed8 attention replay changed the output");
+}
+
+void CheckPacked8All() {
+  std::uint32_t seed = 0x8A5E0000U;
+  // Dense window: row counts across tile and group boundaries, several depths.
+  for (const std::uint32_t start : {0U, 37U, 2047U, 2048U, 8192U}) {
+    for (const std::uint32_t n : {1U, 7U, 8U, 9U, 16U, 17U}) {
+      CheckPacked8(n, start, 0, seed++);
+    }
+  }
+  // Sparse positions: a dense selection mask must match the four-row union
+  // exactly, including around the dense/sparse budget boundary.
+  for (const std::uint32_t start : {0U, 17U, 2047U, 2048U, 4096U, 8192U}) {
+    for (const std::uint32_t n : {1U, 3U, 4U, 7U, 8U, 9U, 16U, 17U}) {
+      CheckPacked8(n, start, 1, seed++);
+    }
+  }
+  // Random sparse selections and the 512-block budget.
+  for (const std::uint32_t start : {1500U, 8192U, 32768U}) {
+    for (const std::uint32_t n : {1U, 5U, 8U, 9U, 16U, 17U}) {
+      CheckPacked8(n, start, 2, seed++);
+      CheckPacked8(n, start, 3, seed++);
+    }
+  }
+  std::cout << "packed8 attention: dense bytes exact, sparse unions qualified"
+            << " (sparse max diff " << g_packed8_worst[2] << " over "
+            << g_packed8_differing[2] << " bytes; bounded max diff "
+            << g_packed8_worst[3] << " over " << g_packed8_differing[3]
+            << " bytes)\n";
+}
+
 void CheckWmmaLiveExtent() {
   HipBuffer<float> qv(kQWidth), gate(kQWidth), out(kQWidth);
   HipBuffer<__half> k(kKvWidth), v(kKvWidth);
@@ -1368,6 +1548,15 @@ int main() {
     CheckRankSlices(7, 65533, true, true, 0x51C6U);
     CheckRankSlices(5, 131069, true, true, 0x51C7U);
     CheckBudgetRows(0xB0D6E7U);
+    {
+      const std::uint32_t saved_heads = kHeads;
+      const std::uint32_t saved_width = kQWidth;
+      kHeads = 16;
+      kQWidth = kHeads * kDim;
+      CheckPacked8All();
+      kHeads = saved_heads;
+      kQWidth = saved_width;
+    }
     CheckWmmaLiveExtent();
     CheckPositionPastMask();
     CheckPreparation(1, 0, 64);

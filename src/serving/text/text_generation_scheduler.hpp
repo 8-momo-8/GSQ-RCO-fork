@@ -95,8 +95,9 @@ public:
     /// False keeps this request's checkpoints out of the disk cache.
     bool cache_persist{true};
     /// False reuses existing prefixes without capturing checkpoints or
-    /// retaining a live frontier.
-    bool cache_capture{true};
+    /// retaining a live frontier. Unset follows `cache_prompt`: a no-cache
+    /// request captures nothing unless it explicitly overrides this field.
+    std::optional<bool> cache_capture;
     std::size_t cache_prefix_tokens{0};
     /// Ends the prefix new prompts are expected to repeat
     /// (TextPreparedPrompt::shared_prefix_tokens), or 0.
