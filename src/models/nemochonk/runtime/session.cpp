@@ -656,10 +656,23 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
         prof_end(22, t_fo);
 
       } else {
+      const bool fused_decode_gdp =
+          l.gdp_fused_qs != nullptr && l.gdp_fused_d != nullptr && n < 32;
+      if (fused_decode_gdp) {
+        auto t_fgd = prof_begin();
+        if (!CheckKernel(
+                nemo_matmul_q8_gdp_fused_tokens(
+                    l.gdp_fused_qs, l.gdp_fused_d, l.gdp_wq.q8_ldq,
+                    ws.normed, n, ws.gdp_q, ws.gdp_k, ws.gdp_v, ws.gdp_gate,
+                    ws.gdp_alpha, ws.gdp_beta_logits),
+                "gdp fused decode", error))
+          return false;
+        prof_end(15, t_fgd);
+      }
       bool npu_qkv = false;
-      if (m.npu_ && l.gdp_wq.npu_id >= 0 && l.gdp_wk.npu_id >= 0 &&
-          l.gdp_wv.npu_id >= 0 && n >= kNpuDenseMinTokens &&
-          !m.npu_->failed()) {
+      if (!fused_decode_gdp && m.npu_ && l.gdp_wq.npu_id >= 0 &&
+          l.gdp_wk.npu_id >= 0 && l.gdp_wv.npu_id >= 0 &&
+          n >= kNpuDenseMinTokens && !m.npu_->failed()) {
         const int ids[3] = {l.gdp_wq.npu_id, l.gdp_wk.npu_id, l.gdp_wv.npu_id};
         float* outs[3] = {ws.gdp_q, ws.gdp_k, ws.gdp_v};
         const uint32_t rows[3] = {l.gdp_wq.rows, l.gdp_wk.rows, l.gdp_wv.rows};
@@ -675,7 +688,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
         }
       }
       auto t_qkv = prof_begin();
-      if (!npu_qkv) {
+      if (!npu_qkv && !fused_decode_gdp) {
         if (!MatmulDensePrepared(l.gdp_wq, ws.normed, ws.gdp_q, n, "gdp wq", error))
           return false;
         if (!MatmulDensePrepared(l.gdp_wk, ws.normed, ws.gdp_k, n, "gdp wk", error))
@@ -702,12 +715,14 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
               ? nullptr
               : gdp_snapshots_ + layer_snapshot_offset + kNGdpStateFloats;
       auto t_ab = prof_begin();
-      if (!MatmulDensePrepared(l.ssm_alpha, ws.normed, ws.gdp_alpha, n,
-                           "gdp alpha", error))
-        return false;
-      if (!MatmulDensePrepared(l.ssm_beta, ws.normed, ws.gdp_beta_logits, n,
-                           "gdp beta", error))
-        return false;
+      if (!fused_decode_gdp) {
+        if (!MatmulDensePrepared(l.ssm_alpha, ws.normed, ws.gdp_alpha, n,
+                             "gdp alpha", error))
+          return false;
+        if (!MatmulDensePrepared(l.ssm_beta, ws.normed, ws.gdp_beta_logits, n,
+                             "gdp beta", error))
+          return false;
+      }
       prof_end(18, t_ab);
       auto t_prep = prof_begin();
       if (!CheckKernel(
@@ -732,7 +747,9 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       prof_end(14, t_rec);
 
       auto t_wg = prof_begin();
-      if (!MatmulDensePrepared(l.gdp_wg, ws.normed, ws.gdp_gate, n, "gdp wg", error))
+      if (!fused_decode_gdp &&
+          !MatmulDensePrepared(l.gdp_wg, ws.normed, ws.gdp_gate, n, "gdp wg",
+                               error))
         return false;
       prof_end(20, t_wg);
       auto t_epi = prof_begin();

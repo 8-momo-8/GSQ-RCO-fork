@@ -5731,6 +5731,135 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_rowsN_tokens_kernel(
   }
 }
 
+// Fused decode GEMV for the pre-fused GDP projection matrix
+// [q(3072), k(9216), v(4608), gate(1536), alpha(24), beta(72)].
+// Every output row uses the same per-row arithmetic order as the separate
+// packed Q8 GEMV kernels, so outputs are bit-identical.
+template<uint32_t kTT, uint32_t kRows>
+__global__ __launch_bounds__(256) void matmul_q8_packed_gdp_tokens_kernel(
+    const uint8_t* __restrict__ qs, const uint16_t* __restrict__ d,
+    uint32_t ldq, const float* __restrict__ x, uint32_t n,
+    float* __restrict__ out_q, float* __restrict__ out_k,
+    float* __restrict__ out_v, float* __restrict__ out_gate,
+    float* __restrict__ out_alpha, float* __restrict__ out_beta) {
+  constexpr uint32_t kRowsTotal = 18528;
+  const uint32_t warp = threadIdx.x / warpSize;
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t row_base = (blockIdx.x * 8 + warp) * kRows;
+  const uint32_t t0 = blockIdx.y * kTT;
+  const uint32_t tn = min(kTT, n - t0);
+  const uint32_t blocks = 96;  // 3072 / 32
+  const uint8_t* rp[kRows];
+  const uint16_t* dp[kRows];
+  float* op[kRows];
+  uint32_t old[kRows];
+  uint32_t oloc[kRows];
+  bool row_ok[kRows];
+#pragma unroll
+  for (uint32_t r = 0; r < kRows; r++) {
+    const uint32_t row = min(row_base + r, kRowsTotal - 1);
+    row_ok[r] = row_base + r < kRowsTotal;
+    rp[r] = qs + (uint64_t)row * ldq;
+    dp[r] = d + (uint64_t)row * blocks;
+    if (row < 3072) {
+      op[r] = out_q; old[r] = 3072; oloc[r] = row;
+    } else if (row < 12288) {
+      op[r] = out_k; old[r] = 9216; oloc[r] = row - 3072;
+    } else if (row < 16896) {
+      op[r] = out_v; old[r] = 4608; oloc[r] = row - 12288;
+    } else if (row < 18432) {
+      op[r] = out_gate; old[r] = 1536; oloc[r] = row - 16896;
+    } else if (row < 18456) {
+      op[r] = out_alpha; old[r] = 24; oloc[r] = row - 18432;
+    } else {
+      op[r] = out_beta; old[r] = 72; oloc[r] = row - 18456;
+    }
+  }
+  float acc[kRows][kTT] = {};
+  for (uint32_t b = lane; b < blocks; b += warpSize) {
+    uint4 lo[kRows], hi[kRows];
+    float sc[kRows];
+#pragma unroll
+    for (uint32_t r = 0; r < kRows; r++) {
+      lo[r] = *reinterpret_cast<const uint4*>(rp[r] + (uint64_t)b * 32);
+      hi[r] = *reinterpret_cast<const uint4*>(rp[r] + (uint64_t)b * 32 + 16);
+      sc[r] = f16_to_f32(dp[r][b]);
+    }
+#pragma unroll
+    for (uint32_t t = 0; t < kTT; t++) {
+      if (t >= tn) continue;
+      const float* xb = x + (uint64_t)(t0 + t) * 3072 + (uint64_t)b * 32;
+      float4 xf[8];
+#pragma unroll
+      for (int i = 0; i < 8; i++)
+        xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
+      const float xv[32] = {
+          xf[0].x, xf[0].y, xf[0].z, xf[0].w,
+          xf[1].x, xf[1].y, xf[1].z, xf[1].w,
+          xf[2].x, xf[2].y, xf[2].z, xf[2].w,
+          xf[3].x, xf[3].y, xf[3].z, xf[3].w,
+          xf[4].x, xf[4].y, xf[4].z, xf[4].w,
+          xf[5].x, xf[5].y, xf[5].z, xf[5].w,
+          xf[6].x, xf[6].y, xf[6].z, xf[6].w,
+          xf[7].x, xf[7].y, xf[7].z, xf[7].w};
+#pragma unroll
+      for (uint32_t r = 0; r < kRows; r++) {
+        const uint32_t words[8] = {lo[r].x, lo[r].y, lo[r].z, lo[r].w,
+                                   hi[r].x, hi[r].y, hi[r].z, hi[r].w};
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+          const uint32_t word = words[w];
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            const float qv = (float)static_cast<std::int8_t>(
+                (word >> (8 * j)) & 0xffu);
+            sum = __fmaf_rn(qv, xv[w * 4 + j], sum);
+          }
+        }
+        acc[r][t] += sc[r] * sum;
+      }
+    }
+  }
+#pragma unroll
+  for (uint32_t r = 0; r < kRows; r++) {
+    if (!row_ok[r]) continue;
+#pragma unroll
+    for (uint32_t t = 0; t < kTT; t++) {
+      if (t >= tn) continue;
+      const float v = warp_sum(acc[r][t]);
+      if (lane == 0)
+        op[r][(uint64_t)(t0 + t) * old[r] + oloc[r]] = v;
+    }
+  }
+}
+
+extern "C" int nemo_matmul_q8_gdp_fused_tokens(
+    const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
+    uint32_t n, float* out_q, float* out_k, float* out_v, float* out_gate,
+    float* out_alpha, float* out_beta) {
+  if (n == 0 || n >= 32) return 1;
+  constexpr uint32_t rpb = 256 / 32;
+  if (n == 1) {
+    const dim3 g((18528 + rpb * 4 - 1) / (rpb * 4));
+    matmul_q8_packed_gdp_tokens_kernel<1, 4><<<g, 256>>>(
+        qs, d, ldq, x, n, out_q, out_k, out_v, out_gate, out_alpha, out_beta);
+  } else if (n <= 2) {
+    const dim3 g((18528 + rpb * 2 - 1) / (rpb * 2), 1);
+    matmul_q8_packed_gdp_tokens_kernel<2, 2><<<g, 256>>>(
+        qs, d, ldq, x, n, out_q, out_k, out_v, out_gate, out_alpha, out_beta);
+  } else if (n <= 4) {
+    const dim3 g((18528 + rpb * 2 - 1) / (rpb * 2), 1);
+    matmul_q8_packed_gdp_tokens_kernel<4, 2><<<g, 256>>>(
+        qs, d, ldq, x, n, out_q, out_k, out_v, out_gate, out_alpha, out_beta);
+  } else {
+    const dim3 g((18528 + rpb * 2 - 1) / (rpb * 2), (n + 7) / 8);
+    matmul_q8_packed_gdp_tokens_kernel<8, 2><<<g, 256>>>(
+        qs, d, ldq, x, n, out_q, out_k, out_v, out_gate, out_alpha, out_beta);
+  }
+  return launch_ok("q8 packed gdp fused gemv");
+}
+
 template<int TMW, int TN, int NW, int NA, bool kHalfX = false>
 __global__ __launch_bounds__(NW * 32) void matmul_q8_packed_regw_kernel(
     const uint8_t* __restrict__ wq, const uint16_t* __restrict__ ws,

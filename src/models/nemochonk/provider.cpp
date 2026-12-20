@@ -22,7 +22,7 @@ void nemochonk_provider_register(gufo::ext::Registry& registry) {
       // tolerant of extension-only unsized tensors during probing.
       .accepts_unsized_tensors = true,
       .speculative_defaults = {{.backend = "mtp",
-                                .max_draft_tokens = 3,
+                                .max_draft_tokens = 2,
                                 .min_draft_tokens = 1}},
   });
 #endif
