@@ -25,8 +25,7 @@ import struct
 import sys
 import time
 
-sys.path.insert(0, '/nix/store/9ssj9zy5nl7wm9jxzn65iykdq6mm3xpc-python3.14-numpy-2.5.3/lib/python3.14/site-packages')
-sys.path.insert(0, '/home/mo/ai/gufolab/GSQ-RCO-fork/tools/gufo')
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../../tools/gufo')))
 import numpy as np
 from gguf import GGML_TYPE_BLOCK, parse_gguf
 
@@ -36,15 +35,14 @@ GAIN = np.array([2.0 ** (-t / 4) for t in range(16)], dtype=np.float32)
 IDX256 = np.arange(256)
 AR8 = np.arange(8) * 4
 
-UD1 = '/home/mo/ai/Qwen4-UD-Q4_K_XL-uncensored/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'
-UD2 = '/home/mo/ai/Qwen4-UD-Q4_K_XL-uncensored/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf'
-CIRU = '/home/mo/ai/ciru-uncensored/parameter/winner-v5e-core-00001-of-00002.gguf'
-PLE = '/home/mo/ai/ciru-uncensored/parameter/ple-00002-of-00002.gguf'
-import os as _os
-F16_MODE = _os.environ.get('CONV_F16') == '1'
-OUT = ('/home/mo/ai/ciru-masterclass-gguf/Qwen4-35B-A3B-Ciru-MASTERCLASS-F16.gguf'
+UD1 = '/path/to/models/Qwen4-UD-Q4_K_XL-uncensored/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'
+UD2 = '/path/to/models/Qwen4-UD-Q4_K_XL-uncensored/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf'
+CIRU = '/path/to/models/ciru-uncensored/winner-v5e-core-00001-of-00002.gguf'
+PLE = '/path/to/models/ciru-uncensored/ple-00002-of-00002.gguf'
+F16_MODE = os.environ.get('CONV_F16') == '1'
+OUT = ('/path/to/models/ciru-masterclass-gguf/Qwen4-35B-A3B-Ciru-MASTERCLASS-F16.gguf'
        if F16_MODE else
-       '/home/mo/ai/ciru-masterclass-gguf/Qwen4-35B-A3B-Ciru-MASTERCLASS.gguf')
+       '/path/to/models/ciru-masterclass-gguf/Qwen4-35B-A3B-Ciru-MASTERCLASS.gguf')
 
 DROP_KEYS = {'split.no', 'split.count', 'split.tensors.count',
              'qwen4exp.nextn_predict_layers'}

@@ -200,16 +200,16 @@ port 8089), adapted for Chameleon with the improved parameters — **NPU
 prefill on** and the **DFlash2 `.pack`** drafter:
 
 ```sh
-cd /home/mo/ai/gufolab/GSQ-RCO-fork/build/npu-port
-export GUFO_NPU_DIR=/home/mo/ai/gufolab/GSQ-RCO-fork/tools/npu
+cd /path/to/GSQ-RCO-fork/build/npu-port
+export GUFO_NPU_DIR=/path/to/GSQ-RCO-fork/tools/npu
 
 ./gufo serve llm \
-  -m /home/mo/ai/chameleon/chameleon-gsq/chameleon-gsq.gguf \
-  --mmproj /home/mo/ai/chameleon/chameleon-gsq/mmproj-Qwen4-35B-A3B-BF16.gguf \
+  -m /path/to/models/chameleon-gsq/chameleon-gsq.gguf \
+  --mmproj /path/to/models/chameleon-gsq/mmproj-Qwen4-35B-A3B-BF16.gguf \
   --speculative dflash2 \
-  --dflash-model /home/mo/ai/gufolab/models/gsq-rco-iq3/dflash2-q4_0-sel4.pack \
+  --dflash-model /path/to/models/dflash2-q4_0-sel4.pack \
   --reasoning-effort xhigh \
-  --cache-disk /home/mo/ai/gufolab/models/ud-gufo-cache \
+  --cache-disk /path/to/models/ud-gufo-cache \
   --cache-disk-bytes 100000000000 \
   -j 4 -i 127.0.0.1 -p 8089 \
   --served-model-name CHAM-GSQ
@@ -218,8 +218,8 @@ export GUFO_NPU_DIR=/home/mo/ai/gufolab/GSQ-RCO-fork/tools/npu
 UD-Q4 variant — swap three args:
 
 ```sh
-  -m /home/mo/ai/chameleon/chameleon-ud/chameleon-ud-Q4.gguf \
-  --mmproj /home/mo/ai/chameleon/chameleon-ud/mmproj-F16.gguf \
+  -m /path/to/models/chameleon-ud/chameleon-ud-Q4.gguf \
+  --mmproj /path/to/models/chameleon-ud/mmproj-F16.gguf \
   --served-model-name CHAM-UD
 ```
 

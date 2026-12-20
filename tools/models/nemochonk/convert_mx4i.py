@@ -2,8 +2,8 @@
 import json, os, struct, sys, subprocess, shutil, re
 from pathlib import Path
 
-BASE = Path(sys.argv[1] if len(sys.argv)>1 else '/home/mo/ai/gufolab/models/nemochonk-base')
-OUT = Path(sys.argv[2] if len(sys.argv)>2 else '/home/mo/ai/gufolab/models/nemochonk-mx4t')
+BASE = Path(sys.argv[1] if len(sys.argv)>1 else 'models/nemochonk-base')
+OUT = Path(sys.argv[2] if len(sys.argv)>2 else 'models/nemochonk-mx4t')
 # refuse if download incomplete (aria2 control files)
 if any(BASE.glob('*.aria2')):
     print('base download incomplete: .aria2 controls present', file=sys.stderr)
