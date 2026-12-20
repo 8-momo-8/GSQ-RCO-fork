@@ -1139,6 +1139,92 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
   }
   experts_native_layout_ = !custom_mx4i;
   experts_custom_mx4i_ = custom_mx4i;
+  // Fuse each GDP layer's Q,K,V,gate,alpha,beta Q8 matrices into one device
+  // matrix for the fused projection/conv prefill path. All have k=3072 and
+  // the same packed Q8 row stride, so the rows are contiguous slices.
+  {
+    std::uint32_t gdp_layers = 0;
+    std::uint32_t fused_ldq = 0, fused_kb = 0;
+    bool can_fuse = true;
+    for (std::uint32_t i = 0; i < kNLayer; ++i) {
+      auto& l = layers_[i];
+      if (!l.is_gdp)
+        continue;
+      ++gdp_layers;
+      DenseWeight* const mats[6] = {&l.gdp_wq, &l.gdp_wk, &l.gdp_wv,
+                                    &l.gdp_wg, &l.ssm_alpha, &l.ssm_beta};
+      const std::uint32_t want_rows[6] = {3072, 9216, 4608, 1536, 24, 72};
+      for (int k = 0; k < 6; ++k) {
+        const auto& w = *mats[k];
+        if (w.format != DenseFormat::kQ8_0Gguf || w.cols != kNEmbd ||
+            w.rows != want_rows[k] || w.q8_qs == nullptr || w.q8_d == nullptr ||
+            (fused_ldq != 0 && (w.q8_ldq != fused_ldq ||
+                                w.cols / 32 != fused_kb))) {
+          can_fuse = false;
+          break;
+        }
+        fused_ldq = w.q8_ldq;
+        fused_kb = w.cols / 32;
+      }
+      if (!can_fuse)
+        break;
+    }
+    if (can_fuse && gdp_layers > 0 && fused_ldq != 0) {
+      const std::size_t qs_per_layer = (std::size_t)kFusedGdpRows * fused_ldq;
+      const std::size_t d_per_layer = (std::size_t)kFusedGdpRows * fused_kb * 2;
+      const std::size_t layer_stride =
+          ((qs_per_layer + d_per_layer + 255) / 256) * 256;
+      void* fused = nullptr;
+      if (hipMalloc(&fused, (std::size_t)gdp_layers * layer_stride) ==
+              hipSuccess &&
+          fused != nullptr) {
+        auto* qs_base = static_cast<std::uint8_t*>(fused);
+        std::uint32_t layer_ord = 0;
+        bool copied = true;
+        for (std::uint32_t i = 0; i < kNLayer && copied; ++i) {
+          auto& l = layers_[i];
+          if (!l.is_gdp)
+            continue;
+          auto* lq = static_cast<std::uint8_t*>(fused) +
+                     (std::size_t)layer_ord * layer_stride;
+          auto* ld = reinterpret_cast<std::uint16_t*>(
+              lq + qs_per_layer);
+          DenseWeight* const mats[6] = {&l.gdp_wq, &l.gdp_wk, &l.gdp_wv,
+                                        &l.gdp_wg, &l.ssm_alpha, &l.ssm_beta};
+          std::uint32_t row0 = 0;
+          for (int k = 0; k < 6; ++k) {
+            const auto& w = *mats[k];
+            const std::size_t qbytes = (std::size_t)w.rows * fused_ldq;
+            const std::size_t dbytes =
+                (std::size_t)w.rows * fused_kb * sizeof(std::uint16_t);
+            if (hipMemcpy(lq + (std::size_t)row0 * fused_ldq, w.q8_qs,
+                          qbytes, hipMemcpyDeviceToDevice) != hipSuccess ||
+                hipMemcpy(ld + (std::size_t)row0 * fused_kb, w.q8_d, dbytes,
+                          hipMemcpyDeviceToDevice) != hipSuccess) {
+              copied = false;
+              break;
+            }
+            row0 += w.rows;
+          }
+          if (copied) {
+            l.gdp_fused_qs = lq;
+            l.gdp_fused_d = ld;
+          }
+          ++layer_ord;
+        }
+        if (copied) {
+          gdp_fused_allocation_ =
+              std::shared_ptr<void>(fused, [](void* p) { (void)hipFree(p); });
+        } else {
+          (void)hipFree(fused);
+          for (std::uint32_t i = 0; i < kNLayer; ++i) {
+            layers_[i].gdp_fused_qs = nullptr;
+            layers_[i].gdp_fused_d = nullptr;
+          }
+        }
+      }
+    }
+  }
   std::string vision_error;
   vision_ = vision::VisionEncoder::Load(source, &vision_error);
   if (!vision_)

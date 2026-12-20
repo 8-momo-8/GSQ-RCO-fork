@@ -697,6 +697,65 @@ __global__ void hc_write_add_kernel(float* s0, float* s1, float* s2,
   s2[idx] = mix_diag[2] * s2[idx] + write_w[2] * add;
 }
 
+template<bool kSecondRead>
+__global__ __launch_bounds__(256) void hc_write_read_norm_kernel(
+    float* __restrict__ s0, float* __restrict__ s1, float* __restrict__ s2,
+    const float* __restrict__ mix_diag, const float* __restrict__ write_w,
+    const float* __restrict__ update, const float* __restrict__ update2,
+    const float* __restrict__ read_w1, const float* __restrict__ norm_w1,
+    float* __restrict__ out1, const float* __restrict__ read_w2,
+    const float* __restrict__ norm_w2, float* __restrict__ out2, uint32_t n,
+    float eps) {
+  if (n != 3072)
+    return;
+  const uint64_t base = (uint64_t)blockIdx.x * n;
+  const float m0 = mix_diag[0], m1 = mix_diag[1], m2 = mix_diag[2];
+  const float w0 = write_w[0], w1 = write_w[1], w2 = write_w[2];
+  const float a0 = read_w1[0], a1 = read_w1[1], a2 = read_w1[2];
+  float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+  if constexpr (kSecondRead) {
+    b0 = read_w2[0];
+    b1 = read_w2[1];
+    b2 = read_w2[2];
+  }
+  float r1[12], r2[12];
+  float ss1 = 0.0f, ss2 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 12; ++k) {
+    const uint32_t i = threadIdx.x + 256 * k;
+    const uint64_t idx = base + i;
+    float add = update[idx];
+    if (update2 != nullptr)
+      add += update2[idx];
+    const float x0 = m0 * s0[idx] + w0 * add;
+    const float x1 = m1 * s1[idx] + w1 * add;
+    const float x2 = m2 * s2[idx] + w2 * add;
+    s0[idx] = x0;
+    s1[idx] = x1;
+    s2[idx] = x2;
+    const float v1 = a0 * x0 + a1 * x1 + a2 * x2;
+    r1[k] = v1;
+    ss1 += v1 * v1;
+    if constexpr (kSecondRead) {
+      const float v2 = b0 * x0 + b1 * x1 + b2 * x2;
+      r2[k] = v2;
+      ss2 += v2 * v2;
+    }
+  }
+  const float total1 = block_sum(ss1);
+  const float scale1 = rsqrtf(total1 / (float)n + eps);
+  float scale2 = 0.0f;
+  if constexpr (kSecondRead)
+    scale2 = rsqrtf(block_sum(ss2) / (float)n + eps);
+#pragma unroll
+  for (int k = 0; k < 12; ++k) {
+    const uint32_t i = threadIdx.x + 256 * k;
+    out1[base + i] = (norm_w1 ? norm_w1[i] : 1.0f) * (r1[k] * scale1);
+    if constexpr (kSecondRead)
+      out2[base + i] = (norm_w2 ? norm_w2[i] : 1.0f) * (r2[k] * scale2);
+  }
+}
+
 __global__ void streams_init_kernel(const float* x, float* s0, float* s1,
                                     float* s2, uint64_t count) {
   const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -5891,6 +5950,29 @@ extern "C" int nemo_f32_to_f16_rows(const float* in, uint16_t* out,
                                     uint64_t count) {
   return nemo_f32_to_f16_rows_stream(in, out, count, nullptr);
 }
+__global__ void f32_to_f16_rows_strided_kernel(const float* __restrict__ in,
+                                               uint16_t* __restrict__ out,
+                                               uint32_t cols, uint32_t ld,
+                                               uint64_t count) {
+  const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  const uint64_t row = i / cols;
+  const uint32_t col = (uint32_t)(i % cols);
+  out[row * ld + col] = f32_to_f16_bits(in[i]);
+}
+extern "C" int nemo_f32_to_f16_rows_strided(const float* in, uint16_t* out,
+                                            uint64_t rows, uint32_t cols,
+                                            uint32_t ld) {
+  if (rows == 0 || cols == 0)
+    return 0;
+  if (in == nullptr || out == nullptr || ld < cols)
+    return 1;
+  const uint64_t count = rows * cols;
+  f32_to_f16_rows_strided_kernel<<<(uint32_t)((count + 255) / 256), 256>>>(
+      in, out, cols, ld, count);
+  return launch_ok("f32 to f16 strided");
+}
 extern "C" int nemo_f16_to_f32_rows(const uint16_t* in, float* out,
                                     uint64_t count) {
   if (count == 0)
@@ -7458,6 +7540,27 @@ extern "C" int nemo_hc_write_add(float* s0, float* s1, float* s2,
   hc_write_add_kernel<<<blocks, kThreads>>>(s0, s1, s2, mix_diag, write_w, u,
                                             v, n, dim);
   return launch_ok("hc write add");
+}
+
+extern "C" int nemo_hc_write_read_norm(
+    float* s0, float* s1, float* s2, const float* mix_diag,
+    const float* write_w, const float* update, const float* update2,
+    const float* read_w1, const float* norm_w1, float* out1,
+    const float* read_w2, const float* norm_w2, float* out2, uint32_t n,
+    uint32_t dim, float eps) {
+  if (n == 0)
+    return 0;
+  if (dim != 3072)
+    return 1;
+  if (read_w2 != nullptr)
+    hc_write_read_norm_kernel<true><<<n, 256>>>(
+        s0, s1, s2, mix_diag, write_w, update, update2, read_w1, norm_w1, out1,
+        read_w2, norm_w2, out2, dim, eps);
+  else
+    hc_write_read_norm_kernel<false><<<n, 256>>>(
+        s0, s1, s2, mix_diag, write_w, update, update2, read_w1, norm_w1, out1,
+        nullptr, nullptr, nullptr, dim, eps);
+  return launch_ok("hc write read norm");
 }
 
 extern "C" int nemo_streams_init(const float* x, float* s0, float* s1,

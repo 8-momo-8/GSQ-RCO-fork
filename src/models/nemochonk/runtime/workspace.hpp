@@ -77,6 +77,8 @@ struct NemoWorkspace {
   uint16_t* latent16{nullptr};
   uint16_t* moe_up16{nullptr};
   uint16_t* moe_down16{nullptr};
+  uint16_t* shared_x0{nullptr};
+  uint16_t* shared_x1{nullptr};
   uint8_t* moe_q8_up{nullptr};
   uint8_t* moe_q8_down{nullptr};
   int32_t* moe_sorted{nullptr};

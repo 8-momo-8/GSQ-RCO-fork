@@ -68,7 +68,7 @@ bool NemoWorkspace::Init(uint32_t cap, uint32_t mchunk, uint32_t max_context,
   ok &= alloc_f32(&s2, n * D);
 
   ok &= alloc_f32(&qkv, n * channels);
-  ok &= alloc_f32(&gdp_conv, n * channels);
+  ok &= alloc_f32(&gdp_conv, n * kFusedGdpRows);
   ok &= alloc_f32(&gdp_q_norm, n * kNGdpHeads * kNGdpD);
   ok &= alloc_f32(&gdp_k_norm, n * kNGdpR * kNGdpHeads * kNGdpD);
   ok &= alloc_f32(&gdp_v_norm, n * kNGdpR * kNGdpHeads * kNGdpD);
@@ -126,6 +126,10 @@ bool NemoWorkspace::Init(uint32_t cap, uint32_t mchunk, uint32_t max_context,
                  (std::size_t)moe_slots * kExpertFF * 2);
   ok &= allocate(reinterpret_cast<void**>(&moe_down16),
                  (std::size_t)moe_slots * kNLatent * 2);
+  ok &= allocate(reinterpret_cast<void**>(&shared_x0),
+                 (std::size_t)cap * kNEmbd * 2);
+  ok &= allocate(reinterpret_cast<void**>(&shared_x1),
+                 (std::size_t)cap * kExpertFF * 2);
   ok &= allocate(reinterpret_cast<void**>(&moe_sorted),
                  (std::size_t)n * kNTopExperts * sizeof(int32_t));
   ok &= allocate(reinterpret_cast<void**>(&moe_active),

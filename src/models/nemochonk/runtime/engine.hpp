@@ -47,6 +47,10 @@ inline constexpr uint32_t kNConvStateFloats = 3 * kNGdpChannels;
 inline constexpr uint32_t kMaxVerifyTokens = 4;  // t0 + up to 3 drafts
 inline constexpr uint32_t kGdpSnapshotSlots = kMaxVerifyTokens - 1;
 inline constexpr uint32_t kDraftHeadVocab = 131072;  // MTP draft-head rows
+inline constexpr uint32_t kFusedGdpRows = 18528;      // q,k,v,gate,alpha,beta
+inline constexpr uint32_t kFusedGdpGate = 16896;
+inline constexpr uint32_t kFusedGdpAlpha = 18432;
+inline constexpr uint32_t kFusedGdpBeta = 18456;
 
 enum class DenseFormat : uint8_t {
   kBF16 = 0,
@@ -117,6 +121,8 @@ struct NemoLayerWeights {
   DenseWeight moe_shared_up, moe_shared_down;
   VecF32 moe_exp_probs_b;
   VecF32 moe_routed_norm, moe_pre_exp_norm;
+  const uint8_t* gdp_fused_qs{nullptr};
+  const uint16_t* gdp_fused_d{nullptr};
   const uint8_t* experts_up{nullptr};
   const uint8_t* experts_down{nullptr};
   uint16_t experts_up_type{39};
@@ -323,6 +329,7 @@ private:
   NemoOptions options_;
   std::shared_ptr<void> weight_allocation_;  // owns the device allocation
   std::shared_ptr<void> draft_head_allocation_;
+  std::shared_ptr<void> gdp_fused_allocation_;
   const std::uint8_t* draft_head_qs_{nullptr};
   const std::uint16_t* draft_head_d_{nullptr};
   std::uint32_t draft_head_rows_{0};

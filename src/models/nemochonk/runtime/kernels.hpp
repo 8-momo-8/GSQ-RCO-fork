@@ -115,6 +115,13 @@ int nemo_hc_write_add(float* s0, float* s1, float* s2,
                       const float* mix_diag, const float* write_w,
                       const float* u, const float* v, uint32_t n,
                       uint32_t dim);
+int nemo_hc_write_read_norm(float* s0, float* s1, float* s2,
+                            const float* mix_diag, const float* write_w,
+                            const float* update, const float* update2,
+                            const float* read_w1, const float* norm_w1,
+                            float* out1, const float* read_w2,
+                            const float* norm_w2, float* out2, uint32_t n,
+                            uint32_t dim, float eps);
 
 /* Copy x into three initial streams. */
 int nemo_streams_init(const float* x, float* s0, float* s1, float* s2,
@@ -260,6 +267,8 @@ int nemo_gguf_experts_wmma(int type, const uint8_t* w, uint64_t expert_bytes,
                            const float* x, uint32_t x_slot, uint32_t x_div,
                            float* y, uint32_t m, uint32_t k);
 int nemo_f32_to_f16_rows(const float* in, uint16_t* out, uint64_t count);
+int nemo_f32_to_f16_rows_strided(const float* in, uint16_t* out,
+                                 uint64_t rows, uint32_t cols, uint32_t ld);
 int nemo_f16_to_f32_rows(const uint16_t* in, float* out, uint64_t count);
 int nemo_relu_sqr_clamp_f16(uint16_t* x, uint64_t count, float limit);
 int nemo_iq_build_tiles(const int32_t* offsets, const int32_t* active,

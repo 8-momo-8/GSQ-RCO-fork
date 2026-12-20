@@ -53,6 +53,8 @@ if(TARGET gufo_nemochonk_hip)
   gufo_extension_hip_sources(gufo_nemochonk_hip
     SOURCES
       kernels/rocm/kernels.hip.cpp
+      kernels/rocm/nc_kernels.hip.cpp
+      kernels/rocm/nc_prefill.hip.cpp
   )
   target_include_directories(gufo_nemochonk_hip PUBLIC
     ${PROJECT_SOURCE_DIR}
