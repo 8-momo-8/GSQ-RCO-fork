@@ -44,7 +44,7 @@ inline constexpr uint32_t kNExpertPackedDownBytes = kNLatent * (kExpertFF / 2);
 inline constexpr uint32_t kNExpertScaleDownBytes = kNLatent * (kExpertFF / 32);
 inline constexpr uint32_t kNGdpStateFloats = kNGdpHeads * kNGdpV * kNGdpD;
 inline constexpr uint32_t kNConvStateFloats = 3 * kNGdpChannels;
-inline constexpr uint32_t kMaxVerifyTokens = 4;  // t0 + up to 3 drafts
+inline constexpr uint32_t kMaxVerifyTokens = 8;  // t0 + up to 7 drafts
 inline constexpr uint32_t kGdpSnapshotSlots = kMaxVerifyTokens - 1;
 inline constexpr uint32_t kDraftHeadVocab = 131072;  // MTP draft-head rows
 inline constexpr uint32_t kFusedGdpRows = 18528;      // q,k,v,gate,alpha,beta
@@ -302,6 +302,13 @@ public:
   void* aux_done_event_{nullptr};
   [[nodiscard]] std::size_t ResidentBytes() const noexcept {
     return weight_bytes_;
+  }
+  [[nodiscard]] std::size_t VerifySnapshotBytes(bool use_mtp) const noexcept {
+    if (!use_mtp)
+      return 0;
+    return static_cast<std::size_t>(n_gdp_layers_) *
+           (kNGdpStateFloats + kNConvStateFloats) * kGdpSnapshotSlots *
+           sizeof(float);
   }
   [[nodiscard]] const vision::VisionEncoder* Vision() const noexcept {
     return vision_.get();

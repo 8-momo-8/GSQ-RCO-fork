@@ -11,6 +11,7 @@
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/image.hpp>
 #include <gufo/ext/options.hpp>
+#include <gufo/ext/prompt_lookup.hpp>
 #include <gufo/ext/sampling.hpp>
 #include <gufo/ext/sha256.hpp>
 #include <gufo/ext/text.hpp>
@@ -237,6 +238,9 @@ struct NemoChonkState final : ext::TextRunnerState {
   std::shared_ptr<NemoModel> model;
   std::unique_ptr<NemoSession> session;
   NativeSlot* slot{nullptr};
+  std::vector<std::int32_t> history;
+  bool history_ok{false};
+  speculative::PromptLookup<std::int32_t> lookup;
 
   NemoChonkState(std::shared_ptr<NemoModel> model_in, NativeSlot* slot_in,
                  std::uint32_t max_context, bool use_mtp)
@@ -261,6 +265,9 @@ struct NemoChonkState final : ext::TextRunnerState {
       std::string error;
       (void)session->Reset(&error);
     }
+    history.clear();
+    history_ok = false;
+    lookup.Clear();
     if (slot != nullptr) {
       slot->position = 0;
       slot->restore_ok = true;
@@ -422,7 +429,8 @@ public:
     if (model_->Vision() != nullptr)
       claim.resident_weights_bytes = claim.resident_weights_bytes.value_or(0) +
                                      model_->Vision()->DeviceBytes();
-    claim.per_request_state_bytes = state_bytes_;
+    claim.per_request_state_bytes =
+        state_bytes_ + model_->VerifySnapshotBytes(use_mtp_);
     claim.temporary_scratch_bytes =
         model_->Vision() != nullptr ? (std::size_t{2} << 30) : 0;
     claim.retained_snapshot_capacity_bytes = std::size_t{1} << 30;
@@ -582,6 +590,12 @@ public:
     if (native.session->Position() != position) {
       throw std::logic_error("NemoChonk component state position differs");
     }
+    if (!native.history_ok ||
+        native.history.size() != static_cast<std::size_t>(position)) {
+      native.history_ok = false;
+      native.history.clear();
+      native.lookup.Clear();
+    }
     if (native.slot != nullptr)
       native.slot->position = position;
   }
@@ -601,6 +615,10 @@ public:
       (void)native.session->Reset(&error);
     }
     if (offset == prompt.size()) {
+      native.history.assign(prompt.begin(), prompt.end());
+      native.history_ok = true;
+      native.lookup.Clear();
+      native.lookup.BeginRequest();
       return {.consumed_tokens = 0, .decode_ready = true};
     }
     const std::size_t budget = std::max<std::size_t>(max_input_tokens, 1);
@@ -676,6 +694,12 @@ public:
     }
     if (native.slot != nullptr)
       native.slot->position = offset + count;
+    if (last) {
+      native.history.assign(prompt.begin(), prompt.end());
+      native.history_ok = true;
+      native.lookup.Clear();
+      native.lookup.BeginRequest();
+    }
     return {.consumed_tokens = count, .decode_ready = last};
   }
 
@@ -729,6 +753,8 @@ public:
         throw std::runtime_error("NemoChonk MTP catch-up failed: " + error);
       }
     }
+    if (native.history_ok)
+      native.history.push_back(id);
     if (native.slot != nullptr)
       native.slot->position = native.session->Position();
   }
@@ -769,32 +795,82 @@ public:
       return step;
     }
     working.Accept(anchor_token);
-    const std::uint32_t drafts = std::min<std::uint32_t>(
-        {max_draft_tokens_, static_cast<std::uint32_t>(max_tokens - 1),
-         kMaxVerifyTokens - 1, max_context_ - position - 1});
+    using Lookup = speculative::PromptLookup<std::int32_t>;
+    const bool history_valid =
+        native.history_ok &&
+        native.history.size() == static_cast<std::size_t>(position);
+    if (history_valid) {
+      native.history.push_back(static_cast<std::int32_t>(anchor_token));
+    } else {
+      native.history_ok = false;
+      native.history.clear();
+      native.lookup.Clear();
+    }
+    std::uint32_t max_drafts = std::min<std::uint32_t>(
+        {static_cast<std::uint32_t>(max_tokens - 1), kMaxVerifyTokens - 1,
+         max_context_ - position - 1});
     std::vector<NemoMtpProposal> proposals;
-    proposals.reserve(drafts);
-    sampling::SamplerState draft_sampler = working.WithoutConstraint();
-    std::uint64_t draft_rng =
-        working.rng_state() ^ 0x9e3779b97f4a7c15ull ^
-        (static_cast<std::uint64_t>(position) * 0x100000001b3ull);
+    proposals.reserve(max_drafts);
+    bool copy_used = false;
+    std::size_t copy_start = 0;
+    std::size_t copy_proposed = 0;
+    if (history_valid && max_drafts > 0 && native.lookup.Step(position)) {
+      const bool sampled = sampler.config().uses_random_sampling();
+      native.lookup.Extend(native.history, sampled);
+      const std::size_t minimum =
+          sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch;
+      const auto match = native.lookup.Find(native.history, {}, minimum);
+      if (match.length != 0) {
+        const std::size_t history_size = native.history.size();
+        for (std::size_t n = 0; n < max_drafts; ++n) {
+          const std::size_t source = match.start + n;
+          const std::int32_t token =
+              source < history_size
+                  ? native.history[source]
+                  : proposals[source - history_size].token;
+          if (tokenizer.IsStop(static_cast<std::uint32_t>(token)))
+            break;
+          NemoMtpProposal proposal;
+          proposal.size = 1;
+          proposal.ids[0] = static_cast<sampling::TokenId>(token);
+          proposal.probabilities[0] = 1.0F;
+          proposal.token = proposal.ids[0];
+          proposal.probability = 1.0F;
+          proposals.push_back(proposal);
+        }
+        if (!proposals.empty()) {
+          copy_used = true;
+          copy_start = match.start;
+          copy_proposed = proposals.size();
+        }
+      }
+    }
+    std::uint32_t drafts = static_cast<std::uint32_t>(proposals.size());
+    if (!copy_used) {
+      drafts = std::min<std::uint32_t>(max_draft_tokens_, max_drafts);
+      sampling::SamplerState draft_sampler = working.WithoutConstraint();
+      std::uint64_t draft_rng =
+          working.rng_state() ^ 0x9e3779b97f4a7c15ull ^
+          (static_cast<std::uint64_t>(position) * 0x100000001b3ull);
+      native.session->MtpBeginDrafts();
+      for (std::uint32_t i = 0; i < drafts; ++i) {
+        const int input =
+            static_cast<int>(i == 0 ? anchor_token : proposals.back().token);
+        std::string draft_error;
+        if (!native.session->MtpDraftStep(input, position + i, &draft_error))
+          throw std::runtime_error("NemoChonk MTP draft failed: " + draft_error);
+        NemoMtpCandidateLogits candidates;
+        candidates.size =
+            SelectTopLogits(native.session->MtpLogits(), &candidates);
+        auto proposal =
+            SampleNemoMtpProposal(candidates, draft_sampler, &draft_rng);
+        draft_sampler.Accept(proposal.token);
+        proposals.push_back(proposal);
+      }
+    }
     std::string error;
     const bool mtp_stats = std::getenv("NEMO_MTP_STATS") != nullptr;
     const auto mtp_t0 = std::chrono::steady_clock::now();
-    native.session->MtpBeginDrafts();
-    for (std::uint32_t i = 0; i < drafts; ++i) {
-      const int input =
-          static_cast<int>(i == 0 ? anchor_token : proposals.back().token);
-      if (!native.session->MtpDraftStep(input, position + i, &error))
-        throw std::runtime_error("NemoChonk MTP draft failed: " + error);
-      NemoMtpCandidateLogits candidates;
-      candidates.size =
-          SelectTopLogits(native.session->MtpLogits(), &candidates);
-      auto proposal =
-          SampleNemoMtpProposal(candidates, draft_sampler, &draft_rng);
-      draft_sampler.Accept(proposal.token);
-      proposals.push_back(proposal);
-    }
     const auto mtp_t1 = std::chrono::steady_clock::now();
     std::array<int, kMaxVerifyTokens> chain{};
     chain[0] = static_cast<int>(anchor_token);
@@ -834,6 +910,13 @@ public:
                                     native.session->LastHidden().data(),
                                     &error))
       throw std::runtime_error("NemoChonk MTP catch-up failed: " + error);
+    if (native.history_ok) {
+      for (std::uint32_t i = 0; i < accepted_drafts; ++i)
+        native.history.push_back(
+            static_cast<std::int32_t>(proposals[i].token));
+    }
+    if (copy_used)
+      native.lookup.Observe(copy_start, copy_proposed, accepted_drafts);
     if (mtp_stats) {
       const auto mtp_t3 = std::chrono::steady_clock::now();
       auto ms = [](auto a, auto b) {
@@ -854,6 +937,10 @@ public:
     step.draft_rounds = 1;
     step.draft_tokens = drafts;
     step.draft_accepted_tokens = accepted_drafts;
+    if (copy_used) {
+      step.lookup_tokens = copy_proposed;
+      step.lookup_accepted_tokens = accepted_drafts;
+    }
     step.stop = stop;
     step.selections.reserve(keep);
     for (std::uint32_t i = 0; i < keep; ++i) {
@@ -942,6 +1029,8 @@ private:
               &id, 1, pos, native.session->LastHidden().data(), &error))
         throw std::runtime_error("NemoChonk MTP catch-up failed: " + error);
     }
+    if (native.history_ok)
+      native.history.push_back(id);
     if (native.slot != nullptr)
       native.slot->position = native.session->Position();
     step.selections.push_back(std::move(selection));
