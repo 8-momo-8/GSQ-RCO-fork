@@ -767,12 +767,43 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       }
     } else {
       // Dense DSA attention layer.
-      if (!MatmulDensePrepared(l.attn_wq, ws.normed, ws.attn_q, n, "attn wq", error))
-        return false;
-      if (!MatmulDensePrepared(l.attn_wk, ws.normed, ws.attn_k, n, "attn wk", error))
-        return false;
-      if (!MatmulDensePrepared(l.attn_wv, ws.normed, ws.attn_v, n, "attn wv", error))
-        return false;
+      const bool fused_decode_attn =
+          n < 32 &&
+          l.attn_wq.format == DenseFormat::kQ8_0Gguf &&
+          l.attn_wk.format == DenseFormat::kQ8_0Gguf &&
+          l.attn_wv.format == DenseFormat::kQ8_0Gguf &&
+          l.indexer_k.format == DenseFormat::kQ8_0Gguf &&
+          l.indexer_proj.format == DenseFormat::kQ8_0Gguf &&
+          l.attn_wq.q8_qs != nullptr && l.attn_wk.q8_qs != nullptr &&
+          l.attn_wv.q8_qs != nullptr && l.indexer_k.q8_qs != nullptr &&
+          l.indexer_proj.q8_qs != nullptr &&
+          l.attn_wq.cols == kNEmbd && l.attn_wk.cols == kNEmbd &&
+          l.attn_wv.cols == kNEmbd && l.indexer_k.cols == kNEmbd &&
+          l.indexer_proj.cols == kNEmbd &&
+          l.attn_wk.q8_ldq == l.attn_wq.q8_ldq &&
+          l.attn_wv.q8_ldq == l.attn_wq.q8_ldq &&
+          l.indexer_k.q8_ldq == l.attn_wq.q8_ldq &&
+          l.indexer_proj.q8_ldq == l.attn_wq.q8_ldq;
+      if (fused_decode_attn) {
+        if (!CheckKernel(
+                nemo_matmul_q8_attn_fused_tokens(
+                    l.attn_wq.q8_qs, l.attn_wq.q8_d, ws.attn_q, l.attn_wq.rows,
+                    l.attn_wk.q8_qs, l.attn_wk.q8_d, ws.attn_k, l.attn_wk.rows,
+                    l.attn_wv.q8_qs, l.attn_wv.q8_d, ws.attn_v, l.attn_wv.rows,
+                    l.indexer_k.q8_qs, l.indexer_k.q8_d, ws.temp,
+                    l.indexer_k.rows, l.indexer_proj.q8_qs,
+                    l.indexer_proj.q8_d, ws.indexer_w, l.indexer_proj.rows,
+                    l.attn_wq.q8_ldq, ws.normed, n),
+                "attn fused decode", error))
+          return false;
+      } else {
+        if (!MatmulDensePrepared(l.attn_wq, ws.normed, ws.attn_q, n, "attn wq", error))
+          return false;
+        if (!MatmulDensePrepared(l.attn_wk, ws.normed, ws.attn_k, n, "attn wk", error))
+          return false;
+        if (!MatmulDensePrepared(l.attn_wv, ws.normed, ws.attn_v, n, "attn wv", error))
+          return false;
+      }
       const uint32_t attn_idx = m.attn_layer_index_[il];
       const std::size_t layer_stride = (std::size_t)max_context_ * kKvLayerU16;
       uint16_t* layer_cache = kv_cache_ + attn_idx * layer_stride;
@@ -793,7 +824,9 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       if (!MatmulDensePrepared(l.indexer_q_b, ws.indexer_norm, ws.indexer_q, n,
                        "indexer q", error))
         return false;
-      if (!MatmulDensePrepared(l.indexer_k, ws.normed, ws.temp, n, "indexer k", error))
+      if (!fused_decode_attn &&
+          !MatmulDensePrepared(l.indexer_k, ws.normed, ws.temp, n,
+                               "indexer k", error))
         return false;
       if (!CheckKernel(nemo_layer_norm(ws.temp, l.indexer_k_norm_w.data,
                                        l.indexer_k_norm_b.data, ws.indexer_k, n,
@@ -804,8 +837,9 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                                 kNIndexDim),
                        "indexer k store", error))
         return false;
-      if (!MatmulDensePrepared(l.indexer_proj, ws.normed, ws.indexer_w, n, "indexer w",
-                       error))
+      if (!fused_decode_attn &&
+          !MatmulDensePrepared(l.indexer_proj, ws.normed, ws.indexer_w, n,
+                               "indexer w", error))
         return false;
       if (!CheckKernel(
               nemo_scale_inplace(ws.indexer_w, (std::uint64_t)n * kNIndexHeads,

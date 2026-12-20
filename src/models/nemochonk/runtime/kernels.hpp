@@ -59,6 +59,13 @@ int nemo_matmul_q8_0_gguf_packed_f16_stream(
     const uint8_t* qs, const uint16_t* d, uint32_t ldq,
     const uint16_t* x_half, float* out, uint32_t rows, uint32_t k, uint32_t n,
     void* stream);
+int nemo_matmul_q8_attn_fused_tokens(
+    const uint8_t* qs0, const uint16_t* d0, float* out0, uint32_t rows0,
+    const uint8_t* qs1, const uint16_t* d1, float* out1, uint32_t rows1,
+    const uint8_t* qs2, const uint16_t* d2, float* out2, uint32_t rows2,
+    const uint8_t* qs3, const uint16_t* d3, float* out3, uint32_t rows3,
+    const uint8_t* qs4, const uint16_t* d4, float* out4, uint32_t rows4,
+    uint32_t ldq, const float* x, uint32_t n);
 int nemo_matmul_q8_gdp_fused_tokens(
     const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
     uint32_t n, float* out_q, float* out_k, float* out_v, float* out_gate,

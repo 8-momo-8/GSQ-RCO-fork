@@ -5834,6 +5834,157 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_gdp_tokens_kernel(
   }
 }
 
+template<uint32_t kTT, uint32_t kRows>
+__global__ __launch_bounds__(256) void matmul_q8_packed_attn_tokens_kernel(
+    const uint8_t* __restrict__ qs0, const uint16_t* __restrict__ d0,
+    float* __restrict__ out0, uint32_t rows0,
+    const uint8_t* __restrict__ qs1, const uint16_t* __restrict__ d1,
+    float* __restrict__ out1, uint32_t rows1,
+    const uint8_t* __restrict__ qs2, const uint16_t* __restrict__ d2,
+    float* __restrict__ out2, uint32_t rows2,
+    const uint8_t* __restrict__ qs3, const uint16_t* __restrict__ d3,
+    float* __restrict__ out3, uint32_t rows3,
+    const uint8_t* __restrict__ qs4, const uint16_t* __restrict__ d4,
+    float* __restrict__ out4, uint32_t rows4,
+    uint32_t ldq, const float* __restrict__ x, uint32_t n) {
+  const uint32_t total =
+      rows0 + rows1 + rows2 + rows3 + rows4;
+  const uint32_t warp = threadIdx.x / warpSize;
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t row_base = (blockIdx.x * 8 + warp) * kRows;
+  const uint32_t t0 = blockIdx.y * kTT;
+  const uint32_t tn = min(kTT, n - t0);
+  const uint32_t blocks = 96;
+  const uint8_t* rp[kRows];
+  const uint16_t* dp[kRows];
+  float* op[kRows];
+  uint32_t old[kRows];
+  uint32_t oloc[kRows];
+  bool row_ok[kRows];
+#pragma unroll
+  for (uint32_t r = 0; r < kRows; r++) {
+    const uint32_t row = min(row_base + r, total - 1);
+    row_ok[r] = row_base + r < total;
+    const uint8_t* qs = nullptr;
+    const uint16_t* d = nullptr;
+    float* out = nullptr;
+    uint32_t ld = 0;
+    uint32_t local = 0;
+    if (row < rows0) {
+      qs = qs0; d = d0; out = out0; ld = rows0; local = row;
+    } else if (row < rows0 + rows1) {
+      qs = qs1; d = d1; out = out1; ld = rows1; local = row - rows0;
+    } else if (row < rows0 + rows1 + rows2) {
+      qs = qs2; d = d2; out = out2; ld = rows2;
+      local = row - rows0 - rows1;
+    } else if (row < rows0 + rows1 + rows2 + rows3) {
+      qs = qs3; d = d3; out = out3; ld = rows3;
+      local = row - rows0 - rows1 - rows2;
+    } else {
+      qs = qs4; d = d4; out = out4; ld = rows4;
+      local = row - rows0 - rows1 - rows2 - rows3;
+    }
+    rp[r] = qs + (uint64_t)local * ldq;
+    dp[r] = d + (uint64_t)local * blocks;
+    op[r] = out;
+    old[r] = ld;
+    oloc[r] = local;
+  }
+  float acc[kRows][kTT] = {};
+  for (uint32_t b = lane; b < blocks; b += warpSize) {
+    uint4 lo[kRows], hi[kRows];
+    float sc[kRows];
+#pragma unroll
+    for (uint32_t r = 0; r < kRows; r++) {
+      const uint32_t row = min(row_base + r, total - 1);
+      (void)row;
+      lo[r] = *reinterpret_cast<const uint4*>(rp[r] + (uint64_t)b * 32);
+      hi[r] = *reinterpret_cast<const uint4*>(rp[r] + (uint64_t)b * 32 + 16);
+      sc[r] = f16_to_f32(dp[r][b]);
+    }
+#pragma unroll
+    for (uint32_t t = 0; t < kTT; t++) {
+      if (t >= tn) continue;
+      const float* xb = x + (uint64_t)(t0 + t) * 3072 + (uint64_t)b * 32;
+      float4 xf[8];
+#pragma unroll
+      for (int i = 0; i < 8; i++)
+        xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
+      const float xv[32] = {
+          xf[0].x, xf[0].y, xf[0].z, xf[0].w,
+          xf[1].x, xf[1].y, xf[1].z, xf[1].w,
+          xf[2].x, xf[2].y, xf[2].z, xf[2].w,
+          xf[3].x, xf[3].y, xf[3].z, xf[3].w,
+          xf[4].x, xf[4].y, xf[4].z, xf[4].w,
+          xf[5].x, xf[5].y, xf[5].z, xf[5].w,
+          xf[6].x, xf[6].y, xf[6].z, xf[6].w,
+          xf[7].x, xf[7].y, xf[7].z, xf[7].w};
+#pragma unroll
+      for (uint32_t r = 0; r < kRows; r++) {
+        const uint32_t words[8] = {lo[r].x, lo[r].y, lo[r].z, lo[r].w,
+                                   hi[r].x, hi[r].y, hi[r].z, hi[r].w};
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; w++) {
+          const uint32_t word = words[w];
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            const float qv = (float)static_cast<std::int8_t>(
+                (word >> (8 * j)) & 0xffu);
+            sum = __fmaf_rn(qv, xv[w * 4 + j], sum);
+          }
+        }
+        acc[r][t] += sc[r] * sum;
+      }
+    }
+  }
+#pragma unroll
+  for (uint32_t r = 0; r < kRows; r++) {
+    if (!row_ok[r]) continue;
+#pragma unroll
+    for (uint32_t t = 0; t < kTT; t++) {
+      if (t >= tn) continue;
+      const float v = warp_sum(acc[r][t]);
+      if (lane == 0)
+        op[r][(uint64_t)(t0 + t) * old[r] + oloc[r]] = v;
+    }
+  }
+}
+
+extern "C" int nemo_matmul_q8_attn_fused_tokens(
+    const uint8_t* qs0, const uint16_t* d0, float* out0, uint32_t rows0,
+    const uint8_t* qs1, const uint16_t* d1, float* out1, uint32_t rows1,
+    const uint8_t* qs2, const uint16_t* d2, float* out2, uint32_t rows2,
+    const uint8_t* qs3, const uint16_t* d3, float* out3, uint32_t rows3,
+    const uint8_t* qs4, const uint16_t* d4, float* out4, uint32_t rows4,
+    uint32_t ldq, const float* x, uint32_t n) {
+  if (n == 0 || n >= 32) return 1;
+  constexpr uint32_t rpb = 256 / 32;
+  const uint32_t total = rows0 + rows1 + rows2 + rows3 + rows4;
+  if (n == 1) {
+    const dim3 g((total + rpb * 4 - 1) / (rpb * 4));
+    matmul_q8_packed_attn_tokens_kernel<1, 4><<<g, 256>>>(
+        qs0, d0, out0, rows0, qs1, d1, out1, rows1, qs2, d2, out2, rows2,
+        qs3, d3, out3, rows3, qs4, d4, out4, rows4, ldq, x, n);
+  } else if (n <= 2) {
+    const dim3 g((total + rpb * 2 - 1) / (rpb * 2), 1);
+    matmul_q8_packed_attn_tokens_kernel<2, 2><<<g, 256>>>(
+        qs0, d0, out0, rows0, qs1, d1, out1, rows1, qs2, d2, out2, rows2,
+        qs3, d3, out3, rows3, qs4, d4, out4, rows4, ldq, x, n);
+  } else if (n <= 4) {
+    const dim3 g((total + rpb * 2 - 1) / (rpb * 2), 1);
+    matmul_q8_packed_attn_tokens_kernel<4, 2><<<g, 256>>>(
+        qs0, d0, out0, rows0, qs1, d1, out1, rows1, qs2, d2, out2, rows2,
+        qs3, d3, out3, rows3, qs4, d4, out4, rows4, ldq, x, n);
+  } else {
+    const dim3 g((total + rpb * 2 - 1) / (rpb * 2), (n + 7) / 8);
+    matmul_q8_packed_attn_tokens_kernel<8, 2><<<g, 256>>>(
+        qs0, d0, out0, rows0, qs1, d1, out1, rows1, qs2, d2, out2, rows2,
+        qs3, d3, out3, rows3, qs4, d4, out4, rows4, ldq, x, n);
+  }
+  return launch_ok("q8 packed attn fused gemv");
+}
+
 extern "C" int nemo_matmul_q8_gdp_fused_tokens(
     const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
     uint32_t n, float* out_q, float* out_k, float* out_v, float* out_gate,
