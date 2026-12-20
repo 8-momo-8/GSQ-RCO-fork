@@ -148,6 +148,11 @@ bool NemoWorkspace::Init(uint32_t cap, uint32_t mchunk, uint32_t max_context,
   ok &= alloc_f32(&mtp_out, n * D);
   ok &= allocate(reinterpret_cast<void**>(&token_ids), n * sizeof(int32_t));
   ok &= alloc_f32(&logits, (std::size_t)kMaxOutputRows * kNVocab);
+  ok &= alloc_f32(&head_screen,
+                  (std::size_t)2 * kMaxOutputRows * kNVocab + kMaxOutputRows);
+  ok &= alloc_f32(&head_stats, (std::size_t)kMaxOutputRows * 2 * (kNEmbd / 32));
+  ok &= allocate(reinterpret_cast<void**>(&head_best),
+                 (std::size_t)kMaxOutputRows * sizeof(uint64_t));
   if (!ok)
     return false;
   if (hipDeviceSynchronize() != hipSuccess) {

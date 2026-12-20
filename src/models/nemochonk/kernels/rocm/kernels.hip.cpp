@@ -9,14 +9,16 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
+
 #include "src/families/qwen/qwen4exp_mmq/ggml-common.h"
-#include "src/models/nemochonk/kernels/rocm/nemo_routed_iq.hip.hpp"
 #include "src/models/nemochonk/kernels/rocm/dense_f16.hip.hpp"
+#include "src/models/nemochonk/kernels/rocm/nemo_routed_iq.hip.hpp"
 #include "src/models/nemochonk/kernels/rocm/w8a8.hip.hpp"
 
 namespace {
@@ -7484,6 +7486,320 @@ __global__ __launch_bounds__(256) void q8_packed_to_q4_kernel(
   *reinterpret_cast<uint4*>(qs + i * 16) = make_uint4(w[0], w[1], w[2], w[3]);
   d[i] = f32_to_f16_bits(f16_to_f32(d8[(uint64_t)row * kb + b]) *
                          ((float)amax / 7.0f));
+}
+
+// ---- greedy output-head bit-plane screen --------------------------------
+// The Q8 output head stores int8 q = 16*h + l with h in [-8, 7] and l in
+// [0, 15].  hi4/lo4 hold the two nibbles packed two per byte in row-major
+// order.  For each activation row we precompute per 32-value block
+// (sum(x), sum(|x|)), then screen every vocabulary row with the high half:
+//     dot(q, x) ~= d * (16 * dot(h, x) + 7.5 * sum(x))
+// with a guaranteed error of at most |d| * 7.5 * sum(|x|).  Rows whose upper
+// bound reaches the best lower bound are evaluated exactly from the original
+// Q8 weights; the winner is exact.  Used only for unmodified greedy decoding.
+
+__device__ __forceinline__ bool head_atomic_max_float(float* addr, float val) {
+  int* asi = reinterpret_cast<int*>(addr);
+  int old = *asi;
+  for (;;) {
+    const int assumed = old;
+    if (__int_as_float(assumed) >= val)
+      return false;
+    old = atomicCAS(asi, assumed, __float_as_int(val));
+    if (old == assumed)
+      return true;
+  }
+}
+
+__device__ __forceinline__ void head_atomic_max_u64(uint64_t* addr,
+                                                    uint64_t val) {
+  auto* a = reinterpret_cast<unsigned long long*>(addr);
+  unsigned long long old = *a;
+  for (;;) {
+    if (old >= val)
+      return;
+    const unsigned long long prev = atomicCAS(a, old, (unsigned long long)val);
+    if (prev == old)
+      return;
+    old = prev;
+  }
+}
+
+__global__ void q8_split_head_kernel(const int8_t* __restrict__ qs,
+                                     uint32_t ldq, uint32_t rows, uint32_t cols,
+                                     uint8_t* __restrict__ hi4,
+                                     uint8_t* __restrict__ lo4) {
+  const uint64_t pairs = (uint64_t)rows * (cols / 2);
+  const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= pairs)
+    return;
+  const uint32_t half = cols / 2;
+  const uint32_t row = (uint32_t)(idx / half);
+  const uint32_t j = (uint32_t)(idx % half);
+  const int8_t a = qs[(uint64_t)row * ldq + (uint64_t)j * 2];
+  const int8_t b = qs[(uint64_t)row * ldq + (uint64_t)j * 2 + 1];
+  const uint32_t ua = (uint32_t)(uint8_t)a;
+  const uint32_t ub = (uint32_t)(uint8_t)b;
+  const uint32_t ha = ((uint32_t)((int32_t)a >> 4)) & 0x0fu;
+  const uint32_t hb = ((uint32_t)((int32_t)b >> 4)) & 0x0fu;
+  hi4[(uint64_t)row * half + j] = (uint8_t)(ha | (hb << 4));
+  lo4[(uint64_t)row * half + j] = (uint8_t)((ua & 0x0fu) | ((ub & 0x0fu) << 4));
+}
+
+extern "C" int nemo_q8_split_head(const uint8_t* qs, uint32_t ldq,
+                                  uint32_t rows, uint32_t cols, uint8_t* hi4,
+                                  uint8_t* lo4) {
+  if (rows == 0 || cols == 0 || (cols & 1) != 0 || ldq < cols)
+    return 1;
+  const uint64_t pairs = (uint64_t)rows * (cols / 2);
+  const uint32_t blocks = (uint32_t)((pairs + 255) / 256);
+  q8_split_head_kernel<<<blocks, 256>>>(reinterpret_cast<const int8_t*>(qs),
+                                        ldq, rows, cols, hi4, lo4);
+  return launch_ok("q8 split head");
+}
+
+__global__ void head_stats_kernel(const float* __restrict__ x, uint32_t cols,
+                                  uint32_t blocks, float* __restrict__ stats) {
+  const uint32_t b = blockIdx.x, t = blockIdx.y, lane = threadIdx.x;
+  const float v = x[(uint64_t)t * cols + (uint64_t)b * 32 + lane];
+  const float s = warp_sum(v);
+  const float l = warp_sum(fabsf(v));
+  if (lane == 0) {
+    stats[((size_t)t * 2) * blocks + b] = s;
+    stats[((size_t)t * 2 + 1) * blocks + b] = l;
+  }
+}
+
+__global__ void head_init_lbmax_kernel(float* __restrict__ lbmax, uint32_t n) {
+  if (threadIdx.x < n)
+    lbmax[threadIdx.x] = -FLT_MAX;
+}
+
+template<uint32_t kTT, uint32_t kRows>
+__global__ __launch_bounds__(256) void head_screen_kernel(
+    const uint8_t* __restrict__ hi4, const uint16_t* __restrict__ d,
+    uint32_t rows, uint32_t cols, const float* __restrict__ x, uint32_t n,
+    const float* __restrict__ stats, float* __restrict__ screen,
+    float* __restrict__ lbmax) {
+  const uint32_t blocks = cols / 32;
+  const uint32_t half = cols / 2;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t warp = tid / warpSize;
+  const uint32_t lane = tid % warpSize;
+  const uint32_t row_base = (blockIdx.x * 8 + warp) * kRows;
+  const uint32_t t0 = blockIdx.y * kTT;
+  const uint32_t tn = min(kTT, n - t0);
+  __shared__ float s_lb[8][kTT];
+  const uint8_t* rp[kRows];
+  const uint16_t* dp[kRows];
+  bool row_ok[kRows];
+#pragma unroll
+  for (uint32_t r = 0; r < kRows; r++) {
+    const uint32_t row = min(row_base + r, rows - 1);
+    row_ok[r] = row_base + r < rows;
+    rp[r] = hi4 + (uint64_t)row * half;
+    dp[r] = d + (uint64_t)row * blocks;
+  }
+  float acc[kRows][kTT] = {};
+  float ub[kRows][kTT] = {};
+  for (uint32_t b = lane; b < blocks; b += warpSize) {
+    uint4 hv[kRows];
+    float sc[kRows];
+#pragma unroll
+    for (uint32_t r = 0; r < kRows; r++) {
+      hv[r] = *reinterpret_cast<const uint4*>(rp[r] + (uint64_t)b * 16);
+      sc[r] = f16_to_f32(dp[r][b]);
+    }
+#pragma unroll
+    for (uint32_t tt = 0; tt < kTT; tt++) {
+      if (tt >= tn)
+        continue;
+      const float* xb = x + (uint64_t)(t0 + tt) * cols + (uint64_t)b * 32;
+      float4 xf[8];
+#pragma unroll
+      for (int i = 0; i < 8; i++)
+        xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
+      const float xv[32] = {
+          xf[0].x, xf[0].y, xf[0].z, xf[0].w, xf[1].x, xf[1].y, xf[1].z,
+          xf[1].w, xf[2].x, xf[2].y, xf[2].z, xf[2].w, xf[3].x, xf[3].y,
+          xf[3].z, xf[3].w, xf[4].x, xf[4].y, xf[4].z, xf[4].w, xf[5].x,
+          xf[5].y, xf[5].z, xf[5].w, xf[6].x, xf[6].y, xf[6].z, xf[6].w,
+          xf[7].x, xf[7].y, xf[7].z, xf[7].w};
+      const float hsum = stats[((size_t)(t0 + tt) * 2) * blocks + b];
+      const float hl1 = stats[((size_t)(t0 + tt) * 2 + 1) * blocks + b];
+#pragma unroll
+      for (uint32_t r = 0; r < kRows; r++) {
+        if (!row_ok[r])
+          continue;
+        const uint32_t words[4] = {hv[r].x, hv[r].y, hv[r].z, hv[r].w};
+        float dot = 0.0f;
+#pragma unroll
+        for (int wi = 0; wi < 4; wi++) {
+          const uint32_t word = words[wi];
+#pragma unroll
+          for (int bj = 0; bj < 4; bj++) {
+            const uint32_t byte = (word >> (8 * bj)) & 0xffu;
+            const int hlo = ((int)(byte << 28)) >> 28;
+            const int hhi = ((int)(byte << 24)) >> 28;
+            const int idx = wi * 8 + bj * 2;
+            dot = __fmaf_rn((float)hlo, xv[idx], dot);
+            dot = __fmaf_rn((float)hhi, xv[idx + 1], dot);
+          }
+        }
+        const float scale = sc[r];
+        const float approx = scale * (16.0f * dot + 7.5f * hsum);
+        const float bound = fabsf(scale) * (7.5f * hl1);
+        acc[r][tt] += approx;
+        ub[r][tt] += bound;
+      }
+    }
+  }
+  float mymax[kTT];
+#pragma unroll
+  for (uint32_t tt = 0; tt < kTT; tt++)
+    mymax[tt] = -FLT_MAX;
+#pragma unroll
+  for (uint32_t r = 0; r < kRows; r++) {
+    if (!row_ok[r])
+      continue;
+#pragma unroll
+    for (uint32_t tt = 0; tt < kTT; tt++) {
+      if (tt >= tn)
+        continue;
+      const float a = warp_sum(acc[r][tt]);
+      const float b = warp_sum(ub[r][tt]);
+      if (lane == 0) {
+        const size_t base = ((size_t)(t0 + tt) * 2) * rows;
+        screen[base + row_base + r] = a;
+        screen[base + rows + row_base + r] = b;
+        const float safe_b = b * 1.002f + 1e-3f;
+        mymax[tt] = fmaxf(mymax[tt], a - safe_b);
+      }
+    }
+  }
+  if (lane == 0) {
+#pragma unroll
+    for (uint32_t tt = 0; tt < kTT; tt++)
+      s_lb[warp][tt] = mymax[tt];
+  }
+  __syncthreads();
+  if (tid < tn) {
+    float m = s_lb[0][tid];
+#pragma unroll
+    for (int w = 1; w < 8; w++)
+      m = fmaxf(m, s_lb[w][tid]);
+    head_atomic_max_float(lbmax + tid, m);
+  }
+}
+
+__global__ __launch_bounds__(256) void head_exact_screen_kernel(
+    const uint8_t* __restrict__ q8, const uint16_t* __restrict__ d,
+    uint32_t ldq, uint32_t rows, uint32_t cols, const float* __restrict__ x,
+    uint32_t n, const float* __restrict__ screen,
+    const float* __restrict__ lbmax, uint64_t* __restrict__ best) {
+  const uint32_t tid = threadIdx.x;
+  const uint32_t warp = tid / warpSize;
+  const uint32_t lane = tid % warpSize;
+  const uint32_t row = blockIdx.x * 8 + warp;
+  if (row >= rows)
+    return;
+  const uint32_t blocks = cols / 32;
+  uint32_t mask = 0;
+  for (uint32_t t = 0; t < n; t++) {
+    const size_t base = ((size_t)t * 2) * rows;
+    const float a = screen[base + row];
+    const float b = screen[base + rows + row];
+    if (a + (b * 1.002f + 1e-3f) >= lbmax[t] - 1e-4f)
+      mask |= 1u << t;
+  }
+  if (mask == 0)
+    return;
+  const uint8_t* rp = q8 + (uint64_t)row * ldq;
+  const uint16_t* dp = d + (uint64_t)row * blocks;
+  float acc[8] = {};
+  for (uint32_t b = lane; b < blocks; b += warpSize) {
+    const uint4 lo = *reinterpret_cast<const uint4*>(rp + (uint64_t)b * 32);
+    const uint4 hi =
+        *reinterpret_cast<const uint4*>(rp + (uint64_t)b * 32 + 16);
+    const float sc = f16_to_f32(dp[b]);
+    const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    for (uint32_t t = 0; t < n; t++) {
+      if ((mask & (1u << t)) == 0)
+        continue;
+      const float* xb = x + (uint64_t)t * cols + (uint64_t)b * 32;
+      float4 xf[8];
+#pragma unroll
+      for (int i = 0; i < 8; i++)
+        xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
+      const float xv[32] = {
+          xf[0].x, xf[0].y, xf[0].z, xf[0].w, xf[1].x, xf[1].y, xf[1].z,
+          xf[1].w, xf[2].x, xf[2].y, xf[2].z, xf[2].w, xf[3].x, xf[3].y,
+          xf[3].z, xf[3].w, xf[4].x, xf[4].y, xf[4].z, xf[4].w, xf[5].x,
+          xf[5].y, xf[5].z, xf[5].w, xf[6].x, xf[6].y, xf[6].z, xf[6].w,
+          xf[7].x, xf[7].y, xf[7].z, xf[7].w};
+      float sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; w++) {
+        const uint32_t word = words[w];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          const float qv =
+              (float)static_cast<std::int8_t>((word >> (8 * j)) & 0xffu);
+          sum = __fmaf_rn(qv, xv[w * 4 + j], sum);
+        }
+      }
+      acc[t] += sc * sum;
+    }
+  }
+  for (uint32_t t = 0; t < n; t++) {
+    if ((mask & (1u << t)) == 0)
+      continue;
+    const float v = warp_sum(acc[t]);
+    if (lane == 0) {
+      const uint32_t bits = __float_as_uint(v);
+      const uint32_t ord = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+      const uint64_t key =
+          ((uint64_t)ord << 32) | (uint64_t)(0xffffffffu - row);
+      head_atomic_max_u64(best + t, key);
+    }
+  }
+}
+
+extern "C" int nemo_head_greedy_argmax(
+    const uint8_t* hi4, const uint8_t* lo4, const uint8_t* q8_qs,
+    const uint16_t* q8_d, uint32_t ldq, uint32_t rows, uint32_t cols,
+    const float* x, uint32_t n, float* screen, float* stats, uint64_t* best) {
+  if (rows == 0 || cols == 0 || n == 0 || n > 8 || (cols % 32) != 0)
+    return 1;
+  if (hi4 == nullptr || lo4 == nullptr || q8_qs == nullptr || q8_d == nullptr ||
+      x == nullptr || screen == nullptr || stats == nullptr || best == nullptr)
+    return 1;
+  const uint32_t blocks = cols / 32;
+  if (hipMemset(best, 0, (size_t)n * sizeof(uint64_t)) != hipSuccess)
+    return 1;
+  head_stats_kernel<<<dim3(blocks, n), 32>>>(x, cols, blocks, stats);
+  float* lbmax = screen + (size_t)2 * 8 * rows;
+  head_init_lbmax_kernel<<<1, 32>>>(lbmax, n);
+  const auto launch_screen = [&](auto tt_tag, auto rows_tag) {
+    constexpr uint32_t kTT = decltype(tt_tag)::value;
+    constexpr uint32_t kRows = decltype(rows_tag)::value;
+    const uint32_t gx = (rows + 8 * kRows - 1) / (8 * kRows);
+    const uint32_t gy = (n + kTT - 1) / kTT;
+    head_screen_kernel<kTT, kRows><<<dim3(gx, gy), 256>>>(
+        hi4, q8_d, rows, cols, x, n, stats, screen, lbmax);
+  };
+  if (n <= 2)
+    launch_screen(std::integral_constant<uint32_t, 2>{},
+                  std::integral_constant<uint32_t, 2>{});
+  else if (n <= 4)
+    launch_screen(std::integral_constant<uint32_t, 4>{},
+                  std::integral_constant<uint32_t, 2>{});
+  else
+    launch_screen(std::integral_constant<uint32_t, 8>{},
+                  std::integral_constant<uint32_t, 2>{});
+  head_exact_screen_kernel<<<(rows + 7) / 8, 256>>>(
+      q8_qs, q8_d, ldq, rows, cols, x, n, screen, lbmax, best);
+  return launch_ok("head greedy argmax");
 }
 
 extern "C" int nemo_q8_packed_to_q4(const uint8_t* qs, const uint16_t* d,

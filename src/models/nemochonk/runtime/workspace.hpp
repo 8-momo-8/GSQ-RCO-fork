@@ -94,6 +94,10 @@ struct NemoWorkspace {
 
   int32_t* token_ids{nullptr};
   float* logits{nullptr};
+  // Greedy output-head screen (two bound planes per token row plus lbmax).
+  float* head_screen{nullptr};
+  float* head_stats{nullptr};
+  uint64_t* head_best{nullptr};
 
   NemoWorkspace() = default;
   ~NemoWorkspace();

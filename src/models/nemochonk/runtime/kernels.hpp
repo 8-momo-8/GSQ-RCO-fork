@@ -75,6 +75,13 @@ int nemo_relu_sqr_clamp_stream(float* x, uint64_t count, float limit,
 /* Build a 4-bit draft copy of a Q6_K head (packed nibbles + F16 scales). */
 int nemo_q6_k_to_q4(const uint8_t* w, uint8_t* qs, uint16_t* d, uint32_t rows,
                     uint32_t k);
+int nemo_q8_split_head(const uint8_t* qs, uint32_t ldq, uint32_t rows,
+                       uint32_t cols, uint8_t* hi4, uint8_t* lo4);
+int nemo_head_greedy_argmax(const uint8_t* hi4, const uint8_t* lo4,
+                            const uint8_t* q8_qs, const uint16_t* q8_d,
+                            uint32_t ldq, uint32_t rows, uint32_t cols,
+                            const float* x, uint32_t n, float* screen,
+                            float* stats, uint64_t* best);
 int nemo_q8_packed_to_q4(const uint8_t* qs, const uint16_t* d, uint32_t ldq,
                          uint8_t* qs4, uint16_t* d4, uint32_t rows,
                          uint32_t k);

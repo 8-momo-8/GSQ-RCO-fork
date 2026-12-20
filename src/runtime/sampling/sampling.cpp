@@ -1091,6 +1091,32 @@ void SamplerState::DeferSample(TokenId token) {
   pending_sample_ = token;
 }
 
+bool SamplerState::CanUseGreedyArgmax() const noexcept {
+  if (!config_.can_use_unmodified_argmax())
+    return false;
+  if (ForcedToken())
+    return false;
+  if (temperature_boost_ > 0)
+    return false;
+  for (const auto& [token, remaining] : suppressed_) {
+    (void)token;
+    if (remaining > 0)
+      return false;
+  }
+  return true;
+}
+
+TokenId SamplerState::SampleGreedyArgmax(TokenId argmax) {
+  if (!CanUseGreedyArgmax())
+    throw std::logic_error("greedy argmax fast path is not eligible");
+  if (pending_sample_) {
+    const auto token = *pending_sample_;
+    pending_sample_.reset();
+    return token;
+  }
+  return argmax;
+}
+
 TokenId SamplerState::Sample(std::span<const float> logits) {
   config_.Validate();
   if (logits.empty()) {

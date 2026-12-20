@@ -270,6 +270,12 @@ public:
   /// Retain a speculative residual draw for the next Sample call. Copies
   /// preserve this draw along with the RNG; resetting history discards it.
   void DeferSample(TokenId token);
+  /// Raw greedy argmax fast path: usable only when no sampler policy can
+  /// change the raw model argmax (no constraints, penalties, suppression,
+  /// temperature boost, or forced token).
+  [[nodiscard]] bool CanUseGreedyArgmax() const noexcept;
+  /// Consumes a pending residual draw if present, otherwise returns argmax.
+  [[nodiscard]] TokenId SampleGreedyArgmax(TokenId argmax);
   [[nodiscard]] TokenId Sample(std::span<const float> logits);
   [[nodiscard]] TokenId SampleResidual(
       std::span<const float> target_logits,

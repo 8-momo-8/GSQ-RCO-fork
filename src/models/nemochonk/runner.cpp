@@ -262,6 +262,7 @@ struct NemoChonkState final : ext::TextRunnerState {
   bool history_ok{false};
   speculative::PromptLookup<std::int32_t> lookup;
   NemoCopyBackoff copy_backoff;
+  bool greedy_eval{false};
 
   NemoChonkState(std::shared_ptr<NemoModel> model_in, NativeSlot* slot_in,
                  std::uint32_t max_context, bool use_mtp)
@@ -290,6 +291,7 @@ struct NemoChonkState final : ext::TextRunnerState {
     history_ok = false;
     lookup.Clear();
     copy_backoff = {};
+    greedy_eval = false;
     if (slot != nullptr) {
       slot->position = 0;
       slot->restore_ok = true;
@@ -748,17 +750,37 @@ public:
     if (native.session->Position() >= max_context_) {
       return {.stop = true, .piece = {}};
     }
+    const bool fast_greedy =
+        sampler.CanUseGreedyArgmax() && !sampler.config().logprobs.has_value();
+    if (!fast_greedy && !native.session->HasFullLogits()) {
+      std::string error;
+      if (!native.session->MaterializeLogits(&error))
+        throw std::runtime_error("NemoChonk logits materialization failed: " +
+                                 error);
+    }
     const auto& logits = native.session->LastLogits();
-    if (native.session->LogitsRows() != 1 || logits.size() != kNVocab)
+    if (native.session->LogitsRows() != 1 ||
+        (!fast_greedy && logits.size() != kNVocab))
       throw std::runtime_error("NemoChonk has no logits for selection");
+    native.greedy_eval = fast_greedy;
     if (const auto forced = sampler.ForcedToken()) {
+      native.greedy_eval = false;
       const auto token = static_cast<ext::TextRunnerToken>(*forced);
       return {
           .token = token,
           .piece = Decode(std::span<const ext::TextRunnerToken>(&token, 1))};
     }
-    const auto token = static_cast<ext::TextRunnerToken>(
-        sampler.Sample(std::span<const float>(logits.data(), kNVocab)));
+    ext::TextRunnerToken token;
+    if (!native.session->HasFullLogits()) {
+      const auto& argmax = native.session->LastArgmax();
+      if (argmax.size() != 1)
+        throw std::runtime_error("NemoChonk has no argmax for selection");
+      token = static_cast<ext::TextRunnerToken>(sampler.SampleGreedyArgmax(
+          static_cast<sampling::TokenId>(argmax[0])));
+    } else {
+      token = static_cast<ext::TextRunnerToken>(
+          sampler.Sample(std::span<const float>(logits.data(), kNVocab)));
+    }
     if (state.stop_at_eos() &&
         model_->Tokenizer().IsStop(static_cast<std::uint32_t>(token))) {
       return {.stop = true, .token = token};
@@ -779,10 +801,15 @@ public:
     const std::uint32_t row = 0;
     const std::uint32_t pos = native.session->Position();
     std::string error;
-    if (!native.session->Evaluate(
-            &id, 1, pos, std::span<const std::uint32_t>(&row, 1), &error)) {
+    const bool ok =
+        native.greedy_eval
+            ? native.session->EvaluateGreedy(
+                  &id, 1, pos, std::span<const std::uint32_t>(&row, 1), &error)
+            : native.session->Evaluate(
+                  &id, 1, pos, std::span<const std::uint32_t>(&row, 1), &error);
+    native.greedy_eval = false;
+    if (!ok)
       throw std::runtime_error("NemoChonk decode failed: " + error);
-    }
     if (use_mtp_) {
       if (!native.session->MtpCatchUp(
               &id, 1, pos, native.session->LastHidden().data(), &error)) {
@@ -808,21 +835,40 @@ public:
         native.session->Position() >= max_context_) {
       return SingleTokenDecodeStep(native, max_tokens, sampler);
     }
+    const bool want_logprobs = sampler.config().logprobs.has_value();
+    const bool fast_greedy = sampler.CanUseGreedyArgmax() && !want_logprobs;
+    if (!fast_greedy && !native.session->HasFullLogits()) {
+      std::string error;
+      if (!native.session->MaterializeLogits(&error))
+        throw std::runtime_error("NemoChonk logits materialization failed: " +
+                                 error);
+    }
     if (native.session->LogitsRows() != 1 ||
-        native.session->LastLogits().size() != kNVocab)
+        (!fast_greedy && native.session->LastLogits().size() != kNVocab) ||
+        (native.session->HasFullLogits() &&
+         native.session->LastLogits().size() != kNVocab))
       throw std::runtime_error("NemoChonk has no logits for decode");
     const auto& tokenizer = model_->Tokenizer();
     const std::uint32_t position = native.session->Position();
     if (max_context_ <= position + 1 || max_tokens <= 1)
       return SingleTokenDecodeStep(native, max_tokens, sampler);
-    const bool want_logprobs = sampler.config().logprobs.has_value();
     std::vector<float> anchor_logits;
     if (want_logprobs)
       anchor_logits.assign(native.session->LastLogits().begin(),
                            native.session->LastLogits().end());
     sampling::SamplerState working = sampler;
-    const auto anchor_token = static_cast<TextRunnerToken>(working.Sample(
-        std::span<const float>(native.session->LastLogits().data(), kNVocab)));
+    TextRunnerToken anchor_token;
+    if (!native.session->HasFullLogits()) {
+      const auto& argmax = native.session->LastArgmax();
+      if (argmax.size() != 1)
+        throw std::runtime_error("NemoChonk has no argmax for decode");
+      anchor_token = static_cast<TextRunnerToken>(working.SampleGreedyArgmax(
+          static_cast<sampling::TokenId>(argmax[0])));
+    } else {
+      anchor_token =
+          static_cast<TextRunnerToken>(working.Sample(std::span<const float>(
+              native.session->LastLogits().data(), kNVocab)));
+    }
     if (state.stop_at_eos() &&
         tokenizer.IsStop(static_cast<std::uint32_t>(anchor_token))) {
       sampler.CopyDrawStateFrom(working);
@@ -930,8 +976,16 @@ public:
     for (std::uint32_t i = 0; i < drafts; ++i)
       chain[i + 1] = static_cast<int>(proposals[i].token);
     const std::uint32_t length = drafts + 1;
-    if (!native.session->EvaluateVerify(chain.data(), length, position, &error))
-      throw std::runtime_error("NemoChonk MTP verification failed: " + error);
+    std::vector<int32_t> verify_argmax;
+    if (fast_greedy) {
+      if (!native.session->EvaluateVerifyGreedy(chain.data(), length, position,
+                                                &verify_argmax, &error))
+        throw std::runtime_error("NemoChonk MTP verification failed: " + error);
+    } else {
+      if (!native.session->EvaluateVerify(chain.data(), length, position,
+                                          &error))
+        throw std::runtime_error("NemoChonk MTP verification failed: " + error);
+    }
     const auto mtp_t2 = std::chrono::steady_clock::now();
     const auto& logits = native.session->LastLogits();
     std::vector<float> verify_logits;
@@ -940,21 +994,42 @@ public:
     std::uint32_t accepted_drafts = 0;
     std::optional<sampling::TokenId> residual;
     bool stop = false;
-    for (std::uint32_t i = 0; i < drafts; ++i) {
-      const float* row = logits.data() + (std::size_t)i * kNVocab;
-      const auto verified = VerifyNemoMtpProposal(
-          std::span<const float>(row, kNVocab), proposals[i], working);
-      if (!verified.accepted) {
-        residual = verified.token;
-        break;
+    if (fast_greedy) {
+      for (std::uint32_t i = 0; i < drafts; ++i) {
+        const sampling::TokenId target =
+            static_cast<sampling::TokenId>(verify_argmax[i]);
+        // Match VerifyNemoMtpProposal's RNG draw and acceptance comparison.
+        const double draw = working.Uniform() * proposals[i].probability;
+        const double target_prob = proposals[i].token == target ? 1.0 : 0.0;
+        if (!(draw < target_prob)) {
+          residual = target;
+          break;
+        }
+        if (state.stop_at_eos() &&
+            tokenizer.IsStop(static_cast<std::uint32_t>(target))) {
+          stop = true;
+          break;
+        }
+        ++accepted_drafts;
+        working.Accept(proposals[i].token);
       }
-      if (state.stop_at_eos() &&
-          tokenizer.IsStop(static_cast<std::uint32_t>(verified.token))) {
-        stop = true;
-        break;
+    } else {
+      for (std::uint32_t i = 0; i < drafts; ++i) {
+        const float* row = logits.data() + (std::size_t)i * kNVocab;
+        const auto verified = VerifyNemoMtpProposal(
+            std::span<const float>(row, kNVocab), proposals[i], working);
+        if (!verified.accepted) {
+          residual = verified.token;
+          break;
+        }
+        if (state.stop_at_eos() &&
+            tokenizer.IsStop(static_cast<std::uint32_t>(verified.token))) {
+          stop = true;
+          break;
+        }
+        ++accepted_drafts;
+        working.Accept(proposals[i].token);
       }
-      ++accepted_drafts;
-      working.Accept(proposals[i].token);
     }
     const std::uint32_t keep = 1 + accepted_drafts;
     if (!native.session->CommitVerified(keep, position, &error))
@@ -1048,8 +1123,18 @@ private:
       step.stop = true;
       return step;
     }
+    const bool fast_greedy =
+        sampler.CanUseGreedyArgmax() && !sampler.config().logprobs.has_value();
+    if (!native.session->HasFullLogits() && !fast_greedy) {
+      std::string error;
+      if (!native.session->MaterializeLogits(&error))
+        throw std::runtime_error("NemoChonk logits materialization failed: " +
+                                 error);
+    }
     const auto& logits = native.session->LastLogits();
-    if (native.session->LogitsRows() != 1 || logits.size() != kNVocab)
+    if (native.session->LogitsRows() != 1 ||
+        (!native.session->HasFullLogits() && !fast_greedy) ||
+        (native.session->HasFullLogits() && logits.size() != kNVocab))
       throw std::runtime_error("NemoChonk has no logits for selection");
     const auto& tokenizer = model_->Tokenizer();
     TextDecodeStep step;
@@ -1057,8 +1142,17 @@ private:
     if (const auto forced = sampler.ForcedToken()) {
       selection.token = static_cast<TextRunnerToken>(*forced);
     } else {
-      const auto token = static_cast<TextRunnerToken>(
-          sampler.Sample(std::span<const float>(logits.data(), kNVocab)));
+      TextRunnerToken token;
+      if (!native.session->HasFullLogits()) {
+        const auto& argmax = native.session->LastArgmax();
+        if (argmax.size() != 1)
+          throw std::runtime_error("NemoChonk has no argmax for selection");
+        token = static_cast<TextRunnerToken>(sampler.SampleGreedyArgmax(
+            static_cast<sampling::TokenId>(argmax[0])));
+      } else {
+        token = static_cast<TextRunnerToken>(
+            sampler.Sample(std::span<const float>(logits.data(), kNVocab)));
+      }
       if (native.stop_at_eos() &&
           tokenizer.IsStop(static_cast<std::uint32_t>(token))) {
         step.stop = true;
@@ -1077,8 +1171,13 @@ private:
     const std::uint32_t pos = native.session->Position();
     const std::uint32_t row = 0;
     std::string error;
-    if (!native.session->Evaluate(
-            &id, 1, pos, std::span<const std::uint32_t>(&row, 1), &error))
+    const bool ok =
+        fast_greedy
+            ? native.session->EvaluateGreedy(
+                  &id, 1, pos, std::span<const std::uint32_t>(&row, 1), &error)
+            : native.session->Evaluate(
+                  &id, 1, pos, std::span<const std::uint32_t>(&row, 1), &error);
+    if (!ok)
       throw std::runtime_error("NemoChonk decode failed: " + error);
     if (use_mtp_) {
       if (!native.session->MtpCatchUp(

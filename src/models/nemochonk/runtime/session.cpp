@@ -359,6 +359,7 @@ bool NemoSession::Reset(std::string* error) {
   position_ = 0;
   last_rows_ = 0;
   last_logits_.clear();
+  last_argmax_.clear();
   last_hidden_.clear();
   verified_tokens_ = 0;
   if (use_mtp_) {
@@ -380,6 +381,26 @@ bool NemoSession::Evaluate(const int* tokens, uint32_t n, uint32_t pos0,
   capture_snapshots_ = false;
   capture_tokens_ = 0;
   if (!EvaluateImpl(tokens, n, pos0, output_rows, {}, {}, error))
+    return false;
+  position_ = pos0 + n;
+  return true;
+}
+
+bool NemoSession::EvaluateGreedy(const int* tokens, uint32_t n, uint32_t pos0,
+                                 std::span<const uint32_t> output_rows,
+                                 std::string* error) {
+  std::lock_guard lock(model_->eval_mutex_);
+  if (pos0 != position_) {
+    if (error)
+      *error = "NemoChonk token position mismatch";
+    return false;
+  }
+  capture_snapshots_ = false;
+  capture_tokens_ = 0;
+  output_greedy_argmax_ = true;
+  const bool ok = EvaluateImpl(tokens, n, pos0, output_rows, {}, {}, error);
+  output_greedy_argmax_ = false;
+  if (!ok)
     return false;
   position_ = pos0 + n;
   return true;
@@ -436,6 +457,42 @@ bool NemoSession::EvaluateVerify(const int* tokens, uint32_t n, uint32_t pos0,
   return true;
 }
 
+bool NemoSession::EvaluateVerifyGreedy(const int* tokens, uint32_t n,
+                                       uint32_t pos0,
+                                       std::vector<int32_t>* argmax,
+                                       std::string* error) {
+  std::lock_guard lock(model_->eval_mutex_);
+  if (!use_mtp_ || model_->layers_[kNMtpLayer].attn_wq.data == nullptr) {
+    if (error)
+      *error = "NemoChonk MTP weights are not loaded";
+    return false;
+  }
+  if (pos0 != position_ || n == 0 || n > kMaxVerifyTokens) {
+    if (error)
+      *error = "NemoChonk verify batch is invalid";
+    return false;
+  }
+  capture_tokens_ = std::min<uint32_t>(n > 0 ? n - 1 : 0, kGdpSnapshotSlots);
+  capture_snapshots_ = capture_tokens_ > 0 && gdp_snapshots_ != nullptr;
+  std::array<uint32_t, kMaxVerifyTokens> rows{};
+  for (uint32_t i = 0; i < n; ++i)
+    rows[i] = i;
+  output_greedy_argmax_ = true;
+  const bool ok =
+      EvaluateImpl(tokens, n, pos0, std::span<const uint32_t>(rows.data(), n),
+                   {}, {}, error);
+  output_greedy_argmax_ = false;
+  capture_snapshots_ = false;
+  capture_tokens_ = 0;
+  if (!ok)
+    return false;
+  position_ = pos0 + n;
+  verified_tokens_ = n;
+  if (argmax != nullptr)
+    *argmax = last_argmax_;
+  return true;
+}
+
 bool NemoSession::CommitVerified(uint32_t accepted, uint32_t pos0,
                                  std::string* error) {
   std::lock_guard lock(model_->eval_mutex_);
@@ -463,10 +520,18 @@ bool NemoSession::CommitVerified(uint32_t accepted, uint32_t pos0,
       return false;
     }
   }
-  std::memmove(last_logits_.data(),
-               last_logits_.data() + (std::size_t)(accepted - 1) * kNVocab,
-               (std::size_t)kNVocab * sizeof(float));
-  last_logits_.resize(kNVocab);
+  if (!last_logits_.empty() &&
+      last_logits_.size() >= (std::size_t)accepted * kNVocab) {
+    std::memmove(last_logits_.data(),
+                 last_logits_.data() + (std::size_t)(accepted - 1) * kNVocab,
+                 (std::size_t)kNVocab * sizeof(float));
+    last_logits_.resize(kNVocab);
+  }
+  if (!last_argmax_.empty() &&
+      last_argmax_.size() >= static_cast<std::size_t>(accepted)) {
+    last_argmax_[0] = last_argmax_[accepted - 1];
+    last_argmax_.resize(1);
+  }
   last_rows_ = 1;
   if (last_hidden_.size() >= (std::size_t)accepted * kNEmbd)
     last_hidden_.resize((std::size_t)accepted * kNEmbd);
@@ -1165,8 +1230,8 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
         overlap_shared = true;
       }
       auto t_moe_gate = prof_begin();
-      if (!MatmulDensePrepared(l.moe_gate_inp, ws.shortcut, ws.indexer_q, n, "moe gate",
-                       error))
+      if (!MatmulDensePrepared(l.moe_gate_inp, ws.shortcut, ws.indexer_q, n,
+                               "moe gate", error))
         return false;
       if (!CheckKernel(nemo_route(ws.indexer_q, l.moe_exp_probs_b.data,
                                   ws.route_ids, ws.route_weights, n, kNExperts,
@@ -1174,7 +1239,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                        "moe route", error))
         return false;
       if (!MatmulDensePrepared(l.moe_latent_down, ws.shortcut, ws.latent, n,
-                       "moe latent down", error))
+                               "moe latent down", error))
         return false;
       prof_end(7, t_moe_gate);
       for (uint32_t t0 = 0; t0 < n; t0 += ws.moe_chunk) {
@@ -1512,7 +1577,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                      m.rms_eps_),
                    "output read norm", error))
     return false;
-  if (use_mtp_) {
+  if (use_mtp_ || output_greedy_argmax_) {
     last_hidden_.resize((std::size_t)n * kNEmbd);
     if (hipMemcpy(last_hidden_.data(), ws.hidden,
                   (std::size_t)n * kNEmbd * sizeof(float),
@@ -1524,33 +1589,103 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
   }
 
   last_rows_ = static_cast<uint32_t>(output_rows.size());
-  last_logits_.assign((std::size_t)output_rows.size() * kNVocab, 0.0f);
-  for (std::size_t base = 0; base < output_rows.size();
-       base += ws.kMaxOutputRows) {
-    const std::size_t rows =
-        std::min<std::size_t>(ws.kMaxOutputRows, output_rows.size() - base);
+  last_argmax_.clear();
+  bool argmax_done = false;
+  if (output_greedy_argmax_ &&
+      output_rows.size() <= static_cast<std::size_t>(ws.kMaxOutputRows) &&
+      m.head_hi4_ != nullptr && m.head_lo4_ != nullptr &&
+      m.output_.format == DenseFormat::kQ8_0Gguf &&
+      m.output_.q8_qs != nullptr && m.output_.q8_d != nullptr &&
+      m.output_.rows == kNVocab && m.output_.cols == kNEmbd &&
+      ws.head_screen != nullptr && ws.head_stats != nullptr &&
+      ws.head_best != nullptr) {
+    const uint32_t rows = static_cast<uint32_t>(output_rows.size());
     std::vector<int32_t> ids(rows);
-    for (std::size_t i = 0; i < rows; ++i)
-      ids[i] = static_cast<int32_t>(output_rows[base + i]);
-    if (hipMemcpy(ws.token_ids, ids.data(), rows * sizeof(int32_t),
-                  hipMemcpyHostToDevice) != hipSuccess) {
-      if (error)
-        *error = "NemoChonk output row upload failed";
-      return false;
+    for (uint32_t i = 0; i < rows; ++i)
+      ids[i] = static_cast<int32_t>(output_rows[i]);
+    bool ok_argmax =
+        hipMemcpy(ws.token_ids, ids.data(), rows * sizeof(int32_t),
+                  hipMemcpyHostToDevice) == hipSuccess &&
+        CheckKernel(
+            nemo_select_rows(ws.hidden, ws.token_ids, ws.temp, rows, kNEmbd),
+            "select rows", error) &&
+        nemo_head_greedy_argmax(m.head_hi4_, m.head_lo4_, m.output_.q8_qs,
+                                m.output_.q8_d, m.output_.q8_ldq, kNVocab,
+                                kNEmbd, ws.temp, rows, ws.head_screen,
+                                ws.head_stats, ws.head_best) == 0;
+    if (ok_argmax) {
+      std::array<uint64_t, NemoWorkspace::kMaxOutputRows> best{};
+      if (hipMemcpy(best.data(), ws.head_best,
+                    (std::size_t)rows * sizeof(uint64_t),
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        ok_argmax = false;
+      } else {
+        last_argmax_.resize(rows);
+        for (uint32_t i = 0; i < rows; ++i) {
+          if (best[i] == 0) {
+            ok_argmax = false;
+            break;
+          }
+          last_argmax_[i] =
+              static_cast<int32_t>(0xffffffffu - (uint32_t)best[i]);
+        }
+      }
     }
-    if (!CheckKernel(nemo_select_rows(ws.hidden, ws.token_ids, ws.temp,
-                                      (uint32_t)rows, kNEmbd),
-                     "select rows", error))
-      return false;
-    if (!MatmulDense(m.output_, ws.temp, ws.logits, (uint32_t)rows,
-                     "output head", error))
-      return false;
-    if (hipMemcpy(last_logits_.data() + base * kNVocab, ws.logits,
-                  rows * kNVocab * sizeof(float),
-                  hipMemcpyDeviceToHost) != hipSuccess) {
-      if (error)
-        *error = "NemoChonk logits readback failed";
-      return false;
+    if (ok_argmax) {
+      last_logits_.clear();
+      argmax_done = true;
+    } else {
+      last_argmax_.clear();
+    }
+  }
+  if (!argmax_done) {
+    last_logits_.assign((std::size_t)output_rows.size() * kNVocab, 0.0f);
+    if (output_greedy_argmax_)
+      last_argmax_.assign(output_rows.size(), 0);
+    for (std::size_t base = 0; base < output_rows.size();
+         base += ws.kMaxOutputRows) {
+      const std::size_t rows =
+          std::min<std::size_t>(ws.kMaxOutputRows, output_rows.size() - base);
+      std::vector<int32_t> ids(rows);
+      for (std::size_t i = 0; i < rows; ++i)
+        ids[i] = static_cast<int32_t>(output_rows[base + i]);
+      if (hipMemcpy(ws.token_ids, ids.data(), rows * sizeof(int32_t),
+                    hipMemcpyHostToDevice) != hipSuccess) {
+        if (error)
+          *error = "NemoChonk output row upload failed";
+        return false;
+      }
+      if (!CheckKernel(nemo_select_rows(ws.hidden, ws.token_ids, ws.temp,
+                                        (uint32_t)rows, kNEmbd),
+                       "select rows", error))
+        return false;
+      if (!MatmulDense(m.output_, ws.temp, ws.logits, (uint32_t)rows,
+                       "output head", error))
+        return false;
+      if (hipMemcpy(last_logits_.data() + base * kNVocab, ws.logits,
+                    rows * kNVocab * sizeof(float),
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        if (error)
+          *error = "NemoChonk logits readback failed";
+        return false;
+      }
+    }
+    if (output_greedy_argmax_) {
+      for (std::size_t r = 0; r < output_rows.size(); ++r) {
+        const float* row = last_logits_.data() + r * kNVocab;
+        int32_t best_tok = -1;
+        float best_val = -INFINITY;
+        for (uint32_t t = 0; t < kNVocab; ++t) {
+          const float v = row[t];
+          if (!std::isfinite(v))
+            continue;
+          if (best_tok < 0 || v > best_val) {
+            best_val = v;
+            best_tok = static_cast<int32_t>(t);
+          }
+        }
+        last_argmax_[r] = best_tok < 0 ? 0 : best_tok;
+      }
     }
   }
   prof_end(5, t_out);
@@ -1990,6 +2125,38 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
       *error = "NemoChonk MTP logits readback failed";
     return false;
   }
+  return true;
+}
+
+bool NemoSession::MaterializeLogits(std::string* error) {
+  std::lock_guard lock(model_->eval_mutex_);
+  if (last_rows_ == 1 && last_logits_.size() == kNVocab)
+    return true;
+  if (last_hidden_.size() < kNEmbd) {
+    if (error)
+      *error = "NemoChonk has no saved hidden row for logits";
+    return false;
+  }
+  NemoModel& m = *model_;
+  NemoWorkspace& ws = *m.workspace_;
+  const float* src = last_hidden_.data() + (last_hidden_.size() - kNEmbd);
+  if (hipMemcpy(ws.temp, src, (std::size_t)kNEmbd * sizeof(float),
+                hipMemcpyHostToDevice) != hipSuccess) {
+    if (error)
+      *error = "NemoChonk logits hidden upload failed";
+    return false;
+  }
+  if (!MatmulDense(m.output_, ws.temp, ws.logits, 1, "output head", error))
+    return false;
+  last_logits_.assign(kNVocab, 0.0f);
+  if (hipMemcpy(last_logits_.data(), ws.logits,
+                (std::size_t)kNVocab * sizeof(float),
+                hipMemcpyDeviceToHost) != hipSuccess) {
+    if (error)
+      *error = "NemoChonk logits readback failed";
+    return false;
+  }
+  last_rows_ = 1;
   return true;
 }
 

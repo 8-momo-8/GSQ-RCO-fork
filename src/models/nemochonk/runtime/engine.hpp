@@ -173,10 +173,25 @@ public:
                               std::span<const float> embeddings,
                               std::span<const uint8_t> use_embedding,
                               std::string* error);
+  // Greedy decode evaluation: exact argmax rows only (no full logits).
+  bool EvaluateGreedy(const int* tokens, uint32_t n, uint32_t pos0,
+                      std::span<const uint32_t> output_rows,
+                      std::string* error);
   // Speculative verification: evaluates n <= kMaxVerifyTokens tokens, keeps
   // logits for every row and GDP/conv snapshots after token counts 1..n-1.
   bool EvaluateVerify(const int* tokens, uint32_t n, uint32_t pos0,
                       std::string* error);
+  // Greedy speculative verification: computes only the exact argmax token
+  // per row through the lossless bit-plane screen, returning it in argmax.
+  bool EvaluateVerifyGreedy(const int* tokens, uint32_t n, uint32_t pos0,
+                            std::vector<int32_t>* argmax, std::string* error);
+  [[nodiscard]] const std::vector<int32_t>& LastArgmax() const noexcept {
+    return last_argmax_;
+  }
+  [[nodiscard]] bool HasFullLogits() const noexcept {
+    return last_logits_.size() == last_rows_ * kNVocab && last_rows_ != 0;
+  }
+  bool MaterializeLogits(std::string* error);
   // Selects how many of the verified tokens stay committed (1..n), restoring
   // the GDP/conv snapshot when fewer than n and keeping row accepted-1 logits.
   bool CommitVerified(uint32_t accepted, uint32_t pos0, std::string* error);
@@ -246,6 +261,7 @@ private:
   uint32_t position_{0};
   bool use_mtp_{false};
   uint32_t last_rows_{0};
+  bool output_greedy_argmax_{false};
   bool capture_snapshots_{false};
   const float* prepared_half_x_{nullptr};
   uint32_t prepared_half_n_{0};
@@ -265,6 +281,7 @@ private:
   float* gdp_snapshots_{nullptr};  // [slots][GDP layers][state + conv]
   float* mtp_state_{nullptr};
   std::vector<float> last_logits_;
+  std::vector<int32_t> last_argmax_;
   std::vector<float> last_hidden_;
   std::vector<float> mtp_pending_h_;
   std::vector<float> mtp_draft_h_;
@@ -337,6 +354,9 @@ private:
   std::shared_ptr<void> weight_allocation_;  // owns the device allocation
   std::shared_ptr<void> draft_head_allocation_;
   std::shared_ptr<void> gdp_fused_allocation_;
+  std::shared_ptr<void> head_plane_allocation_;
+  const std::uint8_t* head_hi4_{nullptr};
+  const std::uint8_t* head_lo4_{nullptr};
   const std::uint8_t* draft_head_qs_{nullptr};
   const std::uint16_t* draft_head_d_{nullptr};
   std::uint32_t draft_head_rows_{0};

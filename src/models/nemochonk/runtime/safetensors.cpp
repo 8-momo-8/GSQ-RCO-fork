@@ -1137,6 +1137,26 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
       }
     }
   }
+  if (output.format == DenseFormat::kQ8_0Gguf && output.q8_qs != nullptr &&
+      output.q8_d != nullptr && output.rows == kNVocab &&
+      output.cols == kNEmbd && output.cols % 32 == 0) {
+    const std::size_t half_bytes = (std::size_t)output.rows * (output.cols / 2);
+    void* planes = nullptr;
+    if (hipMalloc(&planes, 2 * half_bytes) == hipSuccess && planes != nullptr) {
+      auto* hi = static_cast<std::uint8_t*>(planes);
+      auto* lo = hi + half_bytes;
+      if (nemo_q8_split_head(output.q8_qs, output.q8_ldq, output.rows,
+                             output.cols, hi, lo) == 0 &&
+          hipStreamSynchronize(nullptr) == hipSuccess) {
+        head_plane_allocation_ =
+            std::shared_ptr<void>(planes, [](void* p) { (void)hipFree(p); });
+        head_hi4_ = hi;
+        head_lo4_ = lo;
+      } else {
+        (void)hipFree(planes);
+      }
+    }
+  }
   experts_native_layout_ = !custom_mx4i;
   experts_custom_mx4i_ = custom_mx4i;
   // Fuse each GDP layer's Q,K,V,gate,alpha,beta Q8 matrices into one device
