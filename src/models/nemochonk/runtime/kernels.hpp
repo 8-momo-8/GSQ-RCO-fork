@@ -296,7 +296,8 @@ int nemo_iq_experts_gemm(int type, const uint8_t* w, uint64_t expert_bytes,
                          const int32_t* offsets, const int32_t* sorted_slots,
                          const int32_t* tiles, const uint32_t* n_tiles,
                          uint32_t slots, const uint16_t* x, uint32_t x_div,
-                         uint16_t* y, uint32_t m, uint32_t k, int relu);
+                         uint16_t* y, uint32_t m, uint32_t k, int relu,
+                         uint32_t tile_slots);
 
 int nemo_mxfp4_experts_grouped(
     const uint8_t* packed, const uint8_t* scales, uint64_t packed_expert_bytes,

@@ -1245,6 +1245,9 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       for (uint32_t t0 = 0; t0 < n; t0 += ws.moe_chunk) {
         const uint32_t cn = std::min<uint32_t>(ws.moe_chunk, n - t0);
         const uint32_t slots = cn * kNTopExperts;
+        const uint32_t iq_tile_slots =
+            slots >= (m.experts_custom_mx4i_ ? 24u : 64u) * kNExperts ? 96u
+                                                                      : 64u;
         const bool up_iq =
             !m.experts_native_layout_ && cn > 16 &&
             (l.experts_up_type == 16u || l.experts_up_type == 17u ||
@@ -1304,21 +1307,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                    ? !CheckKernel(nemo_iq_build_tiles(
                                       ws.moe_offsets, ws.moe_active,
                                       ws.moe_active_count, ws.iq_ntiles,
-                                      ws.iq_tiles,
-                                      ([&]() {
-                                    uint32_t ts =
-                                        slots >=
-                                                (m.experts_custom_mx4i_ ? 24u
-                                                                        : 64u) *
-                                                    kNExperts
-                                            ? 96u
-                                            : 64u;
-                                    if (const char* e = std::getenv("NEMO_IQ_SLOTS")) {
-                                      const int v = std::atoi(e);
-                                      if (v == 64 || v == 96 || v == 128) ts = (uint32_t)v;
-                                    }
-                                    return ts;
-                                  })()),
+                                      ws.iq_tiles, iq_tile_slots),
                                   "iq build tiles", error)
                    : false))
             return false;
@@ -1334,7 +1323,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                  l.experts_up_bytes, ws.moe_offsets,
                                  ws.moe_sorted, ws.iq_tiles, ws.iq_ntiles,
                                  slots, ws.latent16, kNTopExperts, ws.moe_up16,
-                                 kExpertFF, kNLatent, 1),
+                                 kExpertFF, kNLatent, 1, iq_tile_slots),
                              "moe iq up", error))
               return false;
           } else if (!CheckKernel(nemo_gguf_experts_wmma(
@@ -1403,28 +1392,14 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
             if (!CheckKernel(nemo_iq_build_tiles(
                                  ws.moe_offsets, ws.moe_active,
                                  ws.moe_active_count, ws.iq_ntiles,
-                                 ws.iq_tiles,
-                                 ([&]() {
-                                    uint32_t ts =
-                                        slots >=
-                                                (m.experts_custom_mx4i_ ? 24u
-                                                                        : 64u) *
-                                                    kNExperts
-                                            ? 96u
-                                            : 64u;
-                                    if (const char* e = std::getenv("NEMO_IQ_SLOTS")) {
-                                      const int v = std::atoi(e);
-                                      if (v == 64 || v == 96 || v == 128) ts = (uint32_t)v;
-                                    }
-                                    return ts;
-                                  })()),
+                                 ws.iq_tiles, iq_tile_slots),
                              "iq build tiles down", error) ||
                 !CheckKernel(nemo_iq_experts_gemm(
                                  l.experts_down_type, l.experts_down,
                                  l.experts_down_bytes, ws.moe_offsets,
                                  ws.moe_sorted, ws.iq_tiles, ws.iq_ntiles,
                                  slots, ws.moe_up16, 1, ws.moe_down16, kNLatent,
-                                 kExpertFF, 0),
+                                 kExpertFF, 0, iq_tile_slots),
                              "moe iq down", error))
               return false;
           } else {

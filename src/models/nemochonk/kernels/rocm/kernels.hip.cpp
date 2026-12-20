@@ -6288,16 +6288,14 @@ extern "C" int nemo_iq_experts_gemm(
     const int32_t* offsets, const int32_t* sorted_slots,
     const int32_t* tiles, const uint32_t* n_tiles, uint32_t slots,
     const uint16_t* x, uint32_t x_div, uint16_t* y, uint32_t m, uint32_t k,
-    int relu) {
+    int relu, uint32_t tile_slots) {
   if (m == 0 || k == 0 || x_div == 0)
     return 0;
   (void)expert_bytes;
-  uint32_t tile_slots = slots >= 64u * 512u ? 96u : 64u;
-  if (const char* env = std::getenv("NEMO_IQ_SLOTS")) {
-    const int v = std::atoi(env);
-    if (v == 64 || v == 96 || v == 128) tile_slots = static_cast<uint32_t>(v);
-  }
-  uint32_t max_tiles = std::min<uint32_t>(slots, 512u + slots / tile_slots);
+  if (tile_slots != 64 && tile_slots != 96 && tile_slots != 128)
+    return 1;
+  uint32_t max_tiles = std::min<uint32_t>(
+      2048u, std::min<uint32_t>(slots, 512u + slots / tile_slots));
   if (max_tiles == 0)
     max_tiles = 1;
   const bool ok = gufo::models::qwen4exp::rocm::NemoRoutedIqGemm(
