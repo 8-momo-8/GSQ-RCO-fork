@@ -76,6 +76,26 @@ constexpr ext::TextRunnerToken kImageToken = 10;
 constexpr ext::TextRunnerToken kImageBreakToken = 12;
 constexpr ext::TextRunnerToken kImageEndToken = 13;
 
+struct NemoCopyBackoff {
+  int skip{0};
+  int penalty{0};
+  [[nodiscard]] bool Copy() {
+    if (skip > 0) {
+      --skip;
+      return false;
+    }
+    return true;
+  }
+  void Observe(int proposed, int accepted) {
+    if (2 * accepted < proposed) {
+      penalty = std::clamp(penalty ? 2 * penalty : 4, 4, 64);
+      skip = penalty;
+    } else {
+      penalty = 0;
+    }
+  }
+};
+
 struct NemoImageEntry {
   std::unique_ptr<vision::PreparedImage> prepared;
   std::size_t first_token{0};
@@ -241,6 +261,7 @@ struct NemoChonkState final : ext::TextRunnerState {
   std::vector<std::int32_t> history;
   bool history_ok{false};
   speculative::PromptLookup<std::int32_t> lookup;
+  NemoCopyBackoff copy_backoff;
 
   NemoChonkState(std::shared_ptr<NemoModel> model_in, NativeSlot* slot_in,
                  std::uint32_t max_context, bool use_mtp)
@@ -268,6 +289,7 @@ struct NemoChonkState final : ext::TextRunnerState {
     history.clear();
     history_ok = false;
     lookup.Clear();
+    copy_backoff = {};
     if (slot != nullptr) {
       slot->position = 0;
       slot->restore_ok = true;
@@ -384,6 +406,17 @@ public:
         max_draft_tokens_(max_draft_tokens),
         identity_(std::move(identity)) {
     state_bytes_ = model_->SessionStateBytes(max_context_, use_mtp_) + 64;
+    static constexpr const char* kLookupBoundaryNames[] = {
+        "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]",
+        "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]",
+        "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "[THINK]", "[/THINK]",
+        "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[SYSTEM_PROMPT]",
+        "[/SYSTEM_PROMPT]", "[IMG]", "[IMG_BREAK]", "[IMG_END]", "[PREFIX]",
+        "[MIDDLE]", "[SUFFIX]", "[TOOL_CONTENT]"};
+    for (const char* name : kLookupBoundaryNames) {
+      if (const auto id = model_->Tokenizer().FindSpecial(name))
+        lookup_boundaries_.push_back(static_cast<TextRunnerToken>(*id));
+    }
   }
 
   [[nodiscard]] ext::TextRunnerDescriptor Descriptor() const override {
@@ -595,6 +628,7 @@ public:
       native.history_ok = false;
       native.history.clear();
       native.lookup.Clear();
+      native.copy_backoff = {};
     }
     if (native.slot != nullptr)
       native.slot->position = position;
@@ -619,6 +653,7 @@ public:
       native.history_ok = true;
       native.lookup.Clear();
       native.lookup.BeginRequest();
+      native.copy_backoff = {};
       return {.consumed_tokens = 0, .decode_ready = true};
     }
     const std::size_t budget = std::max<std::size_t>(max_input_tokens, 1);
@@ -699,6 +734,7 @@ public:
       native.history_ok = true;
       native.lookup.Clear();
       native.lookup.BeginRequest();
+      native.copy_backoff = {};
     }
     return {.consumed_tokens = count, .decode_ready = last};
   }
@@ -819,8 +855,24 @@ public:
       native.lookup.Extend(native.history, sampled);
       const std::size_t minimum =
           sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch;
-      const auto match = native.lookup.Find(native.history, {}, minimum);
-      if (match.length != 0) {
+      const auto is_boundary = [&](std::int32_t token) {
+        return std::find(lookup_boundaries_.begin(), lookup_boundaries_.end(),
+                         static_cast<TextRunnerToken>(token)) !=
+               lookup_boundaries_.end();
+      };
+      const auto match = native.lookup.Find(
+          native.history, {}, minimum, [&](std::size_t start) {
+            if (start >= native.lookup.IndexedTokens())
+              return false;
+            const std::size_t count = std::min<std::size_t>(
+                max_drafts, native.lookup.IndexedTokens() - start);
+            return std::none_of(
+                native.history.begin() + static_cast<std::ptrdiff_t>(start),
+                native.history.begin() +
+                    static_cast<std::ptrdiff_t>(start + count),
+                [&](std::int32_t token) { return is_boundary(token); });
+          });
+      if (match.length != 0 && native.copy_backoff.Copy()) {
         const std::size_t history_size = native.history.size();
         for (std::size_t n = 0; n < max_drafts; ++n) {
           const std::size_t source = match.start + n;
@@ -828,7 +880,8 @@ public:
               source < history_size
                   ? native.history[source]
                   : proposals[source - history_size].token;
-          if (tokenizer.IsStop(static_cast<std::uint32_t>(token)))
+          if (tokenizer.IsStop(static_cast<std::uint32_t>(token)) ||
+              is_boundary(token))
             break;
           NemoMtpProposal proposal;
           proposal.size = 1;
@@ -915,8 +968,11 @@ public:
         native.history.push_back(
             static_cast<std::int32_t>(proposals[i].token));
     }
-    if (copy_used)
+    if (copy_used) {
       native.lookup.Observe(copy_start, copy_proposed, accepted_drafts);
+      native.copy_backoff.Observe(static_cast<int>(copy_proposed),
+                                  static_cast<int>(accepted_drafts));
+    }
     if (mtp_stats) {
       const auto mtp_t3 = std::chrono::steady_clock::now();
       auto ms = [](auto a, auto b) {
@@ -1280,6 +1336,7 @@ private:
   bool use_mtp_;
   std::uint32_t max_draft_tokens_;
   std::string identity_;
+  std::vector<TextRunnerToken> lookup_boundaries_;
   std::size_t state_bytes_{0};
 };
 
