@@ -100,6 +100,76 @@ void AppendJsonArguments(const gufo::json::Value& value,
   }
 }
 
+// Decodes a (possibly truncated) JSON string body, holding back an
+// incomplete trailing escape.
+std::string DecodePartialString(std::string_view body) {
+  std::string out;
+  for (std::size_t i = 0; i < body.size();) {
+    const char c = body[i];
+    if (c != '\\') {
+      out.push_back(c);
+      ++i;
+      continue;
+    }
+    if (i + 1 >= body.size())
+      break;
+    const char e = body[i + 1];
+    if (e == 'u') {
+      if (i + 6 > body.size())
+        break;
+      const auto decode_unit = [](std::string_view quoted,
+                                  std::string* value) {
+        try {
+          const auto parsed = gufo::json::parse(quoted);
+          if (!parsed.is_string())
+            return false;
+          *value = parsed.str();
+          return true;
+        } catch (...) {
+          return false;
+        }
+      };
+      std::string decoded;
+      if (decode_unit("\"" + std::string(body.substr(i, 6)) + "\"",
+                      &decoded)) {
+        out += decoded;
+      } else if (i + 12 <= body.size() &&
+                 decode_unit("\"" + std::string(body.substr(i, 12)) + "\"",
+                             &decoded)) {
+        out += decoded;
+        i += 12;
+        continue;
+      } else {
+        break;
+      }
+      i += 6;
+      continue;
+    }
+    switch (e) {
+      case 'n':
+        out.push_back('\n');
+        break;
+      case 't':
+        out.push_back('\t');
+        break;
+      case 'r':
+        out.push_back('\r');
+        break;
+      case 'b':
+        out.push_back('\b');
+        break;
+      case 'f':
+        out.push_back('\f');
+        break;
+      default:
+        out.push_back(e);
+        break;
+    }
+    i += 2;
+  }
+  return out;
+}
+
 std::optional<std::string> PartialStringArgument(std::string_view text,
                                                  std::size_t start,
                                                  std::string* name) {
@@ -117,8 +187,25 @@ std::optional<std::string> PartialStringArgument(std::string_view text,
     } catch (...) {
     }
   }
-  // Find an unterminated string value after a '"name":' pattern.
-  std::size_t last_colon = text.rfind(':', limit);
+  // Find the last property colon outside strings, then an unterminated
+  // string value after it.
+  std::size_t last_colon = std::string_view::npos;
+  bool in_string = false, escaped = false;
+  for (std::size_t i = start; i < limit; ++i) {
+    const char c = text[i];
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (c == '\\')
+        escaped = true;
+      else if (c == '"')
+        in_string = false;
+    } else if (c == '"') {
+      in_string = true;
+    } else if (c == ':') {
+      last_colon = i;
+    }
+  }
   if (last_colon == std::string_view::npos || last_colon < start)
     return std::nullopt;
   std::size_t quote = text.find('"', last_colon + 1);
@@ -143,7 +230,7 @@ std::optional<std::string> PartialStringArgument(std::string_view text,
   } catch (...) {
     return std::nullopt;
   }
-  return std::string(text.substr(quote + 1, limit - quote - 1));
+  return DecodePartialString(text.substr(quote + 1, limit - quote - 1));
 }
 
 }  // namespace
