@@ -22,7 +22,7 @@
 
 namespace nemochonk::text::dialect {
 
-inline constexpr std::string_view kId = "nemochonk";
+inline constexpr std::string_view kId = "nemochonk_nano";
 
 /// Streamed spellings of the call control tokens.
 inline constexpr std::string_view kCalls = "<[TOOL_CALLS]>";

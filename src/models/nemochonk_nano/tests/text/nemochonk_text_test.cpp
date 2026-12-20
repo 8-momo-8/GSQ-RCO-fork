@@ -390,7 +390,7 @@ void TestDialect() {
 
   // The dialect registers (markers contain '<', the syntax opens with one).
   const auto d = dialect::MakeToolDialect();
-  CHECK(d.id == "nemochonk" && d.syntax && d.syntax->close.empty());
+  CHECK(d.id == "nemochonk_nano" && d.syntax && d.syntax->close.empty());
   bool registered = true;
   try {
     g::RegisterToolDialect(d);
@@ -398,7 +398,7 @@ void TestDialect() {
     std::fprintf(stderr, "  register: %s\n", e.what());
     registered = false;
   }
-  CHECK(registered && g::FindToolDialect("nemochonk") != nullptr);
+  CHECK(registered && g::FindToolDialect("nemochonk_nano") != nullptr);
   CHECK(dialect::StreamSpelling("[TOOL_CALLS]") == dialect::kCalls);
   CHECK(dialect::StreamSpelling("[ARGS]") == dialect::kArgs);
   CHECK(dialect::StreamSpelling("[THINK]") == "[THINK]");

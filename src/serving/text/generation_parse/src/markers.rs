@@ -2,7 +2,7 @@
 //! become one.
 
 use crate::quote::QuoteTracker;
-use crate::text::{NPOS, find_byte};
+use crate::text::{NPOS, find};
 
 pub type Markers = [Vec<u8>];
 
@@ -12,27 +12,25 @@ pub type Markers = [Vec<u8>];
 /// or cut at them (#383). `full` is the whole response so the surrounding
 /// lines are visible.
 pub fn earliest(full: &[u8], markers: &Markers, quotes: &QuoteTracker, from: usize) -> usize {
-    let mut position = from;
-    while position < full.len() {
-        let next = find_byte(full, b'<', position);
-        if next == NPOS {
-            break;
+    let mut best = NPOS;
+    for marker in markers {
+        if marker.is_empty() {
+            continue;
         }
-        // The cheap question first: only a position that carries a marker is
-        // worth asking about quoting, which keeps a line full of '<' linear.
-        for marker in markers {
-            let tag_offset = find_byte(marker, b'<', 0);
-            if tag_offset != NPOS
-                && next - from >= tag_offset
-                && full[next - tag_offset..].starts_with(marker)
-                && !quotes.quoted_at(next)
-            {
-                return next - tag_offset;
+        let mut position = from;
+        while position < full.len() {
+            let found = find(full, marker, position);
+            if found == NPOS || (best != NPOS && found >= best) {
+                break;
             }
+            if !quotes.quoted_at(found) {
+                best = found;
+                break;
+            }
+            position = found + 1;
         }
-        position = next + 1;
     }
-    NPOS
+    best
 }
 
 /// The earliest marker outside quoted prose and outside an unfinished
@@ -64,4 +62,21 @@ pub fn held_prefix(full: &[u8], end: usize, markers: &Markers, quotes: &QuoteTra
 /// `text` is a prefix of some marker (an empty text is a prefix of any).
 pub fn is_prefix(text: &[u8], markers: &Markers) -> bool {
     markers.iter().any(|marker| marker.starts_with(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quote::QuoteTracker;
+
+    #[test]
+    fn finds_markers_without_angle_brackets() {
+        let markers = vec![b"[TOOL_CALLS]".to_vec()];
+        let quotes = QuoteTracker::default();
+        let full = b"[TOOL_CALLS]shell[ARGS]{}";
+        assert_eq!(earliest(full, &markers, &quotes, 0), 0);
+        assert_eq!(earliest(full, &markers, &quotes, 1), NPOS);
+        let full = b"text [TOOL_CALLS]shell";
+        assert_eq!(earliest(full, &markers, &quotes, 0), 5);
+    }
 }
