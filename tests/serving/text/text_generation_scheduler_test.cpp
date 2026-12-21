@@ -4637,19 +4637,19 @@ void TestStopPrefixFlushAndBatchIsolation() {
 // only when the loop re-forms repeatedly. Varied generation is untouched.
 void TestRepeatedGenerationDrift() {
   using Finish = gufo::server::TextGenerationBackend::FinishReason;
-  const auto submit = [](std::vector<std::uint32_t> scripted,
-                         std::size_t limit) {
-    auto control = std::make_shared<FakeControl>();
-    control->incremental_text_is_exact = true;
-    control->max_context = 1'000'000;
-    control->scripted_tokens = std::move(scripted);
-    auto scheduler = MakeScheduler(control, 1);
-    gufo::sampling::SamplingConfig config;
-    return scheduler
-        ->Submit({1}, limit, config, {}, true,
-                 TextGenerationScheduler::RequestMetadata{})
-        .Wait();
-  };
+  const auto submit =
+      [](std::vector<std::uint32_t> scripted, std::size_t limit,
+         gufo::sampling::SamplingConfig config = {}) {
+        auto control = std::make_shared<FakeControl>();
+        control->incremental_text_is_exact = true;
+        control->max_context = 1'000'000;
+        control->scripted_tokens = std::move(scripted);
+        auto scheduler = MakeScheduler(control, 1);
+        return scheduler
+            ->Submit({1}, limit, config, {}, true,
+                     TextGenerationScheduler::RequestMetadata{})
+            .Wait();
+      };
   std::vector<std::uint32_t> drift;
   for (std::uint32_t i = 0; i < 4096; ++i)
     drift.push_back(1000 + i);
@@ -4685,6 +4685,62 @@ void TestRepeatedGenerationDrift() {
     Expect(short_drifted.tokens.size() > 248 &&
                short_drifted.tokens.size() < 520,
            "short answer drift aborts well before the answer grows long");
+  }
+  // Period-1 and period-2 exact loops: 96 repeated tokens are enough even
+  // though their periods are below the old 6-token exact-cycle floor.
+  {
+    std::vector<std::uint32_t> single_token;
+    for (std::uint32_t i = 0; i < 200; ++i)
+      single_token.push_back(4000 + i);
+    for (std::uint32_t i = 0; i < 4096; ++i)
+      single_token.push_back(7000);
+    const auto single_stopped = submit(single_token, single_token.size());
+    Expect(single_stopped.finish_reason == Finish::kStopSequence &&
+               single_stopped.stop_sequence == "(repetition)",
+           "single-token loop stops as repetition: " +
+               single_stopped.stop_sequence);
+    Expect(single_stopped.tokens.size() > 200 &&
+               single_stopped.tokens.size() < 512,
+           "single-token loop aborts once 96 repeats accumulate");
+
+    std::vector<std::uint32_t> alternating;
+    for (std::uint32_t i = 0; i < 200; ++i)
+      alternating.push_back(4500 + i);
+    for (std::uint32_t i = 0; i < 2048; ++i)
+      alternating.push_back(i & 1u ? 7001 : 7000);
+    const auto alternating_stopped =
+        submit(alternating, alternating.size());
+    Expect(alternating_stopped.finish_reason == Finish::kStopSequence &&
+               alternating_stopped.stop_sequence == "(repetition)",
+           "two-token alternating loop stops as repetition: " +
+               alternating_stopped.stop_sequence);
+    Expect(alternating_stopped.tokens.size() > 200 &&
+               alternating_stopped.tokens.size() < 512,
+           "alternating loop aborts once 48 copies accumulate");
+  }
+  // A tight loop inside budgeted reasoning is still guarded; only the
+  // long-range scales defer to the reasoning budget.
+  {
+    std::vector<std::uint32_t> reasoning_loop;
+    for (std::uint32_t i = 0; i < 200; ++i)
+      reasoning_loop.push_back(4000 + i);
+    for (std::uint32_t rep = 0; rep < 10; ++rep)
+      for (std::uint32_t j = 0; j < 48; ++j)
+        reasoning_loop.push_back(
+            20000 + j + (j == (rep * 7) % 48 ? 500000 + rep * 1000 : 0));
+    gufo::sampling::SamplingConfig config;
+    auto budget = std::make_shared<gufo::sampling::ReasoningBudget>();
+    budget->tokens = 100'000;
+    budget->forced = {8};
+    config.reasoning_budget = std::move(budget);
+    const auto reasoning_stopped =
+        submit(reasoning_loop, reasoning_loop.size(), config);
+    Expect(reasoning_stopped.finish_reason == Finish::kStopSequence &&
+               reasoning_stopped.stop_sequence == "(repetition)",
+           "tight loop inside budgeted reasoning stops as repetition: " +
+               reasoning_stopped.stop_sequence);
+    Expect(reasoning_stopped.tokens.size() < reasoning_loop.size(),
+           "reasoning-phase loop aborts before the scripted limit");
   }
   // Long-period drift: a 600-token passage re-emitted with small
   // variations. Its period exceeds both the exact check's range and any

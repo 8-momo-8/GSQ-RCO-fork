@@ -1826,14 +1826,16 @@ struct TextGenerationScheduler::Impl {
                                   "logprobs exceed buffered output limit");
   }
 
-  // Exact repeating-cycle detection on the generated token tail (the same
-  // thresholds as the sampler's reasoning-loop guard): true when the tail
-  // ends with at least max(4, ceil(96/p)) consecutive copies of a p-token
-  // block, for some period p in [6, 128]. The 2-point prefilter keeps the
-  // amortized cost near O(max period) per token.
+  // Exact repeating-cycle detection on the generated token tail: true when
+  // the tail ends with at least max(4, ceil(96/p)) consecutive copies of a
+  // p-token block, for some period p in [1, 128]. Periods 1-5 catch
+  // single-token and short alternating loops ("should should ...",
+  // "PR PR PR ..."); they still need 96 repeated tokens, so ordinary prose
+  // and code are unaffected. The 2-point prefilter keeps the amortized cost
+  // near O(max period) per token.
   bool RepeatedGenerationCycle(
       const std::shared_ptr<ScheduledRequest>& request) const {
-    constexpr std::size_t kMinPeriod = 6;
+    constexpr std::size_t kMinPeriod = 1;
     constexpr std::size_t kMaxPeriod = 128;
     constexpr std::size_t kMinRepeats = 4;
     constexpr std::size_t kMinTotal = 96;
@@ -1918,6 +1920,7 @@ struct TextGenerationScheduler::Impl {
     // origin so a re-formed loop is caught against the original loop
     // material within one short segment.
     std::size_t origin = 0;
+    bool reasoning_protected = false;
     if (!reasoning_close_tokens_.empty()) {
       bool closed = false;
       const std::size_t scan_from =
@@ -1936,14 +1939,15 @@ struct TextGenerationScheduler::Impl {
       }
       // No close token in reach: with a reasoning budget the sampler is
       // still in (or may yet enter) reasoning, and its forcing owns the
-      // rescue. Once generation is clearly past the budget the close token
-      // may have scrolled out of the scan window; treat the rest as the
-      // answer phase so drift detection still applies.
+      // long-range rescue. A tight short-window loop is still guarded
+      // below, so self-reinforcing reasoning loops cannot run unbounded.
+      // Once generation is clearly past the budget the close token may
+      // have scrolled out of the scan window; treat the rest as the
+      // answer phase so every drift scale applies.
       if (!closed && request->drift_segment_start == 0 &&
           request->sampling.reasoning_budget) {
         const auto budget = request->sampling.reasoning_budget->tokens;
-        if (n <= budget + 2048)
-          return 0;
+        reasoning_protected = n <= budget + 2048;
       } else if (!closed) {
         origin = request->drift_segment_start;
       }
@@ -1962,6 +1966,11 @@ struct TextGenerationScheduler::Impl {
       return hash;
     };
     for (std::size_t si = 0; si < std::size(kScales); ++si) {
+      // Inside budgeted reasoning only the tight 64-token scale runs; long
+      // deliberative passages may legitimately revisit earlier material,
+      // while a tight loop must still be stopped.
+      if (reasoning_protected && si != 0)
+        continue;
       const auto scale = kScales[si];
       if (n - test_floor < scale.min_segment ||
           n - test_floor < scale.lag_tokens + scale.test_tokens)
