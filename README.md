@@ -69,6 +69,81 @@ Fast3       ███████████████████           
 Fast2       ██████████████████████████████████████ 18.1%
 ```
 
+### Full exact vs fast4 validation (2026-12-21)
+
+Full campaign: `gufo bench` in-process, the [Strix Halo benchmark suite](https://strix.jreb.nl/) (matched HTTP speed, C2/C4/C8/C16 concurrency, long-context C8, complete-task trials, and KLD v1), HumanEval/GSM8K/MATH-500/MMLU, and real OpenCode tool-use tasks. Fast mode here means `--qwen4-fast` with its default 4 routed experts. NPU prefill was enabled (whole two-bank).
+
+**In-process `gufo bench` (NPU on; pp AR / tg MTP, tok/s):**
+
+| Metric | Exact | Fast4 | Δ |
+|---|---:|---:|---:|
+| pp2048 | 3751 | 4143 | +10.4% |
+| pp4096 | 3843 | 4282 | +11.4% |
+| pp8192 | 4205 | 4733 | +12.6% |
+| pp16384 | 4294 | 4856 | +13.1% |
+| pp32768 | 4183 | 4624 | +10.5% |
+| pp65536 | 4068 | 4491 | +10.4% |
+| AR tg depth 0 | 60.9 | 76.2 | +25.1% |
+| AR tg depth 64K | 57.9 | 71.3 | +23.2% |
+| MTP tg depth 0 | 91.5 | 133.7 | +46.1% |
+| MTP tg depth 4K | 131.7 | 159.1 | +20.8% |
+| MTP tg depth 8K | 123.2 | 121.8 | −1.1% |
+| MTP tg depth 16K | 162.7 | 198.8 | +22.2% |
+| MTP tg depth 32K | 161.9 | 200.7 | +24.0% |
+| MTP tg depth 64K | 201.8 | 279.2 | +38.4% |
+
+**Strix matched HTTP speed (3 fresh launches, MTP, tok/s):**
+
+| Fixture | Exact pp | Fast4 pp | Δ pp | Exact tg | Fast4 tg | Δ tg |
+|---|---:|---:|---:|---:|---:|---:|
+| prose_4k (3669 tok) | 3630 | 4057 | +11.8% | 70.3 | 100.5 | +43.0% |
+| code_4k (5079 tok) | 3710 | 4162 | +12.2% | 157.7 | 194.0 | +23.0% |
+| prose_32k (31269 tok) | 3686 | 4134 | +12.1% | 105.6 | 109.7 | +3.9% |
+| code_32k (43441 tok) | 3845 | 4361 | +13.4% | 92.6 | 99.0 | +7.0% |
+| prose_128k (126126 tok) | 3562 | 4041 | +13.4% | 101.4 | 199.9 | +97.2% |
+| code_128k (175533 tok) | 3462 | 3922 | +13.3% | 91.4 | 195.2 | +113.6% |
+
+**Strix concurrency (C2/C4/C8/C16, MTP; decode / end-to-end tok/s and median TTFT):**
+
+| Clients | Exact tg | Fast4 tg | Exact e2e | Fast4 e2e | Exact TTFT | Fast4 TTFT |
+|---:|---:|---:|---:|---:|---:|---:|
+| C2 | 132.4 | 163.5 | 119.0 | 145.4 | 1.39 s | 1.25 s |
+| C4 | 158.7 | 196.2 | 148.8 | 182.7 | 2.45 s | 2.16 s |
+| C8 | 175.1 | 212.8 | 168.9 | 204.6 | 4.70 s | 4.10 s |
+| C16 | 182.5 | 217.5 | 179.2 | 213.3 | 9.49 s | 8.23 s |
+
+**Strix long-context C8 (8× 32,768-token input, natural EOS stop before 2,048 output, MTP):**
+
+| Mode | Completed | Total out tok | Wall | Median TTFT | Aggregate completion tok/s |
+|---|---:|---:|---:|---:|---:|
+| Exact | 8/8 | 3,136 | 93.6 s | 55.2 s | 33.5 |
+| Fast4 | 8/8 | 3,328 | 82.8 s | 48.9 s | 40.2 (+20%) |
+
+**Intelligence and complete-task suite (greedy, reasoning_effort low for code/math, none for MMLU):**
+
+| Suite | Exact | Fast4 | Exact avg task | Fast4 avg task |
+|---|---:|---:|---:|---:|
+| HumanEval (40) | 38/40 (95.0%) | 34/40 (85.0%) | 1.10 s | 1.34 s |
+| GSM8K (50) | 50/50 (100%) | 50/50 (100%) | 0.90 s | 0.88 s |
+| MATH-500 (40) | 35/40 (87.5%) | 32/40 (80.0%) | 2.91 s | 3.72 s |
+| MMLU (60) | 48/60 (80.0%) | 43/60 (71.7%) | 0.64 s | 0.50 s |
+| Strix coding C1 | 3/8 passed | 4/8 passed | 0.49 s median | 0.43 s median |
+| Strix coding C8 | 5/8 passed, 2.97 s | 4/8 passed, 2.69 s | 71.4 e2e tok/s | 86.2 e2e tok/s |
+
+Real OpenCode v2.6.6 tool-use tasks (`tools`, `edit`, `mcp`): exact passed all three in 6.0 s / 4.0 s / 5.5 s. Fast4 completed the tasks in 6.0 s / 5.0 s / 15.5 s; only `mcp` passed the strict recorder validation on the first pass because the client reset its first-turn connection on `tools` and `edit` (`tools` passed on retry; `edit` left the correct file but hit the same proxy reset).
+
+**Quality vs exact (large matched probes):**
+
+| Probe | Exact | Fast4 |
+|---|---:|---:|
+| Exact-vs-fast4 KL, 18,852 positions (20 windows, top-128 + tail) | 0 (control) | 0.1976 mean, 0.0806 median, 0.7566 p95 |
+| Top-1 agreement on same 18,852 positions | 100% | 81.58% |
+| NLL / PPL on same positions | 1.9419 / 6.97 | 2.0311 / 7.62 |
+| Strix KLD v1, 1,179 canonical positions (symmetric top-20) | 0.2186, top-1 75.06% | 0.5976, top-1 61.07% |
+| Strix decided flips (teacher lp1−lp2 ≥2 nats) | 17/368 (4.62%) | 50/368 (13.59%) |
+
+Fast4 is a clear throughput win across prefill, single-stream decode, long context and concurrency, with a measurable quality cost that is larger on the broad 18.8K-position and Strix KLD probes than on the smaller local NLL probe; use exact mode when quality is critical.
+
 ### Served chat measurements
 
 Short-prompt fast-mode request (37 prompt tokens, 128 generated, temp 1): **104.5 t/s decode**, 43.6% acceptance. Longer fast-mode chat requests measured ~**129 t/s** decode; long uncached prompts (~80k new tokens) prefilled at ~**3931 t/s** over HTTP.
