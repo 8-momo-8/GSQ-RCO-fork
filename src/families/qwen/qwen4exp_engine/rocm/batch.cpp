@@ -148,7 +148,9 @@ void Executor::UseScratch(const Scratch& scratch) const {
   half_src_ = nullptr;
   xn_half_ = false;
   moe_pending_ = false;
-  moe_vec_pending_ = false;
+  // A MoE epilogue deferred to the combine that follows must survive the
+  // scratch reset between MoeBatch and that combine (single-pass Forward
+  // likewise keeps it across the same boundary).
 }
 
 bool Executor::AllocateBatch(std::string* error) const {
@@ -1241,6 +1243,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   wide_rows_ = 0;
   lora_failed_rows_.clear();
   DropReadyQ8();
+  moe_vec_pending_ = false;
   const Config& c = config();
   if (items.empty() || items.size() > kBatchSessions ||
       (wide && items.size() != 1)) {
