@@ -21,7 +21,7 @@ inline constexpr float kMtpSampledGateProbability = 0.95F;
 /// The greedy gate of a request decoding alone (no planned batch, no other
 /// request in the pass): its drafts and verification rows are cheap enough
 /// that proposals down to this probability still pay for themselves.
-inline constexpr float kMtpAloneGateProbability = 0.75F;
+inline constexpr float kMtpAloneGateProbability = 0.65F;
 /// In a jointly planned greedy batch a final proposal below this
 /// probability is not verified: its row costs a C8 cycle more than the
 /// expected accepted token returns.
