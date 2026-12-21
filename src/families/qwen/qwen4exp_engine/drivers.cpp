@@ -196,9 +196,8 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
     std::cerr << "Unsupported " << name << " chat template: " << error << '\n';
     return nullptr;
   }
-  const bool* lowbit =
-      ext::FindOption<bool>(opt.provider_options, "--qwen4-lowbit-dense");
-  const bool lowbit_dense = lowbit != nullptr && *lowbit;
+  const bool* fast = ext::FindOption<bool>(opt.provider_options, "--qwen4-fast");
+  const bool fast_mode = fast != nullptr && *fast;
   auto model = models::qwen4exp::Model::Load(
       opt.model_path,
       {.max_context = kDefaultContext,
@@ -212,7 +211,7 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
                ? opt.dflash_model_path
                : "",
        .speculative_auto = auto_backend,
-       .lowbit_dense = lowbit_dense,
+       .fast_mode = fast_mode,
        .max_draft_tokens = opt.draft_tokens,
        .vision_model_path = opt.vision_model_path,
        .traits = &traits,
@@ -357,9 +356,9 @@ int RunQwen4expBenchmarkImpl(
     return 1;
   }
 
-  const bool* lowbit =
-      ext::FindOption<bool>(options.provider_options, "--qwen4-lowbit-dense");
-  const bool lowbit_dense = lowbit != nullptr && *lowbit;
+  const bool* fast =
+      ext::FindOption<bool>(options.provider_options, "--qwen4-fast");
+  const bool fast_mode = fast != nullptr && *fast;
   std::string error;
   auto model = qfn::Model::Load(
       options.model_path,
@@ -369,7 +368,7 @@ int RunQwen4expBenchmarkImpl(
           .dflash_model_path =
               (dflash || auto_backend) ? options.dflash_model_path : "",
           .speculative_auto = auto_backend,
-          .lowbit_dense = lowbit_dense,
+          .fast_mode = fast_mode,
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
           .rope_scaling = rope_scaling,
           .traits = &traits,

@@ -128,6 +128,7 @@ int main(int argc, char** argv) {
   bool reference = false;
   bool cost_audit = false;
   bool sampled_head = false;
+  bool fast_mode = false;
   std::vector<std::uint32_t> cost_concurrencies;
   std::optional<std::uint32_t> cost_depth;
   std::uint32_t batch = 512;
@@ -146,6 +147,8 @@ int main(int argc, char** argv) {
       mtp_audit = true;
     } else if (arg == "--sampled-head") {
       sampled_head = true;
+    } else if (arg == "--qwen4-fast") {
+      fast_mode = true;
     } else if (arg == "--cost-audit") {
       cost_audit = true;
       const auto value = next();
@@ -358,6 +361,21 @@ int main(int argc, char** argv) {
     }
     weights->config.rope_scaling = scaling;
   }
+  if (fast_mode) {
+    std::uint32_t used = 4;
+    if (const char* forced = std::getenv("GUFO_FAST_EXPERTS")) {
+      const int value = std::atoi(forced);
+      if (value > 0 && static_cast<std::uint32_t>(value) <= weights->config.num_experts)
+        used = static_cast<std::uint32_t>(value);
+    }
+    if (used < weights->config.num_experts_used) {
+      weights->config.num_experts_used = used;
+      if (weights->config.num_experts_ref < used)
+        weights->config.num_experts_ref = used;
+      const std::string value = std::to_string(used);
+      setenv("GUFO_FAST_EXPERTS", value.c_str(), 1);
+    }
+  }
   const auto& c = weights->config;
   if (cost_depth &&
       (c.context_length < 96 || *cost_depth > c.context_length - 96)) {
@@ -389,7 +407,7 @@ int main(int argc, char** argv) {
   }
   auto device = q::rocm::DeviceModel::Upload(
       *weights, *reader, mtp_weights ? &*mtp_weights : nullptr,
-      mtp_reader.get(), &error);
+      mtp_reader.get(), &error, nullptr, fast_mode);
   if (!device) {
     std::fprintf(stderr, "upload failed: %s\n", error.c_str());
     return 1;

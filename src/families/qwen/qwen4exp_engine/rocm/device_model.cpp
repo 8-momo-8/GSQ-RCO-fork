@@ -105,7 +105,7 @@ struct Uploader {
   /// This rank's share of a TP split; null or one rank loads every weight.
   const distributed::TpPartition* partition{nullptr};
   const Config* config{nullptr};
-  bool lowbit_dense{false};
+  bool fast_mode{false};
   std::vector<Q4Job> q4_jobs;
   std::vector<Q4ReplaceJob> q4_replace_jobs;
 
@@ -242,7 +242,7 @@ struct Uploader {
   /// Queue a narrow-decode Q4_K requantization of a Q8_0 dense tensor.
   void AddQ4Native(const TensorRef& t, DeviceTensor& d) {
     const std::string_view name(t.name);
-    if (!lowbit_dense || t.experts != 1 || d.type != core::GgmlType::kQ8_0 ||
+    if (!fast_mode || t.experts != 1 || d.type != core::GgmlType::kQ8_0 ||
         d.cols % 256 != 0 || d.rows == 0 || d.data == nullptr ||
         name.find("ffn_gate_shexp") != std::string_view::npos ||
         name.find("ffn_up_shexp") != std::string_view::npos) {
@@ -342,7 +342,7 @@ struct Uploader {
     if (t.type == core::GgmlType::kIQ1_M && t.experts > 1)
       return CopyAsQ8_0(t);
     const std::string_view tensor_name(t.name);
-    if (lowbit_dense && t.experts > 1 && t.cols % 256 == 0 &&
+    if (fast_mode && t.experts > 1 && t.cols % 256 == 0 &&
         (t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ6_K) &&
         (tensor_name.find("ffn_gate_exps") != std::string_view::npos ||
          tensor_name.find("ffn_up_exps") != std::string_view::npos))
@@ -1032,7 +1032,7 @@ struct Uploader {
       d.cols = static_cast<std::uint32_t>(cols);
       d.rows = static_cast<std::uint32_t>(rows);
       max_q8_cols = std::max<std::size_t>(max_q8_cols, d.cols);
-      if (lowbit_dense && cols % 256 == 0) {
+      if (fast_mode && cols % 256 == 0) {
         const std::size_t q4_size =
             static_cast<std::size_t>(rows) * (cols / 256) * 144;
         void* q4 = nullptr;
@@ -1984,7 +1984,7 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const MtpWeights* mtp, qx::WeightSource& source,
     std::string* error_msg, bool q8_token_embd,
-    const distributed::TpPartition* partition, bool lowbit_dense) {
+    const distributed::TpPartition* partition, bool fast_mode) {
   const auto trunk = source.Regions(false);
   std::vector<core::GgufMappedRegion> shards(trunk.begin(), trunk.end());
   const auto shard_count = static_cast<std::uint32_t>(shards.size());
@@ -1993,14 +1993,14 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     shards.insert(shards.end(), extra.begin(), extra.end());
   }
   return UploadShards(w, mtp, std::move(shards), shard_count, &source,
-                      error_msg, q8_token_embd, partition, lowbit_dense);
+                      error_msg, q8_token_embd, partition, fast_mode);
 }
 
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
     std::string* error_msg, const distributed::TpPartition* partition,
-    bool lowbit_dense) {
+    bool fast_mode) {
   const auto regions = reader.GetMappedRegions();
   std::vector<core::GgufMappedRegion> shards(regions.begin(), regions.end());
   const auto shard_count = static_cast<std::uint32_t>(shards.size());
@@ -2015,7 +2015,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   }
   return UploadShards(w, mtp, std::move(shards), shard_count, nullptr,
                       error_msg, /*q8_token_embd=*/false, partition,
-                      lowbit_dense);
+                      fast_mode);
 }
 
 int DeviceModel::NpuProgramFor(std::uint32_t rows,
@@ -2036,7 +2036,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     const ModelWeights& w, const MtpWeights* mtp,
     std::vector<core::GgufMappedRegion> shards, std::uint32_t shard_count,
     qx::WeightSource* source, std::string* error_msg, bool q8_token_embd,
-    const distributed::TpPartition* partition, bool lowbit_dense) {
+    const distributed::TpPartition* partition, bool fast_mode) {
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
 #ifdef GUFO_NPU
@@ -2141,7 +2141,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     measure.q8_token_embd = q8_token_embd;
     measure.partition = split ? partition : nullptr;
     measure.config = &m->config_;
-    measure.lowbit_dense = lowbit_dense;
+    measure.fast_mode = fast_mode;
     (void)measure.Model(w, mtp, shard_count, m->trunk_heads_);
     if (source != nullptr)
       source->UploadDone(true);
@@ -2160,7 +2160,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   up.q8_token_embd = q8_token_embd;
   up.partition = split ? partition : nullptr;
   up.config = &m->config_;
-  up.lowbit_dense = lowbit_dense;
+  up.fast_mode = fast_mode;
   Uploaded uploaded = up.Model(w, mtp, shard_count, m->trunk_heads_);
   // The source hears of the walk's end only once its queued region reads
   // have landed, so it may free what they read into.

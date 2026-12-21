@@ -1689,6 +1689,8 @@ DeviceTensor Executor::DraftTable(const Session& session) const noexcept {
   // Other rows than the source's: never its 12.25-bit copy.
   table.c12 = nullptr;
   table.c12_side = nullptr;
+  table.native = nullptr;
+  table.native_type = core::GgmlType::kF32;
   return table;
 }
 
@@ -1709,6 +1711,8 @@ bool Executor::DraftTableLogits(const Session& session, const float* x,
         rows.rows = count;
         rows.c12 = nullptr;
         rows.c12_side = nullptr;
+        rows.native = nullptr;
+        rows.native_type = core::GgmlType::kF32;
         if (!Dense(rows, x, out, 1, error_msg))
           return false;
         out += count;

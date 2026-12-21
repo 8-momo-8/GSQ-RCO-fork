@@ -259,6 +259,25 @@ std::shared_ptr<Model> Model::Load(
   if (!m->source_->BindTrunk(m->weights_.get(), error_msg)) {
     return nullptr;
   }
+  if (options.fast_mode) {
+    if (std::getenv("GUFO_MTP_ALONE_GATE") == nullptr)
+      setenv("GUFO_MTP_ALONE_GATE", "0.50", 1);
+    if (std::getenv("GUFO_MTP_SAMPLED_GATE") == nullptr)
+      setenv("GUFO_MTP_SAMPLED_GATE", "0.50", 1);
+    std::uint32_t used = 4;
+    if (const char* forced = std::getenv("GUFO_FAST_EXPERTS")) {
+      const int value = std::atoi(forced);
+      if (value > 0 && static_cast<std::uint32_t>(value) <= m->weights_->config.num_experts)
+        used = static_cast<std::uint32_t>(value);
+    }
+    if (used < m->weights_->config.num_experts_used) {
+      m->weights_->config.num_experts_used = used;
+      if (m->weights_->config.num_experts_ref < used)
+        m->weights_->config.num_experts_ref = used;
+      const std::string value = std::to_string(used);
+      setenv("GUFO_FAST_EXPERTS", value.c_str(), 1);
+    }
+  }
   if (!options.traits->AcceptsConfig(m->weights_->config, error_msg) ||
       !options.traits->AcceptsWeights(*m->weights_, nullptr, error_msg)) {
     return nullptr;
@@ -322,7 +341,7 @@ std::shared_ptr<Model> Model::Load(
   }
   m->device_ = rocm::DeviceModel::Upload(
       *m->weights_, m->mtp_weights_.get(), *m->source_, error_msg, dflash,
-      partition ? &*partition : nullptr, options.lowbit_dense);
+      partition ? &*partition : nullptr, options.fast_mode);
   if (!m->device_) {
     return nullptr;
   }
@@ -1603,7 +1622,7 @@ bool Session::GateStops(const PendingDecode& pending) {
   if (!pending.gated)
     return false;
   return pending.sampled
-             ? pending.proposals.back().probability < kMtpSampledGateProbability
+             ? pending.proposals.back().probability < MtpSampledGate()
              : pending.draft_confidence < pending.gate;
 }
 
@@ -2389,7 +2408,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->gated = true;
   pending->alone = !sampled && !batch_drafts && occupancy <= 1;
   pending->gate =
-      pending->alone ? kMtpAloneGateProbability : kMtpGateProbability;
+      pending->alone ? MtpAloneGate() : kMtpGateProbability;
   pending->base = base;
   pending->grammar_cap = cap;
   pending->speculative = true;

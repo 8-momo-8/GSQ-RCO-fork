@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 
 #include "src/families/qwen/qwen4exp_engine/mtp_costs.hpp"
@@ -18,10 +19,32 @@ inline constexpr std::uint32_t kMaxMtpDraftTokens = 7;
 /// one.
 inline constexpr float kMtpGateProbability = 0.85F;
 inline constexpr float kMtpSampledGateProbability = 0.95F;
+
+/// Sampled proposal gate as a runtime choice (fast-mode tuning); defaults to
+/// kMtpSampledGateProbability.
+inline float MtpSampledGate() noexcept {
+  static const float gate = [] {
+    const char* value = std::getenv("GUFO_MTP_SAMPLED_GATE");
+    return value != nullptr ? static_cast<float>(std::atof(value))
+                            : kMtpSampledGateProbability;
+  }();
+  return gate;
+}
 /// The greedy gate of a request decoding alone (no planned batch, no other
 /// request in the pass): its drafts and verification rows are cheap enough
 /// that proposals down to this probability still pay for themselves.
 inline constexpr float kMtpAloneGateProbability = 0.65F;
+
+/// Greedy-alone gate as a runtime choice for fast-mode tuning experiments;
+/// defaults to kMtpAloneGateProbability.
+inline float MtpAloneGate() noexcept {
+  static const float gate = [] {
+    const char* value = std::getenv("GUFO_MTP_ALONE_GATE");
+    return value != nullptr ? static_cast<float>(std::atof(value))
+                            : kMtpAloneGateProbability;
+  }();
+  return gate;
+}
 /// In a jointly planned greedy batch a final proposal below this
 /// probability is not verified: its row costs a C8 cycle more than the
 /// expected accepted token returns.

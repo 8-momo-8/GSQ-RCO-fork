@@ -1732,8 +1732,8 @@ int prepare_q8_decode() {
 // weight row once and keeps the routed-expert Q4MoeFragment dot, its
 // accumulation (Accumulate) and the 32-lane reduction per input, so a row's
 // logits do not depend on the batch width.
-template<int rows_per_warp, int ncols_dst>
-__launch_bounds__(64, 1) static __global__
+template<int waves, int rows_per_warp, int ncols_dst>
+__launch_bounds__(waves * 32, 1) static __global__
     void mul_mat_vec_q4k_dense_rows(const void* __restrict__ weights,
                                     const block_q8_1* __restrict__ input,
                                     float* __restrict__ output,
@@ -1745,7 +1745,7 @@ __launch_bounds__(64, 1) static __global__
   constexpr int blocks_per_iter = vdr * 32 / qi;
   const int wave = threadIdx.x / 32;
   const int lane = threadIdx.x % 32;
-  const int row0 = (blockIdx.x * 2 + wave) * rows_per_warp;
+  const int row0 = (blockIdx.x * waves + wave) * rows_per_warp;
   const int blocks_per_row = ncols_x / QK_K;
   const int kqs = vdr * (lane % (qi / vdr));
   float sum[rows_per_warp][ncols_dst] = {};
@@ -1786,7 +1786,7 @@ __launch_bounds__(64, 1) static __global__
 static int Q4DenseRows() {
   static const int value = [] {
     const char* env = std::getenv("GUFO_Q4_ROWS");
-    return env != nullptr ? std::atoi(env) : 4;
+    return env != nullptr ? std::atoi(env) : 2;
   }();
   return value;
 }
@@ -1823,14 +1823,15 @@ __launch_bounds__(32, 1) static __global__
   }
 }
 
-template<int tokens, int rows_per_warp>
+template<int tokens, int rows_per_warp, int waves = 4>
 static void launch_q4k_rows(const void* weights, const block_q8_1* input,
                             float* output, int k, int rows,
                             int input_stride, hipStream_t stream) {
-  const int groups = (rows + 2 * rows_per_warp - 1) / (2 * rows_per_warp);
-  mul_mat_vec_q4k_dense_rows<rows_per_warp, tokens>
-      <<<groups, 64, 0, stream>>>(weights, input, output, k, rows,
-                                  input_stride);
+  const int groups = (rows + waves * rows_per_warp - 1) /
+                     (waves * rows_per_warp);
+  mul_mat_vec_q4k_dense_rows<waves, rows_per_warp, tokens>
+      <<<groups, waves * 32, 0, stream>>>(weights, input, output, k, rows,
+                                          input_stride);
 }
 
 template<int tokens>

@@ -166,7 +166,7 @@
       "help": "MTP draft model path for speculative decoding"
     },
     {
-      "name": "--qwen4-lowbit-dense",
+      "name": "--qwen4-fast",
       "type": "boolean",
       "commands": [
         "serve",
@@ -177,7 +177,7 @@
       "providers": [
         "qwen4-35b-a3b-q4"
       ],
-      "help": "Requantize Q8_0 dense weights to Q4_K for decode (faster, slight quality loss)"
+      "help": "Fast mode: Q4_K dense/head and expert gate/up, fewer routed experts (default 4; GUFO_FAST_EXPERTS overrides), faster with measurable quality loss"
     }
   ],
   "targets": {

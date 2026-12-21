@@ -1154,9 +1154,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           " MTP decoding requires --mtp-model or a GGUF with its MTP block";
     return nullptr;
   }
-  const bool* lowbit =
-      FindOption<bool>(options.provider_options, "--qwen4-lowbit-dense");
-  const bool lowbit_dense = lowbit != nullptr && *lowbit;
+  const bool* fast = FindOption<bool>(options.provider_options, "--qwen4-fast");
+  const bool fast_mode = fast != nullptr && *fast;
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
@@ -1166,7 +1165,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .dflash_model_path =
               use_dflash ? options.speculative.draft_model_path : std::string{},
           .speculative_auto = use_auto,
-          .lowbit_dense = lowbit_dense,
+          .fast_mode = fast_mode,
           .vision_model_path = options.vision_model_path,
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),

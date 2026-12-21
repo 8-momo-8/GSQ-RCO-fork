@@ -193,7 +193,13 @@ struct Config {
            indexer_top_k == trunk.indexer_top_k &&
            compress_ratio == trunk.compress_ratio &&
            num_experts == trunk.num_experts &&
-           num_experts_used == trunk.num_experts_used &&
+           (num_experts_used == trunk.num_experts_used ||
+            [&] {
+              const char* forced = std::getenv("GUFO_FAST_EXPERTS");
+              return forced != nullptr &&
+                     static_cast<std::uint32_t>(std::atoi(forced)) ==
+                         trunk.num_experts_used;
+            }()) &&
            num_experts_ref == trunk.num_experts_ref &&
            expert_ff == trunk.expert_ff &&
            shared_expert_ff == trunk.shared_expert_ff;
@@ -210,11 +216,13 @@ struct Config {
     // instantiations. The override is honoured only when the env value
     // reproduces this config's num_experts_used exactly.
     bool used_override = false;
-    if (const char* forced = std::getenv("GUFO_EXPERTS_USED")) {
-      const int used = std::atoi(forced);
-      used_override = used > 0 &&
-                      static_cast<std::uint32_t>(used) == num_experts_used &&
-                      num_experts_used <= num_experts;
+    for (const char* name : {"GUFO_EXPERTS_USED", "GUFO_FAST_EXPERTS"}) {
+      if (const char* forced = std::getenv(name)) {
+        const int used = std::atoi(forced);
+        if (used > 0 && static_cast<std::uint32_t>(used) == num_experts_used &&
+            num_experts_used <= num_experts)
+          used_override = true;
+      }
     }
     for (const Geometry& g : kKnownGeometries) {
       if (num_layers == g.layers && hidden_size == g.hidden &&
