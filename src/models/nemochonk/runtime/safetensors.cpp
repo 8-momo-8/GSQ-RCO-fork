@@ -1246,7 +1246,7 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
     }
   }
   std::string vision_error;
-  vision_ = vision::VisionEncoder::Load(source, &vision_error);
+  vision_ = native_vision::VisionEncoder::Load(source, &vision_error);
   if (!vision_)
     return set_error("failed to load NemoChonk vision weights: " +
                      vision_error);

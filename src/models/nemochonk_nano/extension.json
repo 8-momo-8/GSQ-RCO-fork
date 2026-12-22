@@ -7,7 +7,8 @@
   "registration_target": "gufo_nemochonk_nano",
   "depends": [],
   "platforms": [
-    "linux"
+    "linux",
+    "windows"
   ],
   "providers": [
     {
@@ -36,7 +37,7 @@
       "id": "nemochonk-nano-95b-a7b-q4",
       "provider": "nemochonk-nano",
       "license": "other",
-      "description": "NemoChonk Nano 95B-A7B Preview, Unsloth UD-Q4_K_XL GGUF with its MTP layer",
+      "description": "NemoChonk Nano 95B-A7B Preview, Unsloth UD-Q4_K_XL GGUF with its MTP layer and vision projector",
       "components": [
         {
           "role": "weights",
@@ -62,6 +63,18 @@
           "include": [
             "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
           ]
+        },
+        {
+          "role": "mmproj",
+          "option": "--mmproj",
+          "install": "default",
+          "source": {
+            "hf": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+            "revision": "25d0e9572ce7fec24a70273d1b1e745f5f052290"
+          },
+          "include": [
+            "mmproj-BF16.gguf"
+          ]
         }
       ]
     }
@@ -79,6 +92,32 @@
         "nemochonk-nano"
       ],
       "help": "NemoChonk MTP layer GGUF for speculative decoding"
+    },
+    {
+      "name": "--stream-experts",
+      "type": "boolean",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "nemochonk-nano"
+      ],
+      "help": "Keep dense weights resident and stream routed experts from the SSD through a bounded cache; automatic when the model does not fit memory"
+    },
+    {
+      "name": "--expert-cache-bytes",
+      "type": "integer",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "nemochonk-nano"
+      ],
+      "help": "Streamed expert cache bytes; implies --stream-experts (default: what the sessions leave)"
     }
   ],
   "targets": {
@@ -136,6 +175,13 @@
       ],
       "role": "test"
     },
+    "nemochonk_nano_vision_check": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
     "nemochonk_nano_gemv_bench": {
       "requires": [
         "hip",
@@ -144,6 +190,13 @@
       "role": "test"
     },
     "nemochonk_nano_prefill_bench": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_nano_stream_kernels_test": {
       "requires": [
         "hip",
         "testing"
@@ -167,7 +220,7 @@
   "vendored_paths": [],
   "docs": {
     "title": "NemoChonk Nano 95B-A7B",
-    "inputs": "Sharded UD-Q4_K_XL GGUF + MTP Q8_0 sidecar; text",
+    "inputs": "Sharded UD-Q4_K_XL GGUF + MTP Q8_0 sidecar + BF16 mmproj; text/images",
     "guide": "docs/models/nemochonk-nano.md"
   },
   "tests": [

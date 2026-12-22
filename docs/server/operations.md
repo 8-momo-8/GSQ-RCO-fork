@@ -11,6 +11,17 @@ metrics and status routes.
 | `GET /health` (also `/`, `/v1/health`, `/healthz`) | 200 while the process is alive |
 | `GET /ready` (also `/v1/ready`, `/readyz`) | 200 once the model can serve, with `status` and the model |
 
+Servers that run jobs, `gufo serve video` and the [media servers](media.md#media-jobs), add the
+number of queued and running jobs to both answers:
+
+```json
+{"status": "ready", "model": "minimax-h3", "jobs_queued": 0, "jobs_running": 1}
+```
+
+A job keeps running after its `POST` has answered, so no request is open
+while it works. A proxy that stops idle servers should keep one whose counts
+aren't zero.
+
 Neither does GPU work, and `/health` answers even when every connection is
 busy. While `gufo serve llm` loads, every route answers 503 with
 `Retry-After: 1` and the load stage:
@@ -42,7 +53,10 @@ A GPU that hangs fails nothing, so the server keeps answering `/health` while
 generation has stopped. `--stall-timeout-ms MS` treats a scheduler that makes
 no progress for `MS` milliseconds as a lost device. It's off by default; the
 value must be at least 60000, because deep cache work can pause progress for
-tens of seconds.
+tens of seconds. A long prompt counts as progress while the model works
+through it, except with [Loom packages](../models/loom.md) and
+[DeepSeek V4.1 Flash on two machines](../two-machines/README.md). For those,
+set `MS` above the time your longest prompt takes.
 
 ## Request limits
 
@@ -98,6 +112,7 @@ setup](../../examples/gpustack/README.md) for dashboards.
 | `GET /slots` | Each session: the running request's prompt, cached and processed tokens, generated tokens, timings and draft acceptance |
 | `GET /props` | The model, build, session count, context and default sampling, in llama-server's shape |
 | `POST /apply-template` | The prompt a Chat Completions body renders to |
+| `GET /cache`, `GET /cache/events` | With `--cache-events`, the retained checkpoints and their changes ([experimental](../cache.md#watching-the-cache)) |
 
 A long request whose draft acceptance in `/slots` stays far above the model's
 usual rate is often repeating itself.

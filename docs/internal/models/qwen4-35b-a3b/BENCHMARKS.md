@@ -66,7 +66,9 @@ output.
 ## UD-Q8_K_XL
 
 Gufo AR rows as of December 18, 2026, measured the same way as UD-Q4_K_XL
-above; llama.cpp is `llama-bench -fa 1` at `59b71652` on the same file. The
+above, except depths 65,536–1,000,000, measured December 20 with the build of
+[#2250](https://github.com/gufo-org/gufo/pull/2250) (`6d0a01ad`, deep prompt-row
+selection); llama.cpp is `llama-bench -fa 1` at `59b71652` on the same file. The
 MTP table below is from December 6 (`gufo bench`, the model file's own head).
 
 <!-- bench:single-ar-q8 -->
@@ -78,11 +80,11 @@ MTP table below is from December 6 (`gufo bench`, the model file's own head).
 | 12,288 | 2,994.55 | TODO | TODO | 45.06 | TODO | TODO |
 | 16,384 | 3,039.78 | TODO | TODO | 45.26 | TODO | TODO |
 | 32,768 | 3,054.24 | 705 | +333.2% | 44.96 | 24.3 | +85.0% |
-| 65,536 | 2,798.46 | TODO | TODO | 44.96 | TODO | TODO |
-| 131,072 | 2,745.85 | TODO | TODO | 44.36 | TODO | TODO |
-| 262,144 | 2,438.07 | TODO | TODO | 43.57 | TODO | TODO |
-| 524,288 | 1,961.13 | TODO | TODO | 42.13 | TODO | TODO |
-| 1,000,000 | 1,425.79 | TODO | TODO | 39.68 | TODO | TODO |
+| 65,536 | 2,801.76 | TODO | TODO | 44.96 | TODO | TODO |
+| 131,072 | 2,678.24 | TODO | TODO | 44.48 | TODO | TODO |
+| 262,144 | 2,392.55 | TODO | TODO | 43.12 | TODO | TODO |
+| 524,288 | 2,193.05 | TODO | TODO | 42.13 | TODO | TODO |
+| 1,000,000 | 1,729.15 | TODO | TODO | 39.63 | TODO | TODO |
 <!-- /bench -->
 
 Gufo with the built-in MTP head:
@@ -573,3 +575,23 @@ The runs used built-in MTP and the gufo-org Q4_K_M DFlash2 drafter on UD-Q4_K_XL
 | AntiSlop whole | 208.4 (−0.1%) | 598.3 (+1.7%) | 1180.9 (+2.5%) | 17.93 (+0.62) | 9.74 (−0.02) | 82/90 (91.1%) | 7.09 (+0.11) | 100/102 (98.0%) |
 
 Paired in each leg, whole minus stripped Elia was +3.3% and +3.1% of prefill at 4,096 tokens, +0.84 and +0.87 ms/token in AR, +0.23 in MTP in both legs and +0.23 and +0.17 in DFlash2. For AntiSlop it was +2.1% and +1.7%, +0.38 and +0.49, −0.10 and −0.03, and +0.05 and +0.09. Each selection returned the same choices, top-5 logprobs included, in both legs and all three modes. AntiSlop kept stock's greedy tokens on this prompt and changed the top-5 logprobs.
+
+## Deep prompt-row selection, December 20, 2026
+
+`gufo bench -m UD-Q8_K_XL -p 2048 -n 32 -d <depth> -r 1` (tg8 at 128K and
+256K), release builds of main `c36468e50` and the candidate, mixer (Strix Halo
+128 GB), one model process, candidate then main in the same session. Greedy
+output hashes are identical to main at 256K, 512K and 1M (128K was compared
+at different generation lengths).
+
+| Depth | main pp2048 | deep selection pp2048 | Change | main tg32 | deep tg32 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128K | 2,975 | 2,994 | +0.6% | 43.43 | 43.39 |
+| 256K | 2,700 | 2,749 | +1.8% | n/a | n/a |
+| 512K | 2,210 | 2,496 | +12.9% | 41.60 | 41.12 |
+| 1M (1,044,480) | 1,557 | 2,061 | +32.4% | 38.94 | 38.81 |
+
+Decode is unchanged by this path (it only runs for prompt passes wider than
+eight rows). Single runs; the 512K and 1M gains are well above the run-to-run
+spread seen on main (128K 2,975–3,100).
+

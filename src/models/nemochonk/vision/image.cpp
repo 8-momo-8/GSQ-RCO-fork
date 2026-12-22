@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace gufo::models::nemochonk::vision {
+namespace gufo::models::nemochonk::native_vision {
 namespace {
 
 constexpr double kMean[3] = {0.48145466, 0.4578275, 0.40821073};
@@ -129,4 +129,4 @@ PreparedImage DecodeAndPrepareImage(std::span<const std::uint8_t> bytes) {
   return result;
 }
 
-}  // namespace gufo::models::nemochonk::vision
+}  // namespace gufo::models::nemochonk::native_vision

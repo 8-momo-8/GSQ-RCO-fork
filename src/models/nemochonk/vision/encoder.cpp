@@ -14,7 +14,7 @@
 
 #include "src/models/nemochonk/runtime/kernels.hpp"
 
-namespace gufo::models::nemochonk::vision {
+namespace gufo::models::nemochonk::native_vision {
 namespace {
 
 constexpr std::uint32_t kVisionHidden = 2048;
@@ -479,4 +479,4 @@ bool VisionEncoder::Encode(const PreparedImage& image, std::vector<float>* rows,
   return true;
 }
 
-}  // namespace gufo::models::nemochonk::vision
+}  // namespace gufo::models::nemochonk::native_vision

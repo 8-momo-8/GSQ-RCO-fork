@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
     std::cerr << "index failed: " << error << "\n";
     return 1;
   }
-  auto encoder = vision::VisionEncoder::Load(source, &error);
+  auto encoder = native_vision::VisionEncoder::Load(source, &error);
   if (!encoder) {
     std::cerr << "vision load failed: " << error << "\n";
     return 1;
@@ -31,7 +31,7 @@ int main(int argc, char** argv) {
   std::ifstream input(argv[2], std::ios::binary);
   std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)),
                                   std::istreambuf_iterator<char>());
-  auto prepared = vision::DecodeAndPrepareImage(bytes);
+  auto prepared = native_vision::DecodeAndPrepareImage(bytes);
   std::cout << "prepared " << prepared.width << "x" << prepared.height
             << " grid=" << prepared.grid_w << "x" << prepared.grid_h
             << " tok=" << prepared.tok_w << "x" << prepared.tok_h

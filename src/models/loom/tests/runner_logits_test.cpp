@@ -1263,6 +1263,8 @@ void TestEnvironmentDeviceAndPreset() {
   gufo::platform::UnsetEnv("GUFO_LOOM_PRESET");
   fake::reset();
   std::filesystem::remove_all(dir);
+}
+
 // Copy drafts: a response repeating its prompt verifies copied proposals in
 // place of the drafter's, and the text is the model's own.
 void TestCopyDrafts() {

@@ -152,7 +152,7 @@ struct NemoOptions {
 class DenseNpu;
 class NemoModel;
 class NemoWorkspace;
-namespace vision {
+namespace native_vision {
 class VisionEncoder;
 }
 
@@ -327,7 +327,7 @@ public:
            (kNGdpStateFloats + kNConvStateFloats) * kGdpSnapshotSlots *
            sizeof(float);
   }
-  [[nodiscard]] const vision::VisionEncoder* Vision() const noexcept {
+  [[nodiscard]] const native_vision::VisionEncoder* Vision() const noexcept {
     return vision_.get();
   }
   [[nodiscard]] std::size_t SessionStateBytes(uint32_t max_context,
@@ -361,7 +361,7 @@ private:
   const std::uint16_t* draft_head_d_{nullptr};
   std::uint32_t draft_head_rows_{0};
   std::size_t weight_bytes_{0};
-  std::unique_ptr<vision::VisionEncoder> vision_;
+  std::unique_ptr<native_vision::VisionEncoder> vision_;
   std::unique_ptr<text::Tokenizer> tokenizer_;
   std::unique_ptr<NemoWorkspace> workspace_;
   std::unique_ptr<DenseNpu> npu_;

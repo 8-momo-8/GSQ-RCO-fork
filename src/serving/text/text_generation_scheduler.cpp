@@ -1583,7 +1583,8 @@ struct TextGenerationScheduler::Impl {
           };
         request->runner_request = runner_pool->Acquire(
             std::move(request->prompt), request->sampling,
-            [weak_request, stop_token] {
+            [this, weak_request, stop_token] {
+              progress.fetch_add(1, std::memory_order_relaxed);
               const auto request = weak_request.lock();
               return stop_token.stop_requested() || request == nullptr ||
                      CancellationRequested(request) ||
@@ -3093,11 +3094,11 @@ struct TextGenerationScheduler::Impl {
   // Prompt tokens prefilled since startup; prompts age by others' share.
   std::size_t prefilled_tokens{0};
   std::atomic<std::uint64_t> next_request_id{1};
-  // Written by the scheduler thread and read by the stall monitor. `progress`
-  // advances when a request is admitted, a work unit starts, a pending
-  // capture completes or an idle wait returns; `loop_working` is false only
-  // inside that idle wait. A loop that only polls a capture which never
-  // completes makes no progress.
+  // Read by the stall monitor. `progress` advances when a request is
+  // admitted, a work unit starts, a runner polls a request's cancellation
+  // check, a pending capture completes or an idle wait returns;
+  // `loop_working` is false only inside that idle wait. A loop that only
+  // polls a capture which never completes makes no progress.
   std::atomic<std::uint64_t> progress{0};
   std::atomic<bool> loop_working{false};
   // Shared session state events (#715), for /metrics.

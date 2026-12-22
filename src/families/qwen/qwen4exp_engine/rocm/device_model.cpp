@@ -53,7 +53,6 @@ struct Conversion {
 /// The trunk and the optional MTP block as one traversal's output.
 struct Uploaded {
   DeviceTensor token_embd;
-  DeviceTensor q8_token_embd;
   DeviceTensor output;
   DeviceTensor output_q6k;
   DeviceMixer hc_head;
@@ -100,8 +99,6 @@ struct Uploader {
   std::uint64_t measured{0};
   /// Mapped GGUF regions indexed by `shard_base + t.shard`.
   std::span<const core::GgufMappedRegion> shards{};
-  /// Also encodes a BF16 token embedding as Q8_0 (Uploaded::q8_token_embd).
-  bool q8_token_embd{false};
   /// This rank's share of a TP split; null or one rank loads every weight.
   const distributed::TpPartition* partition{nullptr};
   const Config* config{nullptr};
@@ -1710,23 +1707,22 @@ struct Uploader {
   Uploaded Model(const ModelWeights& w, const MtpWeights* mtp,
                  std::uint32_t trunk_shards, const MixerHeads& heads) {
     Uploaded u;
-    // The DFlash2 drafter embeds Q8_0 rows; the trunk keeps its BF16 rows.
-    // GSQ-RCO ships a BF16 token embedding, so with DFlash2 enabled it is
-    // re-encoded to Q8_0 here (Uploaded::q8_token_embd) instead of
-    // overwriting the trunk's rows.
-    if (q8_token_embd && w.token_embd.type == core::GgmlType::kBF16 &&
-        w.token_embd.experts == 1 && w.token_embd.cols % 32 == 0)
-      u.q8_token_embd = CopyAsQ8_0(w.token_embd, /*bf16=*/true);
     u.token_embd = CopyAsQ8_0(w.token_embd);
     const bool tied =
         w.output.format_state == nullptr && w.output.data == w.token_embd.data;
-    u.output = tied                               ? u.token_embd
-               : w.output.format_state == nullptr ? CopyAsQ8_0(w.output)
-                                                  : Projection(w.output);
-    if (!tied && w.output.format_state == nullptr &&
-        w.output.type == core::GgmlType::kQ6_K) {
+    const bool q6k_head = !tied && w.output.format_state == nullptr &&
+                          w.output.type == core::GgmlType::kQ6_K;
+    if (q6k_head) {
       u.output_q6k = Copy(w.output);
     }
+    // A Q6_K head is projected as stored (Executor::HeadQ6K) and DFlash2
+    // reads it as stored; only the MTP draft step reads Q8_0 head rows (its
+    // draft tables and prefix), so without MTP output() is the Q6_K head
+    // itself.
+    u.output = tied                               ? u.token_embd
+               : q6k_head && mtp == nullptr       ? u.output_q6k
+               : w.output.format_state == nullptr ? CopyAsQ8_0(w.output)
+                                                  : Projection(w.output);
     u.hc_head = Mixer(w.hc_head);
     u.layers.reserve(w.layers.size());
     for (const auto& l : w.layers) {
@@ -1955,6 +1951,36 @@ bool DeviceModel::SetDraftVocab(
   return true;
 }
 
+bool DeviceModel::PlanarHeadEligible(std::string* error_msg) const {
+  const DeviceTensor& head = output_;
+  // The executor's Q8_0 routes of the head (Executor::Dense, DenseBatch):
+  // the ones that read the planar layout.
+  if (head_planar_ || head.empty() || head.type != core::GgmlType::kQ8_0 ||
+      head.format_state != nullptr || !output_q6k_.empty() ||
+      head.f16_projection || head.c12 != nullptr || head.experts != 1 ||
+      tp_world_size_ != 1 || head.data == token_embd_.data ||
+      head.rows > (std::uint32_t{1} << 30))
+    return false;
+  const int status =
+      qwen4exp_mmq_q8_0p_convertible(head.data, static_cast<int>(head.rows),
+                                     static_cast<int>(head.cols), nullptr);
+  if (status < 0 && error_msg != nullptr)
+    *error_msg = "output head layout check failed";
+  return status == 0;
+}
+
+bool DeviceModel::MakeHeadPlanar(std::string* error_msg) {
+  if (qwen4exp_mmq_q8_0p_convert(output_.data, static_cast<int>(output_.rows),
+                                 static_cast<int>(output_.cols),
+                                 nullptr) != 0) {
+    if (error_msg != nullptr)
+      *error_msg = "output head layout conversion failed";
+    return false;
+  }
+  head_planar_ = true;
+  return true;
+}
+
 bool DeviceModel::UseDraftSource(const DeviceTensor& head,
                                  std::string* error_msg) {
   TensorRef ref;
@@ -1983,8 +2009,8 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const MtpWeights* mtp, qx::WeightSource& source,
-    std::string* error_msg, bool q8_token_embd,
-    const distributed::TpPartition* partition, bool fast_mode) {
+    std::string* error_msg, const distributed::TpPartition* partition,
+    bool fast_mode) {
   const auto trunk = source.Regions(false);
   std::vector<core::GgufMappedRegion> shards(trunk.begin(), trunk.end());
   const auto shard_count = static_cast<std::uint32_t>(shards.size());
@@ -1993,7 +2019,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     shards.insert(shards.end(), extra.begin(), extra.end());
   }
   return UploadShards(w, mtp, std::move(shards), shard_count, &source,
-                      error_msg, q8_token_embd, partition, fast_mode);
+                      error_msg, partition, fast_mode);
 }
 
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
@@ -2014,8 +2040,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     shards.insert(shards.end(), extra.begin(), extra.end());
   }
   return UploadShards(w, mtp, std::move(shards), shard_count, nullptr,
-                      error_msg, /*q8_token_embd=*/false, partition,
-                      fast_mode);
+                      error_msg, partition, fast_mode);
 }
 
 int DeviceModel::NpuProgramFor(std::uint32_t rows,
@@ -2035,7 +2060,7 @@ int DeviceModel::NpuProgramFor(std::uint32_t rows,
 std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     const ModelWeights& w, const MtpWeights* mtp,
     std::vector<core::GgufMappedRegion> shards, std::uint32_t shard_count,
-    qx::WeightSource* source, std::string* error_msg, bool q8_token_embd,
+    qx::WeightSource* source, std::string* error_msg,
     const distributed::TpPartition* partition, bool fast_mode) {
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
@@ -2138,7 +2163,6 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     Uploader measure{*stager, nullptr,       conversions, allocations,
                      bytes,   max_half_cols, max_q8_cols, error_msg};
     measure.source = source;
-    measure.q8_token_embd = q8_token_embd;
     measure.partition = split ? partition : nullptr;
     measure.config = &m->config_;
     measure.fast_mode = fast_mode;
@@ -2157,7 +2181,6 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   up.measured = measured;
   up.source = source;
   up.shards = shards;
-  up.q8_token_embd = q8_token_embd;
   up.partition = split ? partition : nullptr;
   up.config = &m->config_;
   up.fast_mode = fast_mode;
@@ -2195,7 +2218,6 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     }
   }
   m->token_embd_ = uploaded.token_embd;
-  m->q8_token_embd_ = uploaded.q8_token_embd;
   m->output_ = uploaded.output;
   m->output_q6k_ = uploaded.output_q6k;
   // The head may be re-encoded at upload (CopyAsQ8_0); count device bytes.

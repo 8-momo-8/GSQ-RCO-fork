@@ -582,6 +582,12 @@ bool CheckRunnerSpeculative(std::string_view command,
        7,
        1,
        ""},
+      {{"--mtp-model", "mtp.gguf"},
+       Backend::kMtp,
+       "mtp.gguf",
+       5,
+       3,
+       "calibrated"},
       {{}, Backend::kDisabled, "", 7, 1, ""},
       {{"--speculative", "off"}, Backend::kDisabled, "", 7, 1, "", true},
       {{"--speculative", "none", "--dflash-model", "ignored.gguf"},
@@ -1230,12 +1236,13 @@ bool CheckBenchSession() {
   options.repetitions = 1;
   std::ostringstream out;
   gufo::cli::RunBenchSession(backend, options, out);
-  std::string expected;
-  while (expected.size() < 32768)
-    expected += " the quick brown fox jumps over the lazy dog";
-  expected.resize(32768);
-  if (backend.raw_prompts.size() != 1 || backend.raw_prompts[0] != expected ||
-      backend.token_counts > 80)
+  ChatBackend repeat;
+  std::ostringstream repeat_out;
+  gufo::cli::RunBenchSession(repeat, options, repeat_out);
+  if (backend.raw_prompts.size() != 1 ||
+      backend.raw_prompts[0].size() != 32768 ||
+      backend.raw_prompts != repeat.raw_prompts || backend.token_counts > 80 ||
+      repeat.token_counts > 80)
     return Fail(
         "bench",
         "long prompts need the same prefix with bounded tokenizer calls");

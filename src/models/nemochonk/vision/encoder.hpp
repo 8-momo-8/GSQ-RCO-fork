@@ -11,7 +11,7 @@
 #include "src/models/nemochonk/runtime/source_index.hpp"
 #include "src/models/nemochonk/vision/image.hpp"
 
-namespace gufo::models::nemochonk::vision {
+namespace gufo::models::nemochonk::native_vision {
 
 class VisionEncoder {
 public:
@@ -59,4 +59,4 @@ private:
   mutable std::mutex encode_mutex_;
 };
 
-}  // namespace gufo::models::nemochonk::vision
+}  // namespace gufo::models::nemochonk::native_vision

@@ -74,9 +74,15 @@ inline constexpr std::size_t kMxfp4PlanePad = 16;
 struct Mxfp4Experts {
   const std::uint8_t* qs{nullptr};
   const std::uint8_t* e{nullptr};
-  int n{0};           // rows per expert
-  int k{0};           // columns, a multiple of 32
-  bool pairs{false};  // Mxfp4PairIndex order (else Mxfp4Index)
+  const uint2* e2{nullptr};  // optional lossless 2-bit delta-packed E8M0 [e][n]
+                             // (k == 768, in-place in `e`)
+  int n{0};                  // rows per expert
+  int k{0};                  // columns, a multiple of 32
+  bool pairs{false};         // Mxfp4PairIndex order (else Mxfp4Index)
+  /// Streamed experts: device [experts] addresses of each expert in its GGUF
+  /// layout (nemochonk_mxfp4_raw.hpp), from expert_stream::Store::Prepare;
+  /// qs, e and e2 are then unused. Null for resident (repacked) experts.
+  const void* const* table{nullptr};
 };
 
 /// A dense float matrix (F32 or BF16 storage) of n rows of k.
@@ -181,7 +187,7 @@ void LayerNorm(hipStream_t s, const float* x, int ldx, const float* w,
 /// channels (verification rollback).
 void GdpConv(hipStream_t s, const float* x, int ldx, float* hist,
              const float* w, float* out, int channels, int rows,
-             float* snap = nullptr);
+             float* snap = nullptr, int tree_mode = 0);
 
 /// Per-row captures of a prompt pass (in-pass checkpoints): after row
 /// rows[i] (pass-relative, ascending), the value goes to dst[i].
@@ -214,7 +220,7 @@ void GdpPrep(hipStream_t s, const float* proj, int ld_proj, int alpha_off,
 void GdpRecur(hipStream_t s, float* state, const float* conv_out,
               const float* beta, const float* g, float* out, int rows,
               float* snap = nullptr, int ldo = 1536,
-              const RowCaptures* cap = nullptr);
+              const RowCaptures* cap = nullptr, int tree_mode = 0);
 
 /// out = a + b over n floats.
 void Add(hipStream_t s, const float* a, const float* b, float* out,
@@ -235,7 +241,7 @@ void StoreF16Rows(hipStream_t s, const float* x, int ldx, __half* cache,
 /// [rows][4], keys F16 [n_kv][128]. score row stride ld.
 void IndexerScores(hipStream_t s, const float* q, const float* w, float w_scale,
                    const __half* keys, int n_kv, int pos0, int rows,
-                   float* score, int ld);
+                   float* score, int ld, int tree_mode = 0);
 
 /// IndexerScores on the matrix cores, for prompt passes: keys are exact in
 /// F16 and q splits into F16 hi + lo, so the dots keep F32 accuracy (they
@@ -253,6 +259,27 @@ void TopK(hipStream_t s, const float* score, int ld, int pos0, int rows, int k,
 /// Bytes of TopK scratch for `rows` rows of up to `n_kv` keys.
 std::size_t TopKScratchBytes(int rows, int n_kv);
 
+/// Exact sampled-threshold filtered IndexerScoresMma + TopK for long-context
+/// prefill (pos0 >= 32768, k = 2048). Returns true if every row succeeded
+/// within `scratch_floats` without overflowing the candidate buffer; returns
+/// false on overflow so the caller can fall back to dense IndexerScoresMma +
+/// TopK. Output `sel` and `count` are bit-identical to the dense path.
+bool IndexerTopKFiltered(hipStream_t s, const float* q, const float* w,
+                         float w_scale, const __half* keys, int n_kv, int pos0,
+                         int rows, int k, float* scratch,
+                         std::size_t scratch_floats, std::int32_t* sel,
+                         std::int32_t* count);
+
+/// Exact sampled-threshold filtered IndexerScores + TopK for long-context
+/// decode/verify (rows <= 8, pos0 >= 32768, k = 2048). Eliminates FP32 score
+/// DRAM writes and reads; runs asynchronously with zero host sync when the
+/// per-split candidate capacity exceeds the maximum keys per split.
+bool IndexerTopKDecodeFiltered(hipStream_t s, const float* q, const float* w,
+                               float w_scale, const __half* keys, int n_kv,
+                               int pos0, int rows, int k, float* scratch,
+                               std::size_t scratch_floats, std::int32_t* sel,
+                               std::int32_t* count, int tree_mode = 0);
+
 /// MQA attention of `rows` query tokens at positions pos0 + t over the F16
 /// cache (one KV head, 16 query heads of 256, scale 1/16). With `sel`
 /// non-null, token t attends to keys sel[t][0..count[t]); otherwise to keys
@@ -260,7 +287,8 @@ std::size_t TopKScratchBytes(int rows, int n_kv);
 void Attention(hipStream_t s, const float* q, int ldq, const __half* k_cache,
                const __half* v_cache, int pos0, int rows,
                const std::int32_t* sel, const std::int32_t* count, int sel_ld,
-               float* out, int ldo = 4096, float* scratch = nullptr);
+               float* out, int ldo = 4096, float* scratch = nullptr,
+               int tree_mode = 0);
 
 /// Router: p = sigmoid(logits); the top 10 of p + bias (ties: lower id);
 /// weights = p / max(sum p, 6.1035e-5) * scale. ids/weights [rows][10].
@@ -305,6 +333,13 @@ void RepackMxfp4(hipStream_t s, const void* raw, std::uint8_t* qs,
 /// qs holds blocks * 16 bytes, e blocks bytes.
 void RepackMxfp4Pairs(hipStream_t s, const void* raw, std::uint8_t* qs,
                       std::uint8_t* e, std::size_t blocks, int n, int k);
+
+/// Lossless in-place 2-bit delta packing of E8M0 scales for k == 768
+/// chunk-major MXFP4 experts (up_exps): when every (expert, row) has all
+/// nonzero blocks (and blocks 0..1 for FoldRowBias) within a span of 3
+/// exponents, packs base (8b) + 24 x 2-bit deltas into one uint2 per row at
+/// the front of w.e and sets w.e2. Returns true if packed.
+bool TryPackMxfp4E2(hipStream_t s, Mxfp4Experts& w, int experts);
 /// F32 -> BF16 (round to nearest even); sets *inexact when any value changes.
 void ToBf16(hipStream_t s, const float* x, std::uint16_t* y, std::size_t n,
             int* inexact);

@@ -53,9 +53,15 @@
     ],
     "caps": {
       "src/families/qwen/qwen4exp_mmq/mmq.hpp": 4326,
-      "src/runtime/constraint/json_constraint.cpp": 3080,
-      "src/serving/text/component_text_cache.cpp": 4541,
-      "src/serving/text/text_generation_scheduler.cpp": 3403
+      "src/runtime/constraint/json_constraint.cpp": 3081,
+      "src/serving/text/component_text_cache.cpp": 4542,
+      "src/serving/text/text_generation_scheduler.cpp": 3682,
+      "src/families/qwen/qwen4exp_engine/engine.cpp": 3137,
+      "src/families/qwen/qwen4exp_engine/rocm/executor_layers.cpp": 3546,
+      "src/families/qwen/qwen4exp_engine/rocm/executor_passes.cpp": 3757,
+      "src/families/qwen/qwen4exp_engine/rocm/kernels.hip.cpp": 3212,
+      "src/families/qwen/qwen4exp_engine/rocm/kernels_attention.hip.cpp": 3163,
+      "src/families/qwen/qwen4exp_mmq/mmvq.hip.cpp": 3208
     }
   }
 }

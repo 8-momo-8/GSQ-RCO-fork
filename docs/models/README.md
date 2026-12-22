@@ -97,12 +97,11 @@ On Gorgon Halo, DeepSeek V4.1 Flash `UD-Q2_K_XL` peaks at 156 GiB. The
 | Model | Class | Weights / supported inputs | Guide |
 | --- | --- | --- | --- |
 | DeepSeek V4.1 Flash | Frontier | Flash 1214 UD-IQ2_XXS or UD-Q2_K_XL GGUF, streamed experts; text and images | [Usage](deepseek-v4.1-flash.md) |
-| NemoChonk Nano 95B-A7B | Large MoE | Sharded UD-Q4_K_XL GGUF + MTP Q8_0 sidecar; text | [Usage](nemochonk-nano.md) |
+| NemoChonk Nano 95B-A7B | Large MoE | Sharded UD-Q4_K_XL GGUF + MTP Q8_0 sidecar + BF16 mmproj; text/images | [Usage](nemochonk-nano.md) |
 | Qwen3.8 Flash-Next | Large MoE | Sharded Q4 GGUF; text/images | [Usage and modes](qwen3.8-flash-next.md) |
 | Qwen3.8 27B | Medium dense | Q4/Q8 GGUF; text/images | [Usage and modes](qwen3.8-27b.md) |
 | Inkling 2 Mini | Medium MoE | Unsloth UD-Q4_K_XL GGUF; text/images | [Usage](inkling-2-mini.md) |
 | Qwen4 35B-A3B | Medium MoE | Sharded Q4/Q8 GGUF; text/images | [Usage](qwen4-35b-a3b.md) |
-| Qwen4 35B-A3B GSQ-RCO | Medium MoE | IQ3_XXS GGUF; text/images | [Usage](qwen4-35b-a3b-gsq-rco.md) |
 | EmbeddingGemma 2 | Companion | BF16 safetensors; text/image to embeddings | [Usage](embeddinggemma-2.md) |
 | Qwen3-ASR 1.7B | Companion | BF16 safetensors; audio to text | [Usage](qwen3-asr.md) |
 | Qwen3-Reranker 0.6B | Companion | BF16 safetensors; query and text documents to relevance scores | [Usage](qwen3-reranker-0.6b.md) |
@@ -112,6 +111,12 @@ On Gorgon Halo, DeepSeek V4.1 Flash `UD-Q2_K_XL` peaks at 156 GiB. The
 | YuE2 3B | Studio | BF16 safetensors and an FP32 Oobleck decoder; style and lyrics to a 48 kHz stereo song with an ABC score | [Usage](yue2.md) |
 | Loom packages | Other | loom-fun packages: GGUF models on AMD Loom kernels | [Usage](loom.md) |
 <!-- END GENERATED MODEL TABLE -->
+
+Fork catalogues also include:
+
+| Model | Class | Weights / supported inputs | Guide |
+| --- | --- | --- | --- |
+| Qwen4 35B-A3B GSQ-RCO | Medium MoE | IQ3_XXS GGUF; text/images | [Usage](qwen4-35b-a3b-gsq-rco.md) |
 
 Install a model's weights with `gufo model install <id>`, as each page shows;
 see [model files](#model-files).

@@ -12,8 +12,7 @@
 #include <vector>
 
 #include "src/models/nemochonk/runtime/kernels.hpp"
-#include "src/platform/npu/bfp_gemm.hpp"
-#include "src/platform/npu/npu.hpp"
+#include <gufo/ext/experimental/npu.hpp>
 
 namespace gufo::models::nemochonk {
 

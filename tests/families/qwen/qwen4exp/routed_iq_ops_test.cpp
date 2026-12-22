@@ -714,9 +714,9 @@ bool TestMatrixRefusals() {
                            routing.rows_slot, routing.rows_slot, out, 2, k,
                            nullptr);
   };
-  const bool refused = !gated(kIQ3S, 256) && !gated(kIQ4XS, 256) &&
-                       !gated(kQ4K, 256) && !gated(kIQ2XXS, 128) &&
-                       !down(kQ4K, 256) && !down(kIQ2XS, 128);
+  const bool refused = !gated(kIQ3S, 256) && !gated(kQ4K, 256) &&
+                       !gated(kIQ2XXS, 128) && !down(kQ4K, 256) &&
+                       !down(kIQ2XS, 128);
   CheckHip(hipDeviceSynchronize(), "sync");
   hipFree(w);
   hipFree(x);
@@ -768,7 +768,7 @@ int main() {
   // short ragged buckets, then rows past the last full tile (M not a multiple
   // of 16) with buckets of several 128-token tiles, and a single token.
   const Case ragged_gate_up{200, 512, 12, 4};
-  for (const int type : {kIQ2XXS, kIQ2XS, kIQ2S, kIQ3XXS}) {
+  for (const int type : {kIQ2XXS, kIQ2XS, kIQ2S, kIQ3XXS, kIQ4XS}) {
     ok &= TestMatrixGated(type, 24, wide_gate_up, ++seed);
     for (const int tokens : {1, 400})
       ok &= TestMatrixGated(type, tokens, ragged_gate_up, ++seed);

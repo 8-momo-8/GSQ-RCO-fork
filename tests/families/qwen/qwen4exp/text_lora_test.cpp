@@ -1791,29 +1791,6 @@ void CheckDecodeOverlap(q::Model& m, const Selection& selected) {
   std::cout << "adapted decode exact with the shared expert overlapped\n";
 }
 
-// Adapted decode keeps its tokens and logits with the shared expert on the
-// side stream, whichever layout Create calibrated.
-void CheckDecodeOverlap(q::Model& m, const Selection& selected) {
-  using Access = q::rocm::ExecutorTestAccess;
-  auto& exec = q::LoraTestAccess::Executor(m);
-  std::string error;
-  const auto prefix = m.Tokenize("Name three rivers that cross a border.");
-  std::array<std::vector<float>, 2> logits;
-  std::array<std::vector<std::int32_t>, 2> ids;
-  for (const bool overlap : {false, true}) {
-    const bool calibrated = Access::SetDecodeOverlap(exec, overlap);
-    auto session = m.CreateSession(Mode::kAutoregressive, 2048, &error);
-    Require(bool(session), error);
-    session->InstallLora(selected);
-    Require(session->Sync(prefix, &error), error);
-    ids[overlap] = Greedy(*session, 8, error, &logits[overlap]);
-    Access::SetDecodeOverlap(exec, calibrated);
-  }
-  Require(ids[0] == ids[1] && BitEqual(logits[0], logits[1]),
-          "the shared-expert overlap changed adapted decode");
-  std::cout << "adapted decode exact with the shared expert overlapped\n";
-}
-
 // An exception in the middle of an adapted pass leaves the shared executor
 // clean: a stock session afterwards matches one before it.
 void CheckForcedFailure(q::Model& m, const Selection& selected) {

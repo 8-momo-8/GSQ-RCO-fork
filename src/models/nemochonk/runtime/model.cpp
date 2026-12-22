@@ -22,7 +22,7 @@
 #include "src/models/nemochonk/runtime/engine.hpp"
 #include "src/models/nemochonk/runtime/workspace.hpp"
 #include "src/models/nemochonk/vision/encoder.hpp"
-#include "src/runtime/quant/ggml_dequant.hpp"
+#include <gufo/ext/experimental/ggml_dequant.hpp>
 
 namespace gufo::models::nemochonk {
 

@@ -268,6 +268,11 @@ private:
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
   std::unique_ptr<Dflash2> dflash_;
+  /// Opens the DFlash2 drafter at `path` over the trunk's embedding and head
+  /// rows (dflash2_attach.cpp). Needs the device model and weight source;
+  /// `planar_head`: output() becomes planar (MakeHeadPlanar) after it.
+  [[nodiscard]] bool OpenDflash2(const std::string& path, bool planar_head,
+                                 std::string* error_msg);
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::int32_t think_end_token_{-1};
   // Per token: bit 0 line break, bit 1 blank (filled on first use).
@@ -434,8 +439,11 @@ public:
   [[nodiscard]] static bool EvaluateBatch(
       std::span<const AdvanceRequest> requests,
       std::string* error_msg = nullptr);
-  [[nodiscard]] std::span<const float> Logits() const noexcept {
-    return valid_ ? std::span<const float>(logits_) : std::span<const float>{};
+  /// The frontier's full logits; empty before a successful sync, or when a
+  /// screened row cannot be completed (CompleteLogits).
+  [[nodiscard]] std::span<const float> Logits() const {
+    return valid_ && CompleteLogits(nullptr) ? std::span<const float>(logits_)
+                                             : std::span<const float>{};
   }
   [[nodiscard]] std::uint32_t Position() const noexcept;
   [[nodiscard]] std::uint32_t ContextSize() const noexcept;
@@ -610,7 +618,23 @@ private:
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
   std::vector<std::int32_t> tokens_;
-  std::vector<float> logits_;
+  /// The frontier's logits. A decode step may leave them screened
+  /// (rocm::Executor::Forward's screen_top): logits_screened_ names that
+  /// pass, logits_screened_row_ its row, logits_screened_top_ the widest
+  /// selection they serve and logits_screened_exact_ the penalized tokens
+  /// they hold, and CompleteLogits() makes them full, also for
+  /// const readers. Every other writer resets logits_screened_ to 0.
+  mutable std::vector<float> logits_;
+  mutable std::uint64_t logits_screened_{0};
+  std::uint32_t logits_screened_row_{0};
+  std::uint32_t logits_screened_top_{0};
+  std::vector<std::int32_t> logits_screened_exact_;  ///< its exact tokens
+  /// The screened logits_ serve `sampler`'s selection.
+  [[nodiscard]] bool ScreenedLogitsServe(
+      const sampling::SamplerState& sampler) const;
+  /// Replaces a screened logits_ row with the full head's; true when it is
+  /// full.
+  [[nodiscard]] bool CompleteLogits(std::string* error_msg) const;
   std::int32_t draft_token_{0};
   float draft_confidence_{1.0F};  ///< the head's probability of draft_token_
   std::vector<float> verify_logits_;

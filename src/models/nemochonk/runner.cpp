@@ -98,7 +98,7 @@ struct NemoCopyBackoff {
 };
 
 struct NemoImageEntry {
-  std::unique_ptr<vision::PreparedImage> prepared;
+  std::unique_ptr<native_vision::PreparedImage> prepared;
   std::size_t first_token{0};
   std::size_t n_tokens{0};
   std::string digest;
@@ -1234,8 +1234,8 @@ private:
             "NemoChonk image input requires the model's vision encoder");
       auto entry = std::make_unique<NemoImageEntry>();
       try {
-        entry->prepared = std::make_unique<vision::PreparedImage>(
-            vision::DecodeAndPrepareImage(bytes));
+        entry->prepared = std::make_unique<native_vision::PreparedImage>(
+            native_vision::DecodeAndPrepareImage(bytes));
       } catch (const std::exception& failure) {
         throw std::invalid_argument(
             std::string("NemoChonk image decode failed: ") + failure.what());

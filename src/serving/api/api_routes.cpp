@@ -40,6 +40,7 @@
 #include "src/runtime/model/prompt_too_long.hpp"
 #include "src/serving/api/audio_asr_api.hpp"
 #include "src/serving/api/audio_tts_api.hpp"
+#include "src/serving/api/cache_events_api.hpp"
 #include "src/serving/api/embeddings_api.hpp"
 #include "src/serving/api/image_api.hpp"
 #include "src/serving/api/media_api.hpp"
@@ -359,6 +360,31 @@ HttpResponse DeviceLost() {
   body["status"] = "device_lost";
   body["error"] = std::move(error);
   return {.status = 503, .reason = "Service Unavailable", .body = body.dump()};
+}
+
+// A server that runs jobs reports them in its health and readiness bodies: a
+// job runs after its POST has answered, with no request open, so a proxy that
+// starts and stops servers on demand (llama-swap) otherwise reads a busy
+// server as idle and stops it mid-job (#2291). The counts are atomics, cheap
+// enough for the slot-free health poll.
+void AddJobCounts(json::Value& body, const VideoJobService* video,
+                  const MediaService* media) {
+  if (video == nullptr && media == nullptr)
+    return;
+  std::uint64_t queued = 0;
+  std::uint64_t running = 0;
+  if (video != nullptr) {
+    const auto counts = video->counts();
+    queued += counts.queued;
+    running += counts.running;
+  }
+  if (media != nullptr) {
+    const auto counts = media->job_counts();
+    queued += counts.queued;
+    running += counts.running;
+  }
+  body["jobs_queued"] = queued;
+  body["jobs_running"] = running;
 }
 
 HttpResponse NotImplemented(const HttpRequest&, TextGenerationBackend&) {
@@ -1533,6 +1559,9 @@ void HttpServer::register_routes() {
   add("GET", "/props", LlamaProps);
   add("GET", "/slots", LlamaSlots);
   add("GET", "/v1/slots", LlamaSlots);
+  // ---- gufo, experimental (--cache-events) ----
+  if (auto log = cache::CheckpointEventLog::Active())
+    AddCacheEventRoutes(*this, std::move(log));
 
   // ---- sdapi ----
   add("POST", "/sdapi/v1/txt2img", NotImplemented);
@@ -1739,6 +1768,7 @@ HttpResponse HttpServer::handle_request(const HttpRequest& req) {
     } else {
       body["model"] = "minimax-h3";
     }
+    AddJobCounts(body, video_jobs_.get(), media_.get());
     return Ok(body);
   }
   if (req.method == "GET" &&
@@ -1892,6 +1922,7 @@ HttpResponse HttpServer::health_answer() {
     return DeviceLost();
   json::Value body = json::Value::object();
   body["status"] = "ok";
+  AddJobCounts(body, video_jobs_.get(), media_.get());
   return Ok(body);
 }
 

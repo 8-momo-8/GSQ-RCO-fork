@@ -239,6 +239,7 @@ __device__ __forceinline__ float WaveSum(float v) {
 }
 
 /// Block-wide sum over kThreads threads; every thread receives the total.
+template<bool kOrdered = false>
 __device__ float BlockSum(float v, float* shared) {
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -254,6 +255,8 @@ __device__ float BlockSum(float v, float* shared) {
   float total = 0.0f;
   for (int w = 0; w < static_cast<int>(blockDim.x / warpSize); ++w) {
     total += shared[w];
+    if constexpr (kOrdered)
+      total = Materialize(total);
   }
   return total;
 }
@@ -807,6 +810,31 @@ __device__ __forceinline__ uint4 C12Decode8(std::uint32_t m0, std::uint32_t m1,
   };
   return make_uint4(pair(m0, c_lo, 0), pair(m0, c_lo, 2), pair(m1, c_hi, 0),
                     pair(m1, c_hi, 2));
+}
+
+/// Row t of a batch launch: its session's position and local row index.
+/// Single-session launches (kRows false) keep their own arguments.
+template<bool kRows>
+__device__ __forceinline__ std::uint32_t BatchPosition(
+    AttentionBatchTable table, const std::uint32_t* start_pos,
+    std::uint32_t t) {
+  if constexpr (kRows) {
+    const AttentionBatchRow row = table.rows[t];
+    return *row.start_pos + row.local;
+  } else {
+    return *start_pos + t;
+  }
+}
+
+// F16 WMMA fragments, shared by the selection and attention kernels.
+__device__ __forceinline__ v16h LoadFrag(const __half* p) {
+  union {
+    v16h f;
+    uint4 u[2];
+  } cvt;
+  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
+  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
+  return cvt.f;
 }
 
 }  // namespace

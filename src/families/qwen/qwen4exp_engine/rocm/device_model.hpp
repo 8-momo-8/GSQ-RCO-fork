@@ -201,26 +201,21 @@ public:
       const distributed::TpPartition* partition = nullptr,
       bool fast_mode = false);
   /// Streams tensors from `source`'s regions; tensors with format_state go
-  /// through WeightSource::Upload. `q8_token_embd` also keeps a Q8_0 copy of
-  /// a BF16 token embedding (q8_token_embd()).
+  /// through WeightSource::Upload.
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const MtpWeights* mtp,
       ext::qwen::qwen4exp::WeightSource& source,
-      std::string* error_msg = nullptr, bool q8_token_embd = false,
+      std::string* error_msg = nullptr,
       const distributed::TpPartition* partition = nullptr,
       bool fast_mode = false);
 
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
-  /// token_embd() as Q8_0 rows, which the DFlash2 drafter embeds from: the
-  /// copy Upload kept of a BF16 embedding, else token_embd() itself.
-  const DeviceTensor& q8_token_embd() const noexcept {
-    return q8_token_embd_.empty() ? token_embd_ : q8_token_embd_;
-  }
   const DeviceTensor& output() const noexcept { return output_; }
   /// The output head as the GGUF stores it when that is Q6_K, which the
   /// executor projects every head row through (output() then holds its Q8_0
-  /// re-encoding for the draft tables); empty otherwise.
+  /// re-encoding for the MTP draft tables, or with no MTP block the same
+  /// Q6_K tensor); empty otherwise.
   const DeviceTensor& output_q6k() const noexcept { return output_q6k_; }
   /// The leading output() rows the MTP draft head scores (see
   /// draft_vocab.hpp): a Q4_K copy of a Q8_0 head, else those rows in
@@ -292,6 +287,16 @@ public:
   [[nodiscard]] bool SetDraftVocab(
       std::uint32_t prefix_rows, std::vector<std::int32_t> specials,
       std::vector<std::vector<std::int32_t>> extension, std::string* error_msg);
+  /// The Q8_0 output() head can become planar (qwen4exp_mmq_q8_0p_convert):
+  /// one the executor projects through the Q8_0 routes, untied, on one rank,
+  /// whose scales leave the layout its codes. False on a HIP failure too
+  /// (error_msg set).
+  [[nodiscard]] bool PlanarHeadEligible(std::string* error_msg) const;
+  /// Rewrites an eligible output() head in place as a planar head, which
+  /// every head projection then reads (Executor::Dense), and its screen:
+  /// the same bytes. After every load-time copy of its rows.
+  [[nodiscard]] bool MakeHeadPlanar(std::string* error_msg);
+  [[nodiscard]] bool head_planar() const noexcept { return head_planar_; }
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
   /// The NPU GEMM engine, or null when the NPU is not in use.
@@ -353,17 +358,16 @@ private:
       const ModelWeights& weights, const MtpWeights* mtp,
       std::vector<core::GgufMappedRegion> shards, std::uint32_t trunk_shards,
       ext::qwen::qwen4exp::WeightSource* source, std::string* error_msg,
-      bool q8_token_embd, const distributed::TpPartition* partition,
-      bool fast_mode = false);
+      const distributed::TpPartition* partition, bool fast_mode = false);
 
   Config config_;
   DeviceTensor token_embd_;
-  DeviceTensor q8_token_embd_;
   DeviceTensor output_;
   DeviceTensor output_q6k_;
   std::size_t output_bytes_{0};
   DeviceTensor draft_output_;
   DraftSketch draft_sketch_;
+  bool head_planar_{false};
   DeviceTensor draft_source_;
   std::size_t draft_source_bytes_{0};
   std::vector<std::int32_t> draft_specials_;

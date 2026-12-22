@@ -5,7 +5,7 @@
 #include <span>
 #include <vector>
 
-namespace gufo::models::nemochonk::vision {
+namespace gufo::models::nemochonk::native_vision {
 
 inline constexpr int kPatchSize = 14;
 inline constexpr int kSpatialMerge = 2;
@@ -31,4 +31,4 @@ struct PreparedImage {
 
 PreparedImage DecodeAndPrepareImage(std::span<const std::uint8_t> bytes);
 
-}  // namespace gufo::models::nemochonk::vision
+}  // namespace gufo::models::nemochonk::native_vision

@@ -36,6 +36,12 @@ std::vector<std::uint8_t> Gguf(const std::string& architecture) {
   text("nemochonk.block_count");
   pod(std::uint32_t{4});
   pod(std::uint32_t{41});
+  text("blk.0.ffn_down_exps.weight");
+  pod(std::uint32_t{1});
+  pod(std::uint64_t{256});
+  pod(static_cast<std::uint32_t>(gufo::core::GgmlType::kBF16));
+  pod(std::uint64_t{0});
+  bytes.resize((bytes.size() + 31) / 32 * 32 + 2048);
   return bytes;
 }
 
@@ -48,14 +54,14 @@ int main() {
     auto reader = gufo::core::GgufReader::OpenMemory(nemochonk.data(),
                                                      nemochonk.size(), &error);
     Require(reader != nullptr, error.c_str());
-    Require(gufo::models::nemochonk::ProbeNemoChonkGguf(*reader),
+    Require(gufo::models::nemochonk::ProbeNemoChonkNativeGguf(*reader),
             "nemochonk architecture must be claimed");
 
     const auto other = Gguf("qwen4exp");
     reader =
         gufo::core::GgufReader::OpenMemory(other.data(), other.size(), &error);
     Require(reader != nullptr, error.c_str());
-    Require(!gufo::models::nemochonk::ProbeNemoChonkGguf(*reader),
+    Require(!gufo::models::nemochonk::ProbeNemoChonkNativeGguf(*reader),
             "other architectures must not be claimed");
   } catch (const std::exception& error) {
     std::cerr << "FAIL: " << error.what() << '\n';
