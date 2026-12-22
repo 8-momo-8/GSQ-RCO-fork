@@ -27,7 +27,7 @@ contributors are in [AGENTS.md](../../AGENTS.md).
 | `src/tooling/logit_compare` | Test-only logit comparison helpers |
 | `tests` | Maintained fixtures and focused checks, mirroring `src` |
 | `tools` | CI entrypoints, profiling, microbenchmarks, offline evaluation and reference runners |
-| `cmake` | Shared CMake modules, including the hosted `check-pr` selection |
+| `cmake` | Shared CMake modules |
 | `docs` | Public pages; `docs/internal` holds developer documents and per-model evidence (see [docs/AGENTS.md](../AGENTS.md)) |
 | `.devops/nix` | Production package, reference packages and server configuration |
 | `.github/workflows` | Hosted CI definition |
@@ -89,8 +89,8 @@ preprocessed host pass and each GPU target's device pass to the cache key.
 | `cpu-test` | RelWithDebInfo | Host-only tests, no HIP |
 | `cpu-sanitizer` | Debug + ASan/UBSan | Host memory and undefined-behavior diagnostics |
 
-Build preset `pr` configures against `cpu-test` and runs the hosted contract
-target `check-pr`. Test presets: `cpu-test` (label `cpu`), `cpu-sanitizer`,
+Test presets: `cpu-ci` (every CPU test, as CI runs them; `windows-cpu-ci` on
+Windows), `cpu-test` (label `cpu`), `cpu-sanitizer`,
 `gpu-fast` (excludes `slow` and `external-model`), `gpu-full` (complete GPU
 tree) and `qwen-gpu-kernel-oracle`. Definitions live in
 [CMakePresets.json](../../CMakePresets.json).
@@ -149,18 +149,34 @@ edits; a skip caused by a missing model or device is not a quality pass.
 
 ## Adding code
 
-**A test.** Declare the executable and `add_test` in the root
-`CMakeLists.txt` (or the model's `tests/models/<model>` subdirectory), and give
-it labels — `cpu` for host-only checks, plus model, subsystem and cost labels
-such as `slow` or `external-model`. Add cheap host contracts to `gufo_pr_targets`
-in [cmake/Checks.cmake](../../cmake/Checks.cmake) only when they belong in every PR;
-model oracles stay out of the hosted set.
+**A test.** Register it with `gufo_add_test`
+([cmake/GufoTests.cmake](../../cmake/GufoTests.cmake)) in the `CMakeLists.txt`
+of its directory, `tests/<layer>/<component>/` (the root `CMakeLists.txt` adds
+that directory), or in the model's `src/models/<model>/tests/`, and give
+it labels: `cpu` if it is built without HIP, otherwise `hip` (configure fails
+on a test with neither or both), plus model, subsystem and cost labels such as
+`slow` or `external-model`. Labels use hyphens, not underscores. Every CPU test
+runs in CI on Linux and Windows; a test that cannot run on Windows is not built
+there (`if(NOT WIN32)` around its target).
+
+**C++ test cases.** Write new C++ suites with [doctest](https://github.com/doctest/doctest)
+(vendored in `tests/support/vendor/doctest/`): include
+`tests/support/doctest.hpp`, write each case as a `TEST_CASE`, and register the
+suite with `gufo_add_test(... DISCOVER)`. It links the shared main
+(`gufo_test_main`) and gives each case its own CTest test, `<suite>.<case>`,
+run in its own process, so a failure names its case and
+`ctest -R '^<suite>\.<case>$'` reruns it alone. Select a whole suite with
+`-R '^<suite>\.'`. A case must pass alone and with the rest of its suite.
+Older suites with their own `main()` move to doctest when they are touched.
+[tests/AGENTS.md](../../tests/AGENTS.md) has the rules for writing cases.
 
 **A model.** Follow [writing an extension](../writing-extensions.md): create
 `src/models/<model>` with `extension.json`, `extension.cmake` and a
 `library.json` ([target ownership](target-ownership.md)), keep kernels under
 `kernels/` and the CPU reference behind `EXCLUDE_FROM_ALL`, and add tests under
-`tests/models/<model>`. Set `docs` in the manifest, run
+`src/models/<model>/tests/`: in `extension.cmake` when they need only the
+extension API, else in a `tests/CMakeLists.txt` that the root `CMakeLists.txt`
+adds. Set `docs` in the manifest, run
 `python3 tools/ci/generate-infrastructure.py --write` to update the model index
 and generated CI, then write the public page `docs/models/<model>.md` and
 `BENCHMARKS.md`, `QUALITY.md` and `EXPERIMENTS.md` under

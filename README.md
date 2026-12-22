@@ -221,6 +221,7 @@ cmake -S . -B build/npu-port -G "Unix Makefiles" \
   -DGUFO_XRT_INCLUDE_DIR=/usr/include \
   -DGUFO_XRT_LIB_DIR=<dir with libxrt_coreutil.so.2>
 make -C build/npu-port gufo -j16
+
 ```
 
 ### Run fast mode

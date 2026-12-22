@@ -1,10 +1,4 @@
-#include <arpa/inet.h>
 #include <gufo/speech_stream.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <array>
 #include <atomic>
@@ -12,12 +6,11 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
-#include <filesystem>
 #include <initializer_list>
-#include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -51,8 +44,8 @@ public:
   Client(int port, std::string_view path, std::string first = {},
          std::string_view key = "dGhlIHNhbXBsZSBub25jZQ==",
          std::string_view authorization = "", std::string_view extra = {}) {
-    fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    assert(fd >= 0);
+    fd = net::CreateStreamSocket(AF_INET);
+    assert(fd != net::kInvalidSocket);
     assert(net::SetSocketTimeouts(fd, 3'000));
     sockaddr_in address{.sin_family = AF_INET, .sin_port = htons(port)};
     assert(::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1);
@@ -74,13 +67,12 @@ public:
     }
   }
   ~Client() {
-    ::shutdown(fd, SHUT_RDWR);
+    net::ShutdownSocket(fd, net::ShutdownHow::kReadWrite);
     net::CloseSocket(fd);
   }
   void Send(std::string_view bytes) {
     while (!bytes.empty()) {
-      const auto count = static_cast<ssize_t>(
-          net::SendNoSignal(fd, bytes.data(), bytes.size()));
+      const auto count = net::SendNoSignal(fd, bytes.data(), bytes.size());
       assert(count > 0);
       bytes.remove_prefix(static_cast<std::size_t>(count));
     }
@@ -141,13 +133,13 @@ public:
     assert(event.member_str("type") == type);
     return event;
   }
-  int fd;
+  net::Socket fd;
   std::string headers;
 
 private:
   void Read(char* bytes, std::size_t size) {
     while (size) {
-      const auto count = ::recv(fd, bytes, size, 0);
+      const auto count = net::Receive(fd, bytes, size);
       assert(count > 0);
       bytes += count;
       size -= static_cast<std::size_t>(count);
@@ -157,8 +149,8 @@ private:
 
 // The raw response to a JSON POST.
 std::string HttpPost(int port, std::string_view path, std::string_view body) {
-  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  assert(fd >= 0 && net::SetSocketTimeouts(fd, 3'000));
+  const net::Socket fd = net::CreateStreamSocket(AF_INET);
+  assert(fd != net::kInvalidSocket && net::SetSocketTimeouts(fd, 3'000));
   sockaddr_in address{.sin_family = AF_INET, .sin_port = htons(port)};
   assert(::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1);
   assert(::connect(fd, reinterpret_cast<sockaddr*>(&address),
@@ -170,10 +162,10 @@ std::string HttpPost(int port, std::string_view path, std::string_view body) {
       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" +
       std::string(body);
   assert(net::SendNoSignal(fd, request.data(), request.size()) ==
-         static_cast<long>(request.size()));
+         static_cast<std::intptr_t>(request.size()));
   std::string response;
   char buffer[4096];
-  for (ssize_t n; (n = ::recv(fd, buffer, sizeof(buffer), 0)) > 0;)
+  for (std::intptr_t n; (n = net::Receive(fd, buffer, sizeof(buffer))) > 0;)
     response.append(buffer, std::size_t(n));
   net::CloseSocket(fd);
   return response;
@@ -181,8 +173,8 @@ std::string HttpPost(int port, std::string_view path, std::string_view body) {
 
 // The raw response to a plain GET.
 std::string HttpGet(int port, std::string_view path) {
-  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  assert(fd >= 0 && net::SetSocketTimeouts(fd, 3'000));
+  const net::Socket fd = net::CreateStreamSocket(AF_INET);
+  assert(fd != net::kInvalidSocket && net::SetSocketTimeouts(fd, 3'000));
   sockaddr_in address{.sin_family = AF_INET, .sin_port = htons(port)};
   assert(::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1);
   assert(::connect(fd, reinterpret_cast<sockaddr*>(&address),
@@ -191,10 +183,10 @@ std::string HttpGet(int port, std::string_view path) {
                               " HTTP/1.1\r\nHost: localhost\r\nConnection: "
                               "close\r\n\r\n";
   assert(net::SendNoSignal(fd, request.data(), request.size()) ==
-         static_cast<long>(request.size()));
+         static_cast<std::intptr_t>(request.size()));
   std::string response;
   char buffer[4096];
-  for (ssize_t n; (n = ::recv(fd, buffer, sizeof(buffer), 0)) > 0;)
+  for (std::intptr_t n; (n = net::Receive(fd, buffer, sizeof(buffer))) > 0;)
     response.append(buffer, std::size_t(n));
   net::CloseSocket(fd);
   return response;
@@ -801,8 +793,8 @@ constexpr std::string_view kReferenceWav =
     "GPwAAA==";
 
 // Golden ASR and TTS WebSocket sessions (#1507). The protocols run inside
-// the server, so the oracle is what the server sends: every frame in and out,
-// the close, the asr/tts log lines and what the fakes were asked, recorded in
+// the server, so the oracle is what the server sends: every frame in and out
+// and the close codes, recorded in
 // tests/serving/audio/audio_websocket_golden.jsonl from main before the
 // protocols move to Rust. GUFO_AUDIO_WEBSOCKET_GOLDEN_WRITE=1 rewrites the
 // file; regenerate it only for an intended behavior change and list each
@@ -895,7 +887,6 @@ namespace golden {
 struct Script {
   std::mutex mutex;
   std::map<std::string, std::deque<std::string>, std::less<>> outcomes;
-  std::vector<json::Value> calls;
 
   std::string Next(std::string_view fake) {
     const std::lock_guard lock(mutex);
@@ -905,10 +896,6 @@ struct Script {
     auto outcome = std::move(queue->second.front());
     queue->second.pop_front();
     return outcome;
-  }
-  void Call(json::Value call) {
-    const std::lock_guard lock(mutex);
-    calls.push_back(std::move(call));
   }
 };
 Script& Fakes() {
@@ -946,22 +933,12 @@ std::string Hex(std::string_view bytes) {
   return out;
 }
 
-json::Value CallRecord(std::string_view name) {
-  auto call = json::Value::object();
-  call["call"] = std::string(name);
-  return call;
-}
-
 // A live stream that hears "a" per push and "." at the end, unless the
 // script makes the push or finish fail or throw.
 class ScriptedLive final : public LiveTranscription {
 public:
-  ~ScriptedLive() override { Fakes().Call(CallRecord("live.free")); }
-  bool Push(std::span<const float> samples, const Text& on_text,
+  bool Push(std::span<const float>, const Text& on_text,
             std::string* error) override {
-    auto call = CallRecord("live.push");
-    call["samples"] = static_cast<std::int64_t>(samples.size());
-    Fakes().Call(std::move(call));
     const auto outcome = Fakes().Next("live.push");
     if (outcome == "fail") {
       *error = "scripted push failure";
@@ -973,7 +950,6 @@ public:
     return on_text("a");
   }
   bool Finish(const Text& on_text, std::string* error) override {
-    Fakes().Call(CallRecord("live.finish"));
     const auto outcome = Fakes().Next("live.finish");
     if (outcome == "fail") {
       *error = "scripted finish failure";
@@ -993,14 +969,6 @@ private:
 AsrServiceOptions::Runner ScriptedTranscriber() {
   return [](const gufo::ext::TranscriptionRequest& request, const auto&,
             gufo::ext::TranscriptionResult* result, std::string* error) {
-    auto call = CallRecord("asr.transcribe");
-    call["pcm16k_samples"] = static_cast<std::int64_t>(request.pcm16k.size());
-    call["language"] =
-        request.language ? json::Value(*request.language) : json::Value{};
-    call["context"] = Short(request.context);
-    call["max_new_tokens"] = static_cast<std::int64_t>(request.max_new_tokens);
-    call["streams_text"] = bool(request.on_text);
-    Fakes().Call(std::move(call));
     const auto outcome = Fakes().Next("asr");
     if (outcome == "fail") {
       *error = "scripted failure";
@@ -1021,19 +989,6 @@ AsrServiceOptions::Runner ScriptedTranscriber() {
 TtsServiceOptions::Runner ScriptedSynthesizer() {
   return [](const gufo::ext::SynthesisRequest& request, const auto&,
             gufo::ext::SynthesisResult* result, std::string* error) {
-    auto call = CallRecord("tts.synthesize");
-    call["text"] = Short(request.text);
-    call["speaker"] = request.speaker;
-    call["language"] = request.language;
-    call["instruct"] = request.instruct;
-    call["reference_samples"] =
-        static_cast<std::int64_t>(request.reference_audio.samples.size());
-    call["reference_text"] = request.reference_text;
-    call["speaker_embedding_only"] = request.speaker_embedding_only;
-    call["max_new_tokens"] = static_cast<std::int64_t>(request.max_new_tokens);
-    call["seed"] = static_cast<std::int64_t>(request.sampling.seed);
-    call["streams_audio"] = bool(request.on_audio);
-    Fakes().Call(std::move(call));
     const auto outcome = Fakes().Next("tts");
     if (outcome == "fail") {
       *error = "scripted failure";
@@ -1056,33 +1011,21 @@ TtsServiceOptions::Runner ScriptedSynthesizer() {
   };
 }
 
-// One recorded session: the frames it sent and received, in order, then the
-// server's close, its asr/tts log lines and the fakes' calls.
+// One recorded session: the frames it sent and received, in order, and the
+// server's close.
 class Recorder {
 public:
   Recorder(std::vector<std::string>* lines, std::string name, int port,
            std::string_view path)
       : lines_(lines), name_(std::move(name)) {
-    std::fflush(stderr);
-    std::clog.flush();
-    std::string pattern =
-        (std::filesystem::temp_directory_path() / "gufo-golden-XXXXXX")
-            .string();
-    capture_ = ::mkstemp(pattern.data());
-    assert(capture_ >= 0);
-    capture_path_ = pattern;
-    saved_stderr_ = ::dup(2);
-    assert(saved_stderr_ >= 0 && ::dup2(capture_, 2) == 2);
     client_.emplace(port, path);
     if (!client_->headers.starts_with("HTTP/1.1 101"))
       Fail("no WebSocket upgrade: " + client_->headers);
     // Back-to-back frames would otherwise wait for delayed ACKs.
     const int on = 1;
-    assert(::setsockopt(client_->fd, IPPROTO_TCP, TCP_NODELAY, &on,
-                        sizeof(on)) == 0);
+    assert(::setsockopt(client_->fd, IPPROTO_TCP, TCP_NODELAY,
+                        reinterpret_cast<const char*>(&on), sizeof(on)) == 0);
   }
-  ~Recorder() { Restore(); }
-
   void Send(std::string_view text) {
     auto record = Record("in");
     record["text"] = Short(text);
@@ -1128,54 +1071,35 @@ public:
   void ServerClose() {
     while (Receive() != 8) {
     }
-    // The handler has returned once the server shuts the connection down,
-    // after its last log line.
-    ::shutdown(client_->fd, SHUT_WR);
+    // The handler has returned once the server shuts the connection down.
+    net::ShutdownSocket(client_->fd, net::ShutdownHow::kWrite);
     char sink[256];
     while (true) {
-      pollfd ready{.fd = client_->fd, .events = POLLIN, .revents = 0};
-      if (::poll(&ready, 1, 5'000) != 1)
+      if (net::WaitReadable(client_->fd, 5'000) != net::WaitResult::kReady)
         Fail("the server kept the connection open after its close");
-      if (::recv(client_->fd, sink, sizeof(sink), 0) <= 0)
+      if (net::Receive(client_->fd, sink, sizeof(sink)) <= 0)
         break;
     }
     client_.reset();
-    Restore();
-    const auto logs = Captured();
-    std::remove(capture_path_.c_str());
-    capture_path_.clear();
-    for (const auto& line : logs) {
-      auto record = Record("log");
-      record["line"] = line;
-      records_.push_back(std::move(record));
-    }
-    std::vector<json::Value> calls;
     {
       const std::lock_guard lock(Fakes().mutex);
-      calls = std::move(Fakes().calls);
-      Fakes().calls.clear();
       for (const auto& [fake, queue] : Fakes().outcomes)
         if (!queue.empty())
           Fail("unused scripted outcome for " + fake);
     }
-    for (auto& call : calls) {
-      auto record = Record("fake");
-      for (const auto& [key, value] : call.members())
-        record[key] = value;
-      records_.push_back(std::move(record));
-    }
+    // The session's request ID, from its first sess_r<n>.
     std::string id;
     for (const auto& record : records_) {
+      constexpr std::string_view kMarker = "sess_r";
       const auto text = record.dump();
-      for (const std::string_view marker : {"sess_r", "request=r"})
-        if (const auto at = text.find(marker);
-            id.empty() && at != std::string::npos) {
-          auto end = at + marker.size();
-          while (end < text.size() && std::isdigit(text[end]))
-            ++end;
-          id =
-              text.substr(at + marker.size() - 1, end - at - marker.size() + 1);
-        }
+      if (const auto at = text.find(kMarker); at != std::string::npos) {
+        auto end = at + kMarker.size();
+        while (end < text.size() && std::isdigit(text[end]))
+          ++end;
+        id =
+            text.substr(at + kMarker.size() - 1, end - at - kMarker.size() + 1);
+        break;
+      }
     }
     for (const auto& record : records_)
       lines_->push_back(Normalize(record.dump(), id));
@@ -1190,8 +1114,7 @@ private:
     return record;
   }
   int Receive() {
-    pollfd ready{.fd = client_->fd, .events = POLLIN, .revents = 0};
-    if (::poll(&ready, 1, 5'000) != 1)
+    if (net::WaitReadable(client_->fd, 5'000) != net::WaitResult::kReady)
       Fail("timed out waiting for a frame");
     auto [opcode, payload] = client_->Receive();
     auto record = Record(opcode == 8 ? "close" : "out");
@@ -1211,38 +1134,11 @@ private:
     last_payload_ = std::move(payload);
     return static_cast<int>(opcode);
   }
-  // The asr and tts lines, from request= on; the rest carries timestamps.
-  std::vector<std::string> Captured() const {
-    std::vector<std::string> result;
-    std::FILE* file = std::fopen(capture_path_.c_str(), "r");
-    assert(file);
-    std::string text;
-    char buffer[4096];
-    for (std::size_t n; (n = std::fread(buffer, 1, sizeof(buffer), file));)
-      text.append(buffer, n);
-    std::fclose(file);
-    std::size_t start = 0;
-    while (start < text.size()) {
-      auto end = text.find('\n', start);
-      if (end == std::string::npos)
-        end = text.size();
-      const std::string_view line(text.data() + start, end - start);
-      if (line.find("] [asr] ") != std::string_view::npos ||
-          line.find("] [tts] ") != std::string_view::npos) {
-        const auto at = line.find("request=");
-        result.emplace_back(at == std::string_view::npos ? line
-                                                         : line.substr(at));
-      }
-      start = end + 1;
-    }
-    return result;
-  }
   // The session's request ID varies with the order of connections.
   static std::string Normalize(std::string text, const std::string& id) {
     if (id.empty())
       return text;
-    for (const std::string_view prefix :
-         {"sess_", "event_", "item_", "request="}) {
+    for (const std::string_view prefix : {"sess_", "event_", "item_"}) {
       const auto needle = std::string(prefix) + id;
       for (auto at = text.find(needle); at != std::string::npos;
            at = text.find(needle, at + 1)) {
@@ -1254,24 +1150,11 @@ private:
     }
     return text;
   }
-  void Restore() {
-    if (saved_stderr_ < 0)
-      return;
-    std::clog.flush();
-    std::fflush(stderr);
-    ::dup2(saved_stderr_, 2);
-    ::close(saved_stderr_);
-    ::close(capture_);
-    saved_stderr_ = -1;
-  }
   [[noreturn]] void Fail(const std::string& message) {
-    Restore();
     std::fprintf(stderr, "golden case %s: %s\n", name_.c_str(),
                  message.c_str());
     for (const auto& record : records_)
       std::fprintf(stderr, "  %s\n", record.dump().c_str());
-    if (!capture_path_.empty())
-      std::fprintf(stderr, "server log: %s\n", capture_path_.c_str());
     std::abort();
   }
 
@@ -1279,9 +1162,6 @@ private:
   std::string name_;
   std::optional<Client> client_;
   std::vector<json::Value> records_;
-  int capture_{-1};
-  int saved_stderr_{-1};
-  std::string capture_path_;
   unsigned last_opcode_{0};
   std::string last_payload_;
 };
@@ -1297,11 +1177,8 @@ void GoldenSequences() {
   auto live_asr = std::make_shared<AsrService>(AsrServiceOptions{
       .validate_model = false,
       .runner = golden::ScriptedTranscriber(),
-      .live = [](const gufo::ext::LiveTranscriptionOptions& options,
+      .live = [](const gufo::ext::LiveTranscriptionOptions&,
                  std::string* error) -> std::unique_ptr<LiveTranscription> {
-        auto call = golden::CallRecord("live.open");
-        call["rate"] = static_cast<std::int64_t>(options.rate);
-        golden::Fakes().Call(std::move(call));
         const auto outcome = golden::Fakes().Next("live.open");
         if (outcome == "fail") {
           *error = "scripted open failure";

@@ -8,10 +8,14 @@
   Names that existed already are listed in the baseline with their paths.
   Rust modules are exempt: the crate disambiguates `error.rs` or `ffi.rs`.
 - Test mirror: tests/<layer>/<component>/ names an existing src/<layer>/<component>/,
-  so a source path predicts its test path. tests/models/ and tests/families/
-  follow their own trees; the shared test directories in NOT_MIRRORED are exempt.
+  so a source path predicts its test path. A model's tests live in
+  src/models/<model>/tests/, never tests/models/; tests/families/ follows its
+  own tree, and the shared test directories in NOT_MIRRORED are exempt.
 - File size: a source over the line limit must not grow. Files that were over
-  it are listed in the baseline with their current length as their cap.
+  it are listed in the baseline with their current length as their cap. C++
+  tests under tests/ and src/models/<model>/tests/ count too, even though the
+  rest of src/models/ is excluded (vendored code does not), so a suite is
+  split by topic before it becomes a monolith.
 
 Duplicate names and file size are ratchets: the baseline only records what
 existed, so only regressions fail. A moved file fails at its new path until
@@ -34,7 +38,7 @@ CPP = {".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hip", ".hpp", ".inc"}
 
 
 # Test directories that hold shared harnesses rather than one component's tests.
-NOT_MIRRORED = {"extensions", "families", "fixtures", "functional", "models", "support", "tools"}
+NOT_MIRRORED = {"extensions", "families", "fixtures", "functional", "support", "tools"}
 
 
 def tracked_files(root, directory):
@@ -55,11 +59,20 @@ def tracked_sources(root):
     return [path for path in tracked_files(root, "src") if Path(path).suffix in RUST | CPP]
 
 
+def tracked_test_sources(root):
+    """Return the tracked C++ test sources under tests/, without vendored code."""
+    return [path for path in tracked_files(root, "tests")
+            if Path(path).suffix in CPP and "/vendor/" not in path]
+
+
 def mirror_violations(root, tests):
     """Test directories that name no source directory."""
-    missing = set()
+    missing, models = set(), False
     for path in tests:
         parts = Path(path).parts
+        if len(parts) >= 2 and parts[1] == "models":
+            models = True
+            continue
         if len(parts) < 3 or parts[1] in NOT_MIRRORED:
             continue
         mirrored = parts[1:3] if len(parts) > 3 else parts[1:2]
@@ -67,11 +80,20 @@ def mirror_violations(root, tests):
             missing.add("/".join(mirrored))
     return [f"tests/{directory}/ has no src/{directory}/. Put a component's tests in "
             f"tests/<layer>/<component>/, matching its source directory."
-            for directory in sorted(missing)]
+            for directory in sorted(missing)] + (
+        ["tests/models/ holds files. Put a model's tests in src/models/<model>/tests/, "
+         "with the model."] if models else [])
 
 
 def excluded(path, prefixes):
     return any(path.startswith(prefix) for prefix in prefixes)
+
+
+def model_test(path):
+    """A C++ test source of a model, under src/models/<model>/tests/."""
+    parts = Path(path).parts
+    return (len(parts) > 4 and parts[:2] == ("src", "models") and parts[3] == "tests"
+            and Path(path).suffix in CPP and "vendor" not in parts)
 
 
 def language_mixing(sources):
@@ -129,7 +151,7 @@ def size_violations(root, sources, baseline):
     limit, caps = rules["limit"], rules["caps"]
     violations, notes = [], []
     for path in sorted(sources):
-        if excluded(path, rules["exclude"]):
+        if excluded(path, rules["exclude"]) and not model_test(path):
             continue
         lines = line_count(root, path)
         cap = caps.get(path, limit)
@@ -146,7 +168,7 @@ def size_violations(root, sources, baseline):
     return violations, notes
 
 
-def tighten(root, sources, baseline):
+def tighten(root, sources, sized, baseline):
     """Drop entries that no longer apply and lower caps to current lengths."""
     groups = duplicate_groups(sources, baseline)
     allowed = {}
@@ -158,7 +180,7 @@ def tighten(root, sources, baseline):
     limit = baseline["file_size"]["limit"]
     caps = {}
     for path, cap in baseline["file_size"]["caps"].items():
-        if path in sources:
+        if path in sized:
             lines = line_count(root, path)
             if lines > limit:
                 caps[path] = min(cap, lines)
@@ -177,8 +199,9 @@ def main():
     root = args.root.resolve()
     baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
     sources = tracked_sources(root)
+    sized = set(sources) | set(tracked_test_sources(root))
     if args.tighten:
-        baseline = tighten(root, set(sources), baseline)
+        baseline = tighten(root, set(sources), sized, baseline)
         args.baseline.write_text(json.dumps(baseline, indent=2) + "\n", encoding="utf-8")
         print(f"[check-source-layout] tightened {args.baseline}")
     failed = False
@@ -186,7 +209,7 @@ def main():
             ("language mixing", (language_mixing(sources), [])),
             ("test mirror", (mirror_violations(root, tracked_files(root, "tests")), [])),
             ("duplicate file names", duplicate_violations(set(sources), baseline)),
-            ("file size", size_violations(root, set(sources), baseline))):
+            ("file size", size_violations(root, sized, baseline))):
         for note in notes:
             print(f"[check-source-layout] note: {note}")
         if violations:

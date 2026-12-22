@@ -33,7 +33,8 @@ except ImportError:  # hosted checks have no jsonschema
 
 REGISTRY = bench.load_registry()
 SCHEMA = json.loads(bench.schema_path().read_text(encoding="utf-8"))
-MODELS = sorted((ROOT / "docs" / "internal" / "models").glob("*/benchmarks.json"))
+# Gufo's own models, and the Loom packages its loom extension serves.
+MODELS = sorted(p for d in ("models", "loom") for p in (ROOT / "docs" / "internal" / d).glob("*/benchmarks.json"))
 HOST = "f" * 64
 CPU = "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"
 
@@ -114,6 +115,13 @@ class ValidateTest(unittest.TestCase):
         if jsonschema is not None:
             self.assertEqual(schema_errors(document), [])
 
+    def test_loom_package_is_valid(self):
+        document = minimal()
+        document["model"]["package"] = {"repo": "loom-fun/demo-loom", "revision": "a" * 40}
+        self.assertEqual(bench.validate(document, REGISTRY), [])
+        if jsonschema is not None:
+            self.assertEqual(schema_errors(document), [])
+
     def assert_rejected(self, mutate, fragment: str, schema_too: bool = True):
         document = minimal()
         mutate(document)
@@ -139,6 +147,9 @@ class ValidateTest(unittest.TestCase):
             (lambda d: d["model"].update(highlights=[]), "model.highlights"),
             (lambda d: d["model"].update(max_context=0), "model.max_context"),
             (lambda d: d["model"].update(max_nodes=0), "model.max_nodes"),
+            (lambda d: d["model"].update(package={"repo": "loom-fun/demo-loom"}), "model.package"),
+            (lambda d: d["model"].update(package={"repo": "demo", "revision": "a" * 40}), "model.package"),
+            (lambda d: d["model"].update(package={"repo": "loom-fun/demo-loom", "revision": "main"}), "model.package"),
             (lambda d: d["suites"][0].update(retired={}), "retired"),
         ]
         for mutate, fragment in cases:
@@ -460,6 +471,46 @@ class ExperimentEvidenceTest(unittest.TestCase):
             bench.write(path, document, first)
             self.assertEqual(bench.read(path, own), bench.split_evidence(document)[0])
             self.assertEqual(bench.read(path, first), document)
+
+
+class GufoCommandTest(unittest.TestCase):
+    def command(self, requires: list[str], table: str, mode: str | None = None) -> list[str]:
+        from gufo.model_bench.config import BenchConfig, TableSpec
+        from gufo.model_bench.llm import Session
+
+        config = BenchConfig(model="demo", root=ROOT, data={
+            "category": "llm", "files": {"gguf": "model", "mmproj": "projector", "draft": "drafter"},
+            "variants": {"default": {"label": "Q8_0", "requires": requires}},
+            "speculative": {"mode": "dflash2", "gufo_args": ["--dflash-model", "{draft}"]},
+            "gufo": {"llm": ["--think", "off"]}})
+        config.files = {"gguf": {"default": Path("/m/model.gguf")}, "mmproj": {"default": Path("/m/mmproj.gguf")},
+                        "draft": {"default": Path("/m/draft.gguf")}}
+        session = Session(config, "gufo", gufo_binary=Path("gufo"), reference_binary="llama-server", source={},
+                          fingerprint=None, log_dir=Path("logs"), document="", todo_only=False)
+        return session.gufo_command(TableSpec(table, table, None, {}), mode=mode, context=4096, sessions=1, port=1)
+
+    def test_projector_follows_the_variant_requirement(self):
+        # LFM3-VL serves only with its projector: text tables load it too, once.
+        for table, mode in (("single-ar", "ar"), ("single-drafter", "dflash2"), ("multi-drafter", "dflash2")):
+            command = self.command(["gguf", "mmproj"], table, mode)
+            self.assertEqual(command.count("--mmproj"), 1, table)
+            self.assertEqual(command[command.index("--mmproj") + 1], str(Path("/m/mmproj.gguf")))
+        self.assertIn(str(Path("/m/draft.gguf")), self.command(["gguf", "mmproj"], "single-drafter", "dflash2"))
+        # A text model loads it only for the image-encoder table.
+        self.assertNotIn("--mmproj", self.command(["gguf"], "single-ar", "ar"))
+        self.assertEqual(self.command(["gguf"], "image-encoder").count("--mmproj"), 1)
+        self.assertEqual(self.command(["gguf", "mmproj"], "image-encoder").count("--mmproj"), 1)
+
+    def test_shared_files_serve_a_multi_variant_table(self):
+        # `--gguf PATH` without a variant serves a table of no variant (loading) of a q4/q8 model.
+        config = load_config(ROOT, "qwen3.8-27b")
+        config.files = {"gguf": {"*": Path("/m/model.gguf")}}
+        from gufo.model_bench.llm import Session
+        session = Session(config, "gufo", gufo_binary=Path("gufo"), reference_binary="llama-server", source={},
+                          fingerprint=None, log_dir=Path("logs"), document="", todo_only=False)
+        command = session.gufo_command(config.table("loading"), mode="ar", context=4096, sessions=1, port=1)
+        self.assertEqual(command[command.index("--model") + 1], str(Path("/m/model.gguf")))
+        self.assertNotIn("--mmproj", command)
 
 
 class StoreTest(unittest.TestCase):

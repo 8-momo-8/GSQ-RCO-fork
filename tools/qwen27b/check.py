@@ -60,7 +60,7 @@ def main() -> None:
     ]
     if args.suite == "reference":
         commands.append([
-            str(ROOT / "build/gpu-test/tests/models/qwen27b/qwen27b_target_test"),
+            str(ROOT / "build/gpu-test/src/models/qwen/tests/qwen27b/qwen27b_target_test"),
             environment["GUFO_QWEN27B_MODEL"], str(args.reference_model.resolve()),
         ])
     else:
@@ -70,7 +70,8 @@ def main() -> None:
         if args.suite in ("model", "all"):
             names.append("qwen27b.cli")
         commands.append(["ctest", "--test-dir", "build/gpu-test", "-R",
-                         "^(" + "|".join(names) + ")$",
+                         # A doctest suite registers <suite>.<case>.
+                         "^(" + "|".join(names) + r")(\..+)?$",
                          "--output-on-failure", "--stop-on-failure", "--no-tests=error"])
         if args.suite in ("kernels", "all"):
             # This existing tool compares the optimized resident recurrence

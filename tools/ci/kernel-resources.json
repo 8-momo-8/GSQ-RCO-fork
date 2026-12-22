@@ -144,13 +144,13 @@
   "_ZN12qwen4exp_mmqL21group_moe_batch_splitEPKiPiii": {
    "max_scratch": 76
   },
-  "_ZN12qwen4exp_mmqL25mul_mat_vec_moe_down_runsILNS_9ggml_typeE13ELi8ELi1ELi2EEEvPKvPKNS_10block_q8_1EPKiS8_S8_Pfiii": {
+  "_ZN12qwen4exp_mmqL25mul_mat_vec_moe_down_runsILNS_9ggml_typeE13ELi8ELi1ELi2ELb0ELb0EEEvPKvPKNS_10block_q8_1EPKiS8_S8_Pfiii": {
    "max_scratch": 36
   },
-  "_ZN12qwen4exp_mmqL25mul_mat_vec_moe_down_runsILNS_9ggml_typeE13ELi8ELi2ELi2EEEvPKvPKNS_10block_q8_1EPKiS8_S8_Pfiii": {
+  "_ZN12qwen4exp_mmqL25mul_mat_vec_moe_down_runsILNS_9ggml_typeE13ELi8ELi2ELi2ELb0ELb0EEEvPKvPKNS_10block_q8_1EPKiS8_S8_Pfiii": {
    "max_scratch": 576
   },
-  "_ZN12qwen4exp_mmqL25mul_mat_vec_moe_down_runsILNS_9ggml_typeE14ELi8ELi2ELi2EEEvPKvPKNS_10block_q8_1EPKiS8_S8_Pfiii": {
+  "_ZN12qwen4exp_mmqL25mul_mat_vec_moe_down_runsILNS_9ggml_typeE14ELi8ELi2ELi2ELb0ELb0EEEvPKvPKNS_10block_q8_1EPKiS8_S8_Pfiii": {
    "max_scratch": 44
   },
   "_ZN12qwen4exp_mmqL28mul_mat_vec_moe_grouped_rowsILNS_9ggml_typeE8ELi10ELi4ELb0EEEvPKvS3_PKNS_10block_q8_1EPKiS8_Pfiiii": {
@@ -1008,6 +1008,9 @@
   "_ZN4gufo6models9nemochonk2nc12_GLOBAL__N_121IndexerScoreMmaKernelEPKfS5_fPK6__halfiiiPfi": {
    "max_scratch": 112
   },
+  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_113GdpMegaKernelILi4ELb1ELb0EEEvNS2_11GdpMegaArgsE": {
+   "max_scratch": 12
+  },
   "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_113MoeRegWKernelILi5ELb1ELi16ELi128ELb0ELb0ELb0ELb1ELb0ELb0EEEvNS3_8GemmArgsE": {
    "max_scratch": 52
   },
@@ -1028,6 +1031,12 @@
   },
   "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_114MoeGroupKernelEPKiiibPiP15HIP_vector_typeIiLj4EES6_": {
    "max_scratch": 272
+  },
+  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_120AttentionLanesKernelEPKfiNS2_9AttnLanesEPKiS8_iiPfS9_i": {
+   "max_scratch": 80
+  },
+  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_127AttentionSplitCombineKernelEPKfiPK6__halfS8_iPKiSA_iiPfSB_ii": {
+   "max_scratch": 80
   },
   "_ZN4gufo6models9qwen3_asr3hip12_GLOBAL__N_128SegmentedSelfAttentionKernelILb1EEEvPKfS6_S6_PfP12hip_bfloat16mmmm": {
    "max_scratch": 272

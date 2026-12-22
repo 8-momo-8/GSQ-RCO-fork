@@ -16,6 +16,8 @@
 
 #include "src/families/qwen/kernels/ops/token.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/runtime/hip/arch.hpp"
+#include "tests/support/parallel_for.hpp"
 
 namespace q = gufo::models::qwen4exp::rocm;
 namespace {
@@ -74,42 +76,44 @@ Experts MakeQ4K(std::size_t e, std::size_t m, std::size_t k,
   const std::size_t blocks = e * m * (k / 256);
   w.packed.resize(blocks * 144);
   w.values.resize(e * m * k);
-  for (std::size_t b = 0; b < blocks; ++b) {
-    std::uint8_t* blk = w.packed.data() + b * 144;
-    const __half d = __float2half(Uniform(&seed, 0.02F) + 0.03F);
-    const __half dmin = __float2half(Uniform(&seed, 0.01F) + 0.015F);
-    std::memcpy(blk, &d, 2);
-    std::memcpy(blk + 2, &dmin, 2);
-    std::uint8_t sc[8];
-    std::uint8_t mn[8];
-    for (int i = 0; i < 8; ++i) {
-      sc[i] = static_cast<std::uint8_t>(NextRandom(&seed) % 64);
-      mn[i] = static_cast<std::uint8_t>(NextRandom(&seed) % 64);
-    }
-    std::uint8_t* scales = blk + 4;
-    for (int i = 0; i < 4; ++i) {
-      scales[i] = static_cast<std::uint8_t>(sc[i] | ((sc[i + 4] >> 4) << 6));
-      scales[i + 4] =
-          static_cast<std::uint8_t>(mn[i] | ((mn[i + 4] >> 4) << 6));
-      scales[i + 8] = static_cast<std::uint8_t>((sc[i + 4] & 0xF) |
-                                                ((mn[i + 4] & 0xF) << 4));
-    }
-    std::uint8_t* qs = blk + 16;
-    for (int i = 0; i < 128; ++i) {
-      qs[i] = static_cast<std::uint8_t>(NextRandom(&seed) & 0xFF);
-    }
-    const float df = __half2float(d);
-    const float mf = __half2float(dmin);
-    for (int j = 0; j < 256; ++j) {
-      const int sb32 = j / 32;
-      const int base = (sb32 / 2) * 32 + (j % 32);
-      const int shift = 4 * (sb32 & 1);
-      const int code = (qs[base] >> shift) & 0xF;
-      w.values[b * 256 + j] =
-          df * static_cast<float>(sc[sb32]) * static_cast<float>(code) -
-          mf * static_cast<float>(mn[sb32]);
-    }
-  }
+  gufo::test::ParallelXorShift32Blocks(
+      blocks, seed, 146, [&](std::size_t b, std::uint32_t* state) {
+        std::uint8_t* blk = w.packed.data() + b * 144;
+        const __half d = __float2half(Uniform(state, 0.02F) + 0.03F);
+        const __half dmin = __float2half(Uniform(state, 0.01F) + 0.015F);
+        std::memcpy(blk, &d, 2);
+        std::memcpy(blk + 2, &dmin, 2);
+        std::uint8_t sc[8];
+        std::uint8_t mn[8];
+        for (int i = 0; i < 8; ++i) {
+          sc[i] = static_cast<std::uint8_t>(NextRandom(state) % 64);
+          mn[i] = static_cast<std::uint8_t>(NextRandom(state) % 64);
+        }
+        std::uint8_t* scales = blk + 4;
+        for (int i = 0; i < 4; ++i) {
+          scales[i] =
+              static_cast<std::uint8_t>(sc[i] | ((sc[i + 4] >> 4) << 6));
+          scales[i + 4] =
+              static_cast<std::uint8_t>(mn[i] | ((mn[i + 4] >> 4) << 6));
+          scales[i + 8] = static_cast<std::uint8_t>((sc[i + 4] & 0xF) |
+                                                    ((mn[i + 4] & 0xF) << 4));
+        }
+        std::uint8_t* qs = blk + 16;
+        for (int i = 0; i < 128; ++i) {
+          qs[i] = static_cast<std::uint8_t>(NextRandom(state) & 0xFF);
+        }
+        const float df = __half2float(d);
+        const float mf = __half2float(dmin);
+        for (int j = 0; j < 256; ++j) {
+          const int sb32 = j / 32;
+          const int base = (sb32 / 2) * 32 + (j % 32);
+          const int shift = 4 * (sb32 & 1);
+          const int code = (qs[base] >> shift) & 0xF;
+          w.values[b * 256 + j] =
+              df * static_cast<float>(sc[sb32]) * static_cast<float>(code) -
+              mf * static_cast<float>(mn[sb32]);
+        }
+      });
   return w;
 }
 
@@ -120,47 +124,49 @@ Experts MakeQ5K(std::size_t e, std::size_t m, std::size_t k,
   const std::size_t blocks = e * m * (k / 256);
   w.packed.resize(blocks * 176);
   w.values.resize(e * m * k);
-  for (std::size_t b = 0; b < blocks; ++b) {
-    std::uint8_t* blk = w.packed.data() + b * 176;
-    const __half d = __float2half(Uniform(&seed, 0.02F) + 0.03F);
-    const __half dmin = __float2half(Uniform(&seed, 0.01F) + 0.015F);
-    std::memcpy(blk, &d, 2);
-    std::memcpy(blk + 2, &dmin, 2);
-    std::uint8_t sc[8];
-    std::uint8_t mn[8];
-    for (int i = 0; i < 8; ++i) {
-      sc[i] = static_cast<std::uint8_t>(NextRandom(&seed) % 64);
-      mn[i] = static_cast<std::uint8_t>(NextRandom(&seed) % 64);
-    }
-    std::uint8_t* scales = blk + 4;
-    for (int i = 0; i < 4; ++i) {
-      scales[i] = static_cast<std::uint8_t>(sc[i] | ((sc[i + 4] >> 4) << 6));
-      scales[i + 4] =
-          static_cast<std::uint8_t>(mn[i] | ((mn[i + 4] >> 4) << 6));
-      scales[i + 8] = static_cast<std::uint8_t>((sc[i + 4] & 0xF) |
-                                                ((mn[i + 4] & 0xF) << 4));
-    }
-    std::uint8_t* qh = blk + 16;
-    for (int i = 0; i < 32; ++i) {
-      qh[i] = static_cast<std::uint8_t>(NextRandom(&seed) & 0xFF);
-    }
-    std::uint8_t* qs = blk + 48;
-    for (int i = 0; i < 128; ++i) {
-      qs[i] = static_cast<std::uint8_t>(NextRandom(&seed) & 0xFF);
-    }
-    const float df = __half2float(d);
-    const float mf = __half2float(dmin);
-    for (int j = 0; j < 256; ++j) {
-      const int sb32 = j / 32;
-      const int base = (sb32 / 2) * 32 + (j % 32);
-      const int shift = 4 * (sb32 & 1);
-      const int code =
-          ((qs[base] >> shift) & 0xF) | (((qh[j % 32] >> sb32) & 1) << 4);
-      w.values[b * 256 + j] =
-          df * static_cast<float>(sc[sb32]) * static_cast<float>(code) -
-          mf * static_cast<float>(mn[sb32]);
-    }
-  }
+  gufo::test::ParallelXorShift32Blocks(
+      blocks, seed, 178, [&](std::size_t b, std::uint32_t* state) {
+        std::uint8_t* blk = w.packed.data() + b * 176;
+        const __half d = __float2half(Uniform(state, 0.02F) + 0.03F);
+        const __half dmin = __float2half(Uniform(state, 0.01F) + 0.015F);
+        std::memcpy(blk, &d, 2);
+        std::memcpy(blk + 2, &dmin, 2);
+        std::uint8_t sc[8];
+        std::uint8_t mn[8];
+        for (int i = 0; i < 8; ++i) {
+          sc[i] = static_cast<std::uint8_t>(NextRandom(state) % 64);
+          mn[i] = static_cast<std::uint8_t>(NextRandom(state) % 64);
+        }
+        std::uint8_t* scales = blk + 4;
+        for (int i = 0; i < 4; ++i) {
+          scales[i] =
+              static_cast<std::uint8_t>(sc[i] | ((sc[i + 4] >> 4) << 6));
+          scales[i + 4] =
+              static_cast<std::uint8_t>(mn[i] | ((mn[i + 4] >> 4) << 6));
+          scales[i + 8] = static_cast<std::uint8_t>((sc[i + 4] & 0xF) |
+                                                    ((mn[i + 4] & 0xF) << 4));
+        }
+        std::uint8_t* qh = blk + 16;
+        for (int i = 0; i < 32; ++i) {
+          qh[i] = static_cast<std::uint8_t>(NextRandom(state) & 0xFF);
+        }
+        std::uint8_t* qs = blk + 48;
+        for (int i = 0; i < 128; ++i) {
+          qs[i] = static_cast<std::uint8_t>(NextRandom(state) & 0xFF);
+        }
+        const float df = __half2float(d);
+        const float mf = __half2float(dmin);
+        for (int j = 0; j < 256; ++j) {
+          const int sb32 = j / 32;
+          const int base = (sb32 / 2) * 32 + (j % 32);
+          const int shift = 4 * (sb32 & 1);
+          const int code =
+              ((qs[base] >> shift) & 0xF) | (((qh[j % 32] >> sb32) & 1) << 4);
+          w.values[b * 256 + j] =
+              df * static_cast<float>(sc[sb32]) * static_cast<float>(code) -
+              mf * static_cast<float>(mn[sb32]);
+        }
+      });
   return w;
 }
 
@@ -172,41 +178,44 @@ Experts MakeQ6K(std::size_t e, std::size_t m, std::size_t k,
   const std::size_t blocks = e * m * (k / 256);
   w.packed.resize(blocks * 210);
   w.values.resize(e * m * k);
-  for (std::size_t b = 0; b < blocks; ++b) {
-    std::uint8_t* blk = w.packed.data() + b * 210;
-    for (int i = 0; i < 192; ++i)
-      blk[i] = static_cast<std::uint8_t>(NextRandom(&seed) & 0xFF);
-    auto* sc = reinterpret_cast<std::int8_t*>(blk + 192);
-    for (int i = 0; i < 16; ++i)
-      sc[i] = static_cast<std::int8_t>(
-          static_cast<int>(NextRandom(&seed) % 97) - 48);
-    const __half d = __float2half(Uniform(&seed, 0.0005F) + 0.001F);
-    std::memcpy(blk + 208, &d, 2);
-    const float df = __half2float(d);
-    const std::uint8_t* ql = blk;
-    const std::uint8_t* qh = blk + 128;
-    float* y = w.values.data() + b * 256;
-    for (int n = 0; n < 2; ++n) {
-      for (int l = 0; l < 32; ++l) {
-        const int is = l / 16;
-        const int q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
-        const int q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
-        const int q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-        const int q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-        y[l + 0] = df * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
-        y[l + 32] =
-            df * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
-        y[l + 64] =
-            df * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
-        y[l + 96] =
-            df * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
-      }
-      y += 128;
-      ql += 64;
-      qh += 32;
-      sc += 8;
-    }
-  }
+  gufo::test::ParallelXorShift32Blocks(
+      blocks, seed, 209, [&](std::size_t b, std::uint32_t* state) {
+        std::uint8_t* blk = w.packed.data() + b * 210;
+        for (int i = 0; i < 192; ++i)
+          blk[i] = static_cast<std::uint8_t>(NextRandom(state) & 0xFF);
+        auto* sc = reinterpret_cast<std::int8_t*>(blk + 192);
+        for (int i = 0; i < 16; ++i)
+          sc[i] = static_cast<std::int8_t>(
+              static_cast<int>(NextRandom(state) % 97) - 48);
+        const __half d = __float2half(Uniform(state, 0.0005F) + 0.001F);
+        std::memcpy(blk + 208, &d, 2);
+        const float df = __half2float(d);
+        const std::uint8_t* ql = blk;
+        const std::uint8_t* qh = blk + 128;
+        float* y = w.values.data() + b * 256;
+        for (int n = 0; n < 2; ++n) {
+          for (int l = 0; l < 32; ++l) {
+            const int is = l / 16;
+            const int q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+            const int q2 =
+                ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            const int q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            const int q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+            y[l + 0] =
+                df * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+            y[l + 32] =
+                df * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+            y[l + 64] =
+                df * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+            y[l + 96] =
+                df * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+          }
+          y += 128;
+          ql += 64;
+          qh += 32;
+          sc += 8;
+        }
+      });
   return w;
 }
 
@@ -217,26 +226,27 @@ Experts MakeQ5_1(std::size_t e, std::size_t m, std::size_t k,
   const std::size_t blocks = e * m * (k / 32);
   w.packed.resize(blocks * 24);
   w.values.resize(e * m * k);
-  for (std::size_t b = 0; b < blocks; ++b) {
-    std::uint8_t* blk = w.packed.data() + b * 24;
-    const __half d = __float2half(Uniform(&seed, 0.02F) + 0.03F);
-    const __half mn = __float2half(Uniform(&seed, 0.5F));
-    std::memcpy(blk, &d, 2);
-    std::memcpy(blk + 2, &mn, 2);
-    const std::uint32_t qh = NextRandom(&seed);
-    std::memcpy(blk + 4, &qh, 4);
-    std::uint8_t* qs = blk + 8;
-    for (int i = 0; i < 16; ++i) {
-      qs[i] = static_cast<std::uint8_t>(NextRandom(&seed) & 0xFF);
-    }
-    const float df = __half2float(d);
-    const float mf = __half2float(mn);
-    for (int j = 0; j < 32; ++j) {
-      const int low = j < 16 ? (qs[j] & 0xF) : (qs[j - 16] >> 4);
-      const int code = low | (static_cast<int>((qh >> j) & 1U) << 4);
-      w.values[b * 32 + j] = df * static_cast<float>(code) + mf;
-    }
-  }
+  gufo::test::ParallelXorShift32Blocks(
+      blocks, seed, 19, [&](std::size_t b, std::uint32_t* state) {
+        std::uint8_t* blk = w.packed.data() + b * 24;
+        const __half d = __float2half(Uniform(state, 0.02F) + 0.03F);
+        const __half mn = __float2half(Uniform(state, 0.5F));
+        std::memcpy(blk, &d, 2);
+        std::memcpy(blk + 2, &mn, 2);
+        const std::uint32_t qh = NextRandom(state);
+        std::memcpy(blk + 4, &qh, 4);
+        std::uint8_t* qs = blk + 8;
+        for (int i = 0; i < 16; ++i) {
+          qs[i] = static_cast<std::uint8_t>(NextRandom(state) & 0xFF);
+        }
+        const float df = __half2float(d);
+        const float mf = __half2float(mn);
+        for (int j = 0; j < 32; ++j) {
+          const int low = j < 16 ? (qs[j] & 0xF) : (qs[j - 16] >> 4);
+          const int code = low | (static_cast<int>((qh >> j) & 1U) << 4);
+          w.values[b * 32 + j] = df * static_cast<float>(code) + mf;
+        }
+      });
   return w;
 }
 
@@ -250,41 +260,44 @@ Experts MakeQuantizedQ5_1(std::size_t e, std::size_t m, std::size_t k,
   w.packed.resize(blocks * 24);
   w.values.resize(e * m * k);
   constexpr float kTwoPi = 6.28318530717958647692F;
-  for (std::size_t b = 0; b < blocks; ++b) {
-    float x[32];
-    for (float& v : x) {
-      const float u1 =
-          (static_cast<float>(NextRandom(&seed) >> 8) + 1.0F) / 16777217.0F;
-      const float u2 = static_cast<float>(NextRandom(&seed) >> 8) / 16777216.0F;
-      v = 0.02F * std::sqrt(-2.0F * std::log(u1)) * std::cos(kTwoPi * u2);
-    }
-    const float lo = *std::min_element(x, x + 32);
-    const float hi = *std::max_element(x, x + 32);
-    const float scale = (hi - lo) / 31.0F;
-    const float inverse = scale != 0.0F ? 1.0F / scale : 0.0F;
-    std::uint8_t* blk = w.packed.data() + b * 24;
-    const __half d = __float2half(scale);
-    const __half mn = __float2half(lo);
-    std::memcpy(blk, &d, 2);
-    std::memcpy(blk + 2, &mn, 2);
-    std::uint32_t qh = 0;
-    std::uint8_t* qs = blk + 8;
-    int codes[32];
-    for (int j = 0; j < 32; ++j) {
-      codes[j] = std::min(31, static_cast<int>((x[j] - lo) * inverse + 0.5F));
-      qh |= static_cast<std::uint32_t>(codes[j] >> 4) << j;
-    }
-    for (int j = 0; j < 16; ++j) {
-      qs[j] = static_cast<std::uint8_t>((codes[j] & 0xF) |
-                                        ((codes[j + 16] & 0xF) << 4));
-    }
-    std::memcpy(blk + 4, &qh, 4);
-    const float df = __half2float(d);
-    const float mf = __half2float(mn);
-    for (int j = 0; j < 32; ++j) {
-      w.values[b * 32 + j] = df * static_cast<float>(codes[j]) + mf;
-    }
-  }
+  gufo::test::ParallelXorShift32Blocks(
+      blocks, seed, 64, [&](std::size_t b, std::uint32_t* state) {
+        float x[32];
+        for (float& v : x) {
+          const float u1 =
+              (static_cast<float>(NextRandom(state) >> 8) + 1.0F) / 16777217.0F;
+          const float u2 =
+              static_cast<float>(NextRandom(state) >> 8) / 16777216.0F;
+          v = 0.02F * std::sqrt(-2.0F * std::log(u1)) * std::cos(kTwoPi * u2);
+        }
+        const float lo = *std::min_element(x, x + 32);
+        const float hi = *std::max_element(x, x + 32);
+        const float scale = (hi - lo) / 31.0F;
+        const float inverse = scale != 0.0F ? 1.0F / scale : 0.0F;
+        std::uint8_t* blk = w.packed.data() + b * 24;
+        const __half d = __float2half(scale);
+        const __half mn = __float2half(lo);
+        std::memcpy(blk, &d, 2);
+        std::memcpy(blk + 2, &mn, 2);
+        std::uint32_t qh = 0;
+        std::uint8_t* qs = blk + 8;
+        int codes[32];
+        for (int j = 0; j < 32; ++j) {
+          codes[j] =
+              std::min(31, static_cast<int>((x[j] - lo) * inverse + 0.5F));
+          qh |= static_cast<std::uint32_t>(codes[j] >> 4) << j;
+        }
+        for (int j = 0; j < 16; ++j) {
+          qs[j] = static_cast<std::uint8_t>((codes[j] & 0xF) |
+                                            ((codes[j + 16] & 0xF) << 4));
+        }
+        std::memcpy(blk + 4, &qh, 4);
+        const float df = __half2float(d);
+        const float mf = __half2float(mn);
+        for (int j = 0; j < 32; ++j) {
+          w.values[b * 32 + j] = df * static_cast<float>(codes[j]) + mf;
+        }
+      });
   return w;
 }
 
@@ -295,17 +308,18 @@ Experts MakeQ8_0(std::size_t e, std::size_t m, std::size_t k,
   const std::size_t blocks = e * m * (k / 32);
   w.packed.resize(blocks * 34);
   w.values.resize(e * m * k);
-  for (std::size_t b = 0; b < blocks; ++b) {
-    std::uint8_t* blk = w.packed.data() + b * 34;
-    const __half d = __float2half(Uniform(&seed, 0.02F) + 0.03F);
-    std::memcpy(blk, &d, 2);
-    const float df = __half2float(d);
-    for (int j = 0; j < 32; ++j) {
-      const auto q = static_cast<std::int8_t>(NextRandom(&seed) & 0xFF);
-      blk[2 + j] = static_cast<std::uint8_t>(q);
-      w.values[b * 32 + j] = df * static_cast<float>(q);
-    }
-  }
+  gufo::test::ParallelXorShift32Blocks(
+      blocks, seed, 33, [&](std::size_t b, std::uint32_t* state) {
+        std::uint8_t* blk = w.packed.data() + b * 34;
+        const __half d = __float2half(Uniform(state, 0.02F) + 0.03F);
+        std::memcpy(blk, &d, 2);
+        const float df = __half2float(d);
+        for (int j = 0; j < 32; ++j) {
+          const auto q = static_cast<std::int8_t>(NextRandom(state) & 0xFF);
+          blk[2 + j] = static_cast<std::uint8_t>(q);
+          w.values[b * 32 + j] = df * static_cast<float>(q);
+        }
+      });
   return w;
 }
 
@@ -577,16 +591,30 @@ Result Run(q::WeightType type, std::size_t n_tokens, std::size_t used,
   }
 
   Result r{0.0, 0.0, 0.0, 0.0};
+  // The F64 dots run on worker threads a block of slots at a time, each in
+  // its serial order; the comparisons below then fold them in slot order, so
+  // every result and the NMSE sum keep their serial bits.
+  constexpr std::size_t kRefSlots = 256;
+  std::vector<double> refs(std::min(slots, kRefSlots) * m);
   for (std::size_t s = 0; s < slots; ++s) {
-    const std::size_t t = s / used;
-    const std::int32_t e = ids[s];
+    if (s % kRefSlots == 0) {
+      const std::size_t first = s;
+      const std::size_t count = std::min(kRefSlots, slots - first) * m;
+      gufo::test::ParallelFor(count, [&](std::size_t j) {
+        const std::size_t slot = first + j / m;
+        const std::size_t row = j % m;
+        const float* wr = w.values.data() +
+                          (static_cast<std::size_t>(ids[slot]) * m + row) * k;
+        const float* xr = x.data() + slot / used * k;
+        double ref = 0.0;
+        for (std::size_t i = 0; i < k; ++i) {
+          ref += static_cast<double>(wr[i]) * xr[i];
+        }
+        refs[j] = ref;
+      });
+    }
     for (std::size_t row = 0; row < m; ++row) {
-      double ref = 0.0;
-      const float* wr = w.values.data() + (e * m + row) * k;
-      const float* xr = x.data() + t * k;
-      for (std::size_t i = 0; i < k; ++i) {
-        ref += static_cast<double>(wr[i]) * xr[i];
-      }
+      const double ref = refs[(s % kRefSlots) * m + row];
       const float f = f16[s * m + row];
       if (!std::isfinite(f)) {
         throw std::runtime_error("routed F16 output is not finite");
@@ -731,17 +759,22 @@ void ReportVectorAccuracy() {
   }
 }
 
-void CheckVectorGrouping(bool down = false) {
+enum class VectorShape { kGate, kDown, kNarrowGate };
+
+void CheckVectorGrouping(VectorShape shape) {
   constexpr int experts = 8;
-  const int cols = down ? 640 : 2560;
-  const int tokens = down ? 640 : 64;
-  const int used = down ? 1 : 3;
+  const bool down = shape == VectorShape::kDown;
+  const bool narrow = shape == VectorShape::kNarrowGate;
+  const int cols = down ? 640 : narrow ? 2048 : 2560;
+  const int tokens = down ? 640 : narrow ? 8 : 64;
+  const int used = down ? 1 : narrow ? 8 : 3;
   constexpr std::size_t guard = 16;
   constexpr float poison = -1234567.0F;
   const std::vector<q::WeightType> formats =
-      down ? std::vector{q::WeightType::kQ5_1, q::WeightType::kQ8_0}
-           : std::vector{q::WeightType::kQ4_K, q::WeightType::kQ5_K,
-                         q::WeightType::kQ5_1, q::WeightType::kQ8_0};
+      down     ? std::vector{q::WeightType::kQ5_1, q::WeightType::kQ8_0}
+      : narrow ? std::vector{q::WeightType::kQ4_K, q::WeightType::kQ5_K}
+               : std::vector{q::WeightType::kQ4_K, q::WeightType::kQ5_K,
+                             q::WeightType::kQ5_1, q::WeightType::kQ8_0};
   std::vector<float> x(tokens * cols);
   std::uint32_t seed = 37;
   // Mix ordinary and small activations: saturated SwiGLU alone misses
@@ -761,7 +794,9 @@ void CheckVectorGrouping(bool down = false) {
   }
   auto* dx = Upload(x);
   auto* di = Upload(ids);
-  for (int rows : {down ? 2560 : 64, down ? 2561 : 65}) {
+  const int first_rows = down ? 2560 : narrow ? 512 : 64;
+  const int last_rows = narrow ? first_rows : first_rows + 1;
+  for (int rows = first_rows; rows <= last_rows; ++rows) {
     std::vector<Experts> weights, paired_weights;
     if (down) {
       weights = {MakeQ5_1(experts, rows, cols, 17),
@@ -769,12 +804,16 @@ void CheckVectorGrouping(bool down = false) {
       paired_weights = {MakeQ5_1(experts, rows, cols, 79),
                         MakeQ8_0(experts, rows, cols, 83)};
     } else {
-      weights = {
-          MakeQ4K(experts, rows, cols, 11), MakeQ5K(experts, rows, cols, 13),
-          MakeQ5_1(experts, rows, cols, 17), MakeQ8_0(experts, rows, cols, 23)};
-      paired_weights = {
-          MakeQ4K(experts, rows, cols, 71), MakeQ5K(experts, rows, cols, 73),
-          MakeQ5_1(experts, rows, cols, 79), MakeQ8_0(experts, rows, cols, 83)};
+      weights = {MakeQ4K(experts, rows, cols, 11),
+                 MakeQ5K(experts, rows, cols, 13)};
+      paired_weights = {MakeQ4K(experts, rows, cols, 71),
+                        MakeQ5K(experts, rows, cols, 73)};
+      if (!narrow) {
+        weights.push_back(MakeQ5_1(experts, rows, cols, 17));
+        weights.push_back(MakeQ8_0(experts, rows, cols, 23));
+        paired_weights.push_back(MakeQ5_1(experts, rows, cols, 79));
+        paired_weights.push_back(MakeQ8_0(experts, rows, cols, 83));
+      }
     }
     const std::size_t count = tokens * used * rows;
     const std::vector<float> dirty(count + 2 * guard, poison);
@@ -832,6 +871,8 @@ void CheckVectorGrouping(bool down = false) {
                              30, 40, 79, 80, 160, 319, 640}
                : std::vector{2, 3, 4, 7, 8, 9, 16, 31, 32, 33, 64};
       for (int n : widths) {
+        if (n > tokens)
+          break;
         CheckHip(hipMemcpy(batch, dirty.data(), dirty.size() * sizeof(float),
                            hipMemcpyHostToDevice),
                  "poison batched output");
@@ -874,7 +915,7 @@ void CheckVectorGrouping(bool down = false) {
         q::Swiglu(scalar + guard, paired_scalar + guard, count, nullptr);
         const auto gated_reference = Download(scalar, dirty.size());
         const auto gated_widths =
-            !down && formats[f] == q::WeightType::kQ4_K
+            !down && !narrow && formats[f] == q::WeightType::kQ4_K
                 ? std::vector{1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 31, 32, 33, 64}
                 : std::vector{1, 2, 3, 4, 5, 6, 7, 8};
         for (int n : gated_widths) {
@@ -981,6 +1022,8 @@ void CheckGatedDecodeShape() {
     for (int t = 0; t < tokens; ++t)
       for (int j = 0; j < used; ++j)
         ids[t * used + j] = (t * 3 + j * 7) % experts;
+    ids[1] = -1;
+    ids[2] = ids[0];
     auto* wa = Upload(a.packed);
     auto* wb = Upload(b.packed);
     auto* dx = Upload(x);
@@ -996,6 +1039,7 @@ void CheckGatedDecodeShape() {
         throw std::runtime_error("single-token gated launch failed");
     const auto reference = Download(single, count);
     for (int n = 2; n <= tokens; ++n) {
+      CheckHip(hipMemset(batch, 0xff, count * sizeof(float)), "hipMemset");
       if (qwen4exp_mmq_moe_gated_vec(static_cast<int>(type), wa, wb, dx, di,
                                      batch, rows, cols, n, experts, used,
                                      nullptr))
@@ -1023,8 +1067,54 @@ void CheckGatedDecodeShape() {
   }
 }
 
-/// Verification batches past eight rows (Qwen4's 512 x 2048 gate/up, top-8)
-/// take the split routes: a row's gate/up output must equal its single-token
+// Wide Q8_0 uses per-slot masks, even when RouterBatch has already written
+// split groups for the same ids. Check both ends of its 9..16-row range.
+void CheckWideQ8Routing() {
+  constexpr int used = 8, rows = 64, cols = 512, tokens = 16;
+  constexpr int slots = tokens * used;
+  constexpr int type = static_cast<int>(q::WeightType::kQ8_0);
+  auto* gate = Upload(MakeQ8_0(used, rows, cols, 101).packed);
+  auto* up = Upload(MakeQ8_0(used, rows, cols, 202).packed);
+  std::vector<float> x(tokens * cols);
+  std::uint32_t seed = 77;
+  for (auto& v : x)
+    v = Uniform(&seed, 0.05F);
+  auto* dx = Upload(x);
+  // Every token uses all eight experts. The split records occupy only the
+  // start of each list, not the grouped kernel's anchor count.
+  auto* router = Upload(std::vector<float>(used * cols));
+  auto* logits = Upload(std::vector<float>(slots));
+  auto* weights = Upload(std::vector<float>(slots));
+  auto* ids = Upload(std::vector<std::int32_t>(slots));
+  auto* groups = Upload(std::vector<std::int32_t>(2 + 2 * slots * 18));
+  auto* order = Upload(std::vector<std::int32_t>(3 * slots + 1));
+  auto* state = Upload(std::vector<std::uint8_t>(q::RouterBatchStateBytes()));
+  auto* reference = Upload(std::vector<float>(slots * rows));
+  auto* routed = Upload(std::vector<float>(slots * rows));
+  for (int n : {9, tokens}) {
+    const auto count = n * used * rows;
+    CheckHip(hipMemset(routed, 0xff, count * sizeof(float)), "clear routed");
+    if (!q::RouterBatch(router, q::WeightType::kF32, dx, logits, ids, weights,
+                        n, used, cols, used, used, used, state, groups, order,
+                        nullptr) ||
+        qwen4exp_mmq_moe_gated_vec(type, gate, up, dx, ids, reference, rows,
+                                   cols, n, used, used, nullptr) ||
+        qwen4exp_mmq_moe_gated_vec_routed(type, gate, up, dx, nullptr, ids,
+                                          groups, routed, rows, cols, n, used,
+                                          used, nullptr))
+      throw std::runtime_error("wide routed Q8_0 launch failed");
+    if (std::memcmp(Download(reference, count).data(),
+                    Download(routed, count).data(), count * sizeof(float)))
+      throw std::runtime_error("wide routed Q8_0 changed the gated output");
+  }
+  for (void* p :
+       std::array<void*, 12>{gate, up, dx, router, logits, weights, ids, groups,
+                             order, state, reference, routed})
+    CheckHip(hipFree(p), "wide Q8_0 free");
+}
+
+/// Check both sides of the grouped and split-route dispatch boundaries.
+/// A row's gate/up output must equal its single-token
 /// launch bit for bit, whatever batch it shares, or the text of a request
 /// would depend on its neighbours and on its own draft lengths.
 void CheckGatedWideShape() {
@@ -1046,6 +1136,8 @@ void CheckGatedWideShape() {
     for (int t = 0; t < tokens; ++t)
       for (int j = 0; j < used; ++j)
         ids[t * used + j] = (t % 4 == 0 ? j * 3 : t * 5 + j * 11) % experts;
+    ids[1] = -1;
+    ids[2] = ids[0];
     auto* wa = Upload(a.packed);
     auto* wb = Upload(b.packed);
     auto* dx = Upload(x);
@@ -1060,7 +1152,8 @@ void CheckGatedWideShape() {
               experts, used, nullptr))
         throw std::runtime_error("single-token gated launch failed");
     const auto reference = Download(single, count);
-    for (const int n : {9, 12, 16, 24, 32}) {
+    for (const int n : {2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 24, 32}) {
+      CheckHip(hipMemset(batch, 0xff, count * sizeof(float)), "hipMemset");
       if (qwen4exp_mmq_moe_gated_vec(static_cast<int>(type), wa, wb, dx, di,
                                      batch, rows, cols, n, experts, used,
                                      nullptr))
@@ -1080,7 +1173,7 @@ void CheckGatedWideShape() {
       }
     }
     std::cout << TypeName(type)
-              << " gated 512x2048 top-8: 9..32 tokens equal per-token "
+              << " gated 512x2048 top-8: 2..32 tokens equal per-token "
                  "launches\n";
     for (void* p : {static_cast<void*>(wa), static_cast<void*>(wb),
                     static_cast<void*>(dx), static_cast<void*>(di),
@@ -1204,7 +1297,9 @@ void CheckQ6KHeadWmma() {
                                std::to_string(old[i]));
     worst = std::max(worst, diff);
   }
-  for (const int n : {2, 7, 8, 9, 15, 16, 17, 20, 24, 31, 32}) {
+  for (const int n : {2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                      12, 13, 14, 15, 16, 17, 20, 24, 31, 32}) {
+    CheckHip(hipMemset(batch, 0xff, count * sizeof(float)), "hipMemset");
     if (qwen4exp_mmq_q6_K_head_wmma_preq(dw, dq, batch, rows, n, cols, nullptr))
       throw std::runtime_error("multi-input WMMA head launch failed");
     const auto out = Download(batch, count);
@@ -1576,26 +1671,32 @@ std::vector<std::uint8_t> MakePacked(q::WeightType type, std::size_t e,
                             : type == q::WeightType::kQ5_1 ? 24
                                                            : 34;
   std::vector<std::uint8_t> packed(e * m * (k / block) * bytes);
-  for (auto& b : packed)
-    b = static_cast<std::uint8_t>(NextRandom(&seed) >> 24);
-  for (std::size_t b = 0; b < packed.size(); b += bytes) {
-    // Model-like magnitudes: weights near 0.02 against unit activations.
-    const float d = k_quant ? 4e-4F * (1.0F + Uniform(&seed, 0.5F))
-                            : 1.5e-3F * (1.0F + Uniform(&seed, 0.5F));
-    const __half dh = __float2half(d);
-    if (type == q::WeightType::kQ6_K) {
-      // Q6_K keeps d last, after int8 scales near the model's magnitudes.
-      const __half d6 = __float2half(d / 24.0F);
-      std::memcpy(packed.data() + b + 208, &d6, 2);
-      continue;
-    }
-    std::memcpy(packed.data() + b, &dh, 2);
-    if (type != q::WeightType::kQ8_0) {
-      const __half mh =
-          __float2half(type == q::WeightType::kQ5_1 ? -16.0F * d : 0.5F * d);
-      std::memcpy(packed.data() + b + 2, &mh, 2);
-    }
-  }
+  // One draw per byte, then one per block, as the serial fill drew them.
+  seed = gufo::test::ParallelXorShift32Blocks(
+      packed.size(), seed, 1, [&](std::size_t i, std::uint32_t* state) {
+        packed[i] = static_cast<std::uint8_t>(NextRandom(state) >> 24);
+      });
+  gufo::test::ParallelXorShift32Blocks(
+      packed.size() / bytes, seed, 1,
+      [&](std::size_t block_index, std::uint32_t* state) {
+        const std::size_t b = block_index * bytes;
+        // Model-like magnitudes: weights near 0.02 against unit activations.
+        const float d = k_quant ? 4e-4F * (1.0F + Uniform(state, 0.5F))
+                                : 1.5e-3F * (1.0F + Uniform(state, 0.5F));
+        const __half dh = __float2half(d);
+        if (type == q::WeightType::kQ6_K) {
+          // Q6_K keeps d last, after int8 scales near the model's magnitudes.
+          const __half d6 = __float2half(d / 24.0F);
+          std::memcpy(packed.data() + b + 208, &d6, 2);
+          return;
+        }
+        std::memcpy(packed.data() + b, &dh, 2);
+        if (type != q::WeightType::kQ8_0) {
+          const __half mh = __float2half(
+              type == q::WeightType::kQ5_1 ? -16.0F * d : 0.5F * d);
+          std::memcpy(packed.data() + b + 2, &mh, 2);
+        }
+      });
   return packed;
 }
 
@@ -1939,6 +2040,64 @@ bool CheckQ6KGateUp() {
   return ok;
 }
 
+/// Compare the slot masks with the per-slot kernel, including a run across
+/// bit 31, an expert only in the upper half, and a dropped slot.
+void CheckMaskedDown() {
+  hipDeviceProp_t prop;
+  int device;
+  CheckHip(hipGetDevice(&device), "device");
+  CheckHip(hipGetDeviceProperties(&prop, device), "device properties");
+  if (!gufo::hip::IsStrixHalo(prop.gcnArchName) || prop.warpSize != 32)
+    return;
+  constexpr int slots = 64, rows = 2048, cols = 512, experts = 3;
+  std::vector<std::int32_t> ids(slots, 0);
+  ids[2] = -1;
+  ids[31] = ids[32] = 1;
+  ids[40] = ids[63] = 2;
+  std::vector<std::int32_t> groups{4, 0, 0, 0};
+  for (int first : {0, 2, 31, 40}) {
+    const int id = ids[first];
+    std::uint64_t mask = 0;
+    for (int j = 0; j < slots; ++j)
+      if (id >= 0 && ids[j] == id)
+        mask |= std::uint64_t{1} << j;
+    groups.insert(groups.end(), {id, first, static_cast<std::int32_t>(mask),
+                                 static_cast<std::int32_t>(mask >> 32)});
+  }
+  std::uint32_t seed = 0xD04510U;
+  std::vector<float> x(slots * cols);
+  for (auto& v : x)
+    v = Uniform(&seed, 2.0F);
+  auto* di = Upload(ids);
+  auto* dg = Upload(groups);
+  auto* dx = Upload(x);
+  auto* dq =
+      Upload(std::vector<std::uint8_t>(qwen4exp_mmq_q8_1_bytes(slots, cols)));
+  for (auto type : {q::WeightType::kQ5_K, q::WeightType::kQ6_K}) {
+    const int t = static_cast<int>(type);
+    auto* dw = Upload(MakePacked(type, experts, rows, cols, seed));
+    auto* ref = Upload(std::vector<float>(slots * rows, -1.0F));
+    auto* out = Upload(std::vector<float>(slots * rows, 1.0F));
+    if (qwen4exp_mmq_moe_down_vec_route(t, dw, dx, di, ref, rows, cols, slots,
+                                        experts, 0, nullptr) != 0 ||
+        qwen4exp_mmq_moe_down_vec_masks(t, dw, dx, dq, dg, out, slots,
+                                        nullptr) != 0)
+      throw std::runtime_error("masked down launch failed");
+    const auto expected = Download(ref, slots * rows);
+    const auto actual = Download(out, slots * rows);
+    if (std::memcmp(expected.data(), actual.data(),
+                    actual.size() * sizeof(float)))
+      throw std::runtime_error("masked down differs from per-slot projection");
+    (void)hipFree(dw);
+    (void)hipFree(ref);
+    (void)hipFree(out);
+  }
+  (void)hipFree(dq);
+  (void)hipFree(dx);
+  (void)hipFree(dg);
+  (void)hipFree(di);
+}
+
 /// One token's gate/up launch that also quantizes the down input
 /// (qwen4exp_mmq_moe_gated_down_vec) against the separate gate/up and down
 /// launches, bit for bit, at Qwen4-35B-A3B's shapes for every down format.
@@ -2007,6 +2166,42 @@ bool CheckFusedDownInput() {
                   << (same_d ? "same" : "differs") << ", counters "
                   << (cleared ? "zero" : "left set") << '\n';
       ok = same_g && same_d && cleared && ok;
+      // Catch-up keeps the second of two rows. Its Q5_K experts must also
+      // match the grouped route, whether the other row shares them or not.
+      if (gate_type == q::WeightType::kQ5_K &&
+          down_type == q::WeightType::kQ5_K) {
+        auto pair = x;
+        pair.insert(pair.begin(), hidden, 0.0F);
+        auto* inputs = Upload(pair);
+        auto* gates = Upload(std::vector<float>(2 * used * ff));
+        auto* outputs = Upload(std::vector<float>(2 * used * hidden));
+        for (const int offset : {0, 1, 16}) {
+          auto slots = ids;
+          for (auto& id : slots)
+            id = (id + offset) % experts;
+          slots.insert(slots.end(), ids.begin(), ids.end());
+          auto* routes = Upload(slots);
+          if (qwen4exp_mmq_moe_gated_vec(static_cast<int>(gate_type), dg, du,
+                                         inputs, routes, gates, ff, hidden, 2,
+                                         experts, used, nullptr) ||
+              qwen4exp_mmq_moe_vec(static_cast<int>(down_type), dd, gates,
+                                   routes, outputs, hidden, ff, 2 * used,
+                                   experts, 1, nullptr))
+            throw std::runtime_error("two-row routed launch failed");
+          const auto g = Download(gates + used * ff, used * ff);
+          const auto d = Download(outputs + used * hidden, used * hidden);
+          if (std::memcmp(g.data(), Download(g_fused, g.size()).data(),
+                          g.size() * sizeof(float)) ||
+              std::memcmp(d.data(), Download(d_fused, d.size()).data(),
+                          d.size() * sizeof(float)))
+            throw std::runtime_error(
+                "catch-up changed the retained expert row");
+          CheckHip(hipFree(routes), "pair routes free");
+        }
+        CheckHip(hipFree(inputs), "pair inputs free");
+        CheckHip(hipFree(gates), "pair gates free");
+        CheckHip(hipFree(outputs), "pair outputs free");
+      }
       for (void* p : {static_cast<void*>(dg), static_cast<void*>(du),
                       static_cast<void*>(dd), static_cast<void*>(dx),
                       static_cast<void*>(di), xq, static_cast<void*>(counters),
@@ -2027,6 +2222,7 @@ int main() {
     CheckQ6KHeadWmma();
     CheckQ6KHeadArgmax();
     CheckGatedWideShape();
+    CheckWideQ8Routing();
     bool routes = true;
     for (const auto gate : {q::WeightType::kQ4_K, q::WeightType::kQ5_K})
       for (const auto down : {q::WeightType::kQ5_1, q::WeightType::kQ8_0})
@@ -2046,12 +2242,14 @@ int main() {
       throw std::runtime_error("Q6_K vector rows drifted from the reference");
     if (!CheckQ6KGateUp())
       throw std::runtime_error("Q6_K gate/up vector routes failed");
+    CheckMaskedDown();
     if (!CheckFusedDownInput())
       throw std::runtime_error(
           "fused down input differs from separate launches");
     ReportVectorAccuracy();
-    CheckVectorGrouping();
-    CheckVectorGrouping(true);
+    CheckVectorGrouping(VectorShape::kGate);
+    CheckVectorGrouping(VectorShape::kNarrowGate);
+    CheckVectorGrouping(VectorShape::kDown);
     CheckPairedMmq();
     bool ok = true;
     // Gate/up view: 64 experts, top-10, 640 x 2560 Q4_K.

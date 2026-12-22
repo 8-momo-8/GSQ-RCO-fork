@@ -359,7 +359,48 @@
       "draft": "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf",
       "draft_option": "--dflash-model",
       "mode": "dflash2",
-      "sampling": "qwen38"
+      "sampling": "qwen38",
+      "store": "flash-next-q4",
+      "ctest": [
+        {
+          "labels": [
+            "qwen4exp-kernels"
+          ],
+          "rules": [
+            "shared-qwen4exp"
+          ]
+        },
+        {
+          "labels": [
+            "core-gpu"
+          ],
+          "rules": [
+            "shared-infrastructure",
+            "shared-text",
+            "unmapped-conservative-fallback"
+          ]
+        },
+        {
+          "labels": [
+            "qwen38-flash-next-gpu"
+          ],
+          "rules": [
+            "private-flash-next"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        },
+        {
+          "labels": [
+            "qwen38-flash-next-gpu-slow"
+          ],
+          "rules": [],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     },
     "qwen27-q4": {
       "title": "Qwen27 Q4",
@@ -395,26 +436,101 @@
         "cache-shared-prefix",
         "cache-bridge",
         "cache"
+      ],
+      "store": "qwen27-q4",
+      "ctest": [
+        {
+          "labels": [
+            "qwen27b-gpu"
+          ],
+          "rules": [
+            "private-qwen27",
+            "shared-qwen-kernels"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store",
+            "GUFO_QWEN_HIDDEN_MODEL": "target"
+          }
+        },
+        {
+          "labels": [
+            "qwen4exp-kernels"
+          ],
+          "rules": [
+            "shared-qwen-kernels"
+          ]
+        },
+        {
+          "labels": [
+            "qwen27b-gpu-slow"
+          ],
+          "rules": [],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
       ]
     },
     "embedding-gemma2": {
       "title": "EmbeddingGemma 2",
       "category": "embedding",
       "asset": "embedding",
-      "service": "embedding"
+      "service": "embedding",
+      "store": "embeddinggemma-2",
+      "ctest": [
+        {
+          "labels": [
+            "embedding-gemma2-gpu"
+          ],
+          "rules": [
+            "embedding"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     },
     "qwen3-asr": {
       "title": "Qwen3-ASR",
       "category": "asr",
       "asset": "asr",
-      "service": "asr"
+      "service": "asr",
+      "store": "qwen3-asr",
+      "ctest": [
+        {
+          "labels": [
+            "qwen3-asr-gpu"
+          ],
+          "rules": [
+            "asr"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     },
     "qwen3-tts-base": {
       "title": "Qwen3-TTS base",
       "category": "tts",
       "asset": "tts-base",
       "service": "tts",
-      "variant": "base"
+      "variant": "base",
+      "store": "qwen3-tts",
+      "ctest": [
+        {
+          "labels": [
+            "qwen3-tts-gpu"
+          ],
+          "rules": [
+            "tts"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     },
     "qwen3-tts-custom": {
       "title": "Qwen3-TTS custom",
@@ -434,7 +550,17 @@
       "title": "Qwen-Image-2.1-Turbo",
       "category": "image",
       "asset": "image-turbo",
-      "service": "image"
+      "service": "image",
+      "ctest": [
+        {
+          "labels": [
+            "qwen-image-gpu"
+          ],
+          "rules": [
+            "image"
+          ]
+        }
+      ]
     },
     "qwen-image": {
       "title": "Qwen-Image-2.1",
@@ -507,7 +633,30 @@
           "cache_ram_bytes": 251658240
         }
       },
-      "max_jobs": 1
+      "max_jobs": 2,
+      "store": "deepseek41",
+      "ctest": [
+        {
+          "labels": [
+            "deepseek41flash-gpu"
+          ],
+          "rules": [
+            "private-deepseek41"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        },
+        {
+          "labels": [
+            "deepseek41flash-gpu-slow"
+          ],
+          "rules": [],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
+      ]
     },
     "inkling-2-mini": {
       "title": "Inkling 2 Mini",
@@ -545,6 +694,20 @@
         "cache-bridge",
         "system-injection",
         "cache"
+      ],
+      "store": "inkling-2-mini",
+      "ctest": [
+        {
+          "labels": [
+            "inkling2-gpu"
+          ],
+          "rules": [
+            "private-inkling2"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
       ]
     },
     "loom-qwen3.5-2b": {
@@ -593,6 +756,16 @@
         "cache-concurrency",
         "cache-bridge",
         "cache"
+      ],
+      "ctest": [
+        {
+          "labels": [
+            "nemochonk-nano-gpu"
+          ],
+          "rules": [
+            "private-nemochonk-nano"
+          ]
+        }
       ]
     },
     "qwen3-reranker-0.6b": {
@@ -600,17 +773,19 @@
       "category": "rerank",
       "asset": "reranker",
       "service": "rerank",
-      "ctest": {
-        "labels": [
-          "qwen3-reranker-gpu"
-        ],
-        "rules": [
-          "rerank"
-        ],
-        "environment": {
-          "GUFO_QWEN3_RERANKER_MODEL": "asset"
+      "ctest": [
+        {
+          "labels": [
+            "qwen3-reranker-gpu"
+          ],
+          "rules": [
+            "rerank"
+          ],
+          "environment": {
+            "GUFO_QWEN3_RERANKER_MODEL": "asset"
+          }
         }
-      }
+      ]
     },
     "qwen4-35b-a3b-q4": {
       "title": "Qwen4 35B-A3B Q4",
@@ -671,6 +846,20 @@
         "cache-bridge",
         "cache-messages-loop",
         "cache-stalls"
+      ],
+      "store": "qwen4-35b-a3b-q4",
+      "ctest": [
+        {
+          "labels": [
+            "qwen4-35b-a3b-gpu"
+          ],
+          "rules": [
+            "private-qwen4-35b-a3b"
+          ],
+          "environment": {
+            "GUFO_MODELS_DIR": "store"
+          }
+        }
       ]
     },
     "yue2-3b": {
@@ -702,7 +891,6 @@
       "priority": 20,
       "paths": [
         "src/models/minimax_h3/**",
-        "tests/models/minimax_h3*",
         "tools/h3/**",
         "tools/gufo/h3*",
         "tests/cli/video/**",
@@ -718,8 +906,6 @@
       "paths": [
         "src/models/qwen/**",
         "src/families/qwen/**",
-        "tests/models/qwen/**",
-        "tests/models/qwen27b/**",
         "tests/families/qwen/**"
       ],
       "owners": [
@@ -730,8 +916,7 @@
       "id": "private-flash-next",
       "priority": 20,
       "paths": [
-        "src/models/qwen38_flash_next/**",
-        "tests/models/qwen38_flash_next/**"
+        "src/models/qwen38_flash_next/**"
       ],
       "owners": [
         "flash-next-q4"
@@ -742,7 +927,6 @@
       "priority": 20,
       "paths": [
         "src/models/embedding_gemma2/**",
-        "tests/models/embedding_gemma2/**",
         "tests/fixtures/embedding_gemma2/**",
         "tools/models/embedding_gemma2/**",
         "src/serving/*/embedding*",
@@ -777,7 +961,6 @@
       "priority": 20,
       "paths": [
         "src/models/qwen3_tts/**",
-        "tests/models/qwen3_tts/**",
         "src/serving/*/tts*",
         "src/serving/*/audio_tts*",
         "src/protocol/speech_request/**",
@@ -794,7 +977,6 @@
       "priority": 20,
       "paths": [
         "src/models/qwen_image_21/**",
-        "tests/models/qwen_image_21/**",
         "tools/models/qwen_image_21/**",
         "src/serving/*/image*",
         "src/serving/*/sdapi*",
@@ -926,18 +1108,16 @@
       "id": "hosted-checks",
       "priority": 20,
       "paths": [
-        "cmake/Checks.cmake",
         "tests/cli/bench/bench_test.cpp",
-        "tests/serving/text/component_text_cache_test.cpp",
+        "tests/serving/text/component_text_cache_*",
         "tests/protocol/http_server/http_server_signals_test.cpp",
-        "tests/serving/api/http_server_test.cpp",
-        "tests/serving/api/http_server_test_support.hpp",
+        "tests/serving/api/http_server_*",
         "tests/runtime/sampling/logit_sampler_test.cpp",
         "tests/serving/text/generation_parse_*",
-        "tests/serving/api/openai_chat_test.cpp",
+        "tests/serving/api/openai_chat_*",
         "tests/cli/prompt/prompt_test.cpp",
         "tests/cli/serve/serve_test.py",
-        "tests/serving/text/text_generation_scheduler_test.cpp",
+        "tests/serving/text/text_generation_scheduler_*",
         "tests/serving/text/text_model_runner_test.cpp",
         "tests/runtime/logging/trace_test.cpp"
       ],
@@ -1010,7 +1190,6 @@
       "priority": 20,
       "paths": [
         "src/models/yue2/**",
-        "tests/models/yue2/**",
         "src/ext/audio_generation*",
         "include/gufo/ext/experimental/audio_generation.hpp",
         "src/serving/media/media_jobs*",
@@ -1059,8 +1238,7 @@
       "id": "private-qwen4-35b-a3b",
       "priority": 20,
       "paths": [
-        "src/models/qwen4_35b_a3b/**",
-        "tests/models/qwen4_35b_a3b/**"
+        "src/models/qwen4_35b_a3b/**"
       ],
       "owners": [
         "qwen4-35b-a3b-q4"
@@ -1089,6 +1267,17 @@
       ],
       "owners": [
         "qwen3-reranker-0.6b"
+      ]
+    },
+    {
+      "id": "shared-qwen-kernels",
+      "priority": 30,
+      "paths": [
+        "src/families/qwen/kernels/**",
+        "src/families/qwen/hip_common/**"
+      ],
+      "owners": [
+        "qwen27-q4"
       ]
     },
     {

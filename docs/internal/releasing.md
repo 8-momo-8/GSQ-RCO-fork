@@ -88,7 +88,7 @@ Toolboxes' `publish_release.yml` handles the dispatch:
   `latest`. Rolling images follow `main` as `edge` and `sha-<revision>`.
 - **Windows ZIP:** sends the tag as a `windows-release` dispatch to Gufo's
   `windows-release.yml`, which builds it on `main`'s caches with the reusable
-  `windows-build.yml`: it sets the version and revision, runs `check-pr`, and
+  `windows-build.yml`: it sets the version and revision, runs the CPU suite, and
   checks `gufo.exe --version` and diagnostics with only the bundled runtime on
   `PATH`. Toolboxes waits for that run, downloads the ZIP and attaches
   `gufo-vX.Y.Z-windows-x86_64.zip` and its `.sha256` to the Gufo release. This
@@ -167,6 +167,9 @@ Paths reachable only through the no-promise headers under
 label or record and don't advance the revision; a path a versioned header also
 reaches keeps the rule. All `SURFACE` paths still feed the extension build ID,
 so a module rebuilds when any of them changes.
+A fix inside `cmake/GufoExtension.cmake` or `cmake/GufoExtensionDiscovery.cmake`
+that changes no contract takes the `ext-api-not-affected` label instead, with
+the reason in the PR body; it adds no record and keeps the revision.
 Records are never edited, renamed or removed. In-tree extensions are fixed in
 the same pull request.
 

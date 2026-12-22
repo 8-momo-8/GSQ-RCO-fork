@@ -15,7 +15,8 @@ def timing_checks(model, reasons):
     paths = [reason['path'] for reason in reasons if reason['path']]
     build = any(path.startswith(('cmake/', '.devops/')) or path in
                 ('CMakeLists.txt', 'CMakePresets.json', 'flake.nix', 'flake.lock') for path in paths)
-    production = [path for path in paths if path.startswith('src/')]
+    # A model's own tests (src/models/<model>/tests/) are harness, not production.
+    production = [path for path in paths if path.startswith('src/') and '/tests/' not in path]
     unknown = any(reason['rule'] == 'unmapped-conservative-fallback' for reason in reasons)
     if not production and not build and not unknown:
         return []  # Harness-only changes still measure every phase, without gating unrelated noise.
@@ -53,6 +54,46 @@ def curated(planned, suites):
     return rows
 
 
+FALLBACK_RULE = 'unmapped-conservative-fallback'
+
+
+def validate_ctest(data):
+    """Each model's `ctest` is a list of groups, each gating its labels by rule ids.
+
+    A group with no rules runs on release runs only.
+    """
+    rules = {rule['id'] for rule in data['rules']} | {FALLBACK_RULE}
+    for key, model in data['models'].items():
+        for group in model.get('ctest', []):
+            if set(group) - {'labels', 'rules', 'environment'} or not group.get('labels') or not isinstance(
+                    group.get('rules'), list):
+                raise ValueError(f'{key}: a CTest group needs labels and a rules list, and optionally environment')
+            unknown = sorted(set(group['rules']) - rules)
+            if unknown:
+                raise ValueError(f"{key}: unknown CTest rules {', '.join(unknown)}")
+            if 'store' in group.get('environment', {}).values() and not model.get('store'):
+                raise ValueError(f'{key}: a store environment value needs the model\'s store id')
+
+
+def ctest_selection(key, groups, claimed):
+    """The chosen groups' labels and environment, merged in registry order.
+
+    A label that two selected models carry runs once, on the first: `claimed`
+    holds the labels earlier models took. None when nothing is left.
+    """
+    labels, environment = [], {}
+    for group in groups:
+        fresh = [label for label in group['labels'] if label not in labels and label not in claimed]
+        if not fresh:
+            continue
+        labels += fresh
+        for name, value in group.get('environment', {}).items():
+            if environment.setdefault(name, value) != value:
+                raise ValueError(f'{key}: CTest groups set {name} differently')
+    claimed.update(labels)
+    return {'labels': labels, 'environment': environment} if labels else None
+
+
 def select(paths, data, tier='pr', ar=False, benchmark=False, base_models=None):
     """`base_models`: the base revision's registry models by id, or None when
     unknown. A model the base lacks (added by the change), or one whose
@@ -66,6 +107,11 @@ def select(paths, data, tier='pr', ar=False, benchmark=False, base_models=None):
             raise ValueError('Unknown Devlab suite for ' + key)
         if not set(model.get('settings', {})) <= set(manifest['configurations']):
             raise ValueError('Unknown Devlab configuration for ' + key)
+    validate_ctest(data)
+    for key, model in data['models'].items():
+        cap = model.get('max_jobs')
+        if cap is not None and (type(cap) is not int or cap < 1):
+            raise ValueError(f'{key}: max_jobs must be a positive integer')
     selected, resolutions = {}, []
     for path in sorted(set(paths)):
         if PurePosixPath(path).is_absolute() or '..' in PurePosixPath(path).parts:
@@ -74,7 +120,7 @@ def select(paths, data, tier='pr', ar=False, benchmark=False, base_models=None):
             fnmatch.fnmatchcase(path, pattern) for pattern in rule['paths'])]
         priority = max((rule['priority'] for rule in matches), default=-1)
         rules = [rule for rule in matches if rule['priority'] == priority] if matches else [
-            {'id': 'unmapped-conservative-fallback', 'owners': list(data['representatives'])}]
+            {'id': FALLBACK_RULE, 'owners': list(data['representatives'])}]
         resolutions.append({'path': path, 'rules': [rule['id'] for rule in rules]})
         for rule in rules:
             for owner in rule['owners']:
@@ -103,6 +149,7 @@ def select(paths, data, tier='pr', ar=False, benchmark=False, base_models=None):
               'deferred': [], 'release_only': [], 'out_of_scope': [], 'obligations': [],
               'disabled': disabled, 'scope': sorted(selected), 'benchmark': benchmark,
               'timing_qualification': 'paired main/candidate server phases; no averaging across requests'}
+    claimed = set()
     for key, reasons in sorted(selected.items()):
         model = data['models'][key]
         new = None
@@ -114,11 +161,14 @@ def select(paths, data, tier='pr', ar=False, benchmark=False, base_models=None):
                                  'timing_checks': [] if new else timing_checks(model, reasons)})
         if new:
             result['models'][-1]['new'] = new
-        # The model's CTest labels (GPU tests from the checked package) run when
-        # its private paths change, and on release runs.
-        config = model.get('ctest')
-        if config and (tier == 'full' or any(reason['rule'] in config['rules'] for reason in reasons)):
-            result['models'][-1]['ctest'] = {'labels': config['labels'], 'environment': config['environment']}
+        # The model's CTest labels (GPU tests from the checked package) run, one
+        # group at a time, when a rule of that group selected the model, and
+        # on release runs. A kernel change thus runs the kernel tests without
+        # the model's weight-backed tests.
+        chosen = ctest_selection(key, [group for group in model.get('ctest', []) if tier == 'full' or any(
+            reason['rule'] in group['rules'] for reason in reasons)], claimed)
+        if chosen:
+            result['models'][-1]['ctest'] = chosen
         if model['category'] == 'llm':
             modes = [model['mode']] + (['off'] if ar else [])
             profiles = [key + '/' + mode for mode in modes]
@@ -180,6 +230,14 @@ def pack(suites, cost, capacity):
     return bins
 
 
+def ctest_cost(table, model, labels):
+    """Seconds for the selected labels: their measured sum, else the model's observed GPU-test run."""
+    measured = table.get('ctest_label_s', {})
+    if all(label in measured for label in labels):
+        return sum(measured[label] for label in labels)
+    return table['models'].get(model, {}).get('ctest_s', table.get('default_ctest_s', 900))
+
+
 def units(plan, table, budget, isolation):
     """Indivisible pieces of work: one model's servers for one job, or its timing arms."""
     rows = []
@@ -190,7 +248,7 @@ def units(plan, table, budget, isolation):
         if selection.get('ctest'):
             # GPU tests run first, on the device that then serves the model's suites.
             rows.append({'label': key + '-ctest', 'pool': key if selection['category'] == 'llm' else 'services',
-                         'seconds': model_costs.get('ctest_s', table.get('default_ctest_s', 900)),
+                         'seconds': ctest_cost(table, key, selection['ctest']['labels']),
                          'part': {'model': key, 'groups': [], 'timing': False, 'ctest': True}})
         groups = [group for group in plan['groups'] if group['profile'].split('/')[0] == key]
         if selection['category'] != 'llm':
@@ -236,6 +294,7 @@ def shard(plan, table=None, budget=SHARD_BUDGET_S):
     server-wide cache state get a server of their own. Each LLM's paired
     timing arms stay together on one device. Work then packs into jobs up to
     the budget: one LLM's pieces share a job, and service models share theirs.
+    A model's `max_jobs` caps its jobs, which may then exceed the budget.
     """
     table = table or costs()
     manifest = json.loads((HERE / 'impact.json').read_text())
@@ -250,17 +309,26 @@ def shard(plan, table=None, budget=SHARD_BUDGET_S):
         pools.setdefault(row['pool'], []).append(row)
     shards = []
     for pool, rows in pools.items():
-        # A model with max_jobs 1 keeps all its work on one device, past the budget.
-        limit = budget if models.get(pool, {}).get('max_jobs') != 1 else float('inf')
+        # The job's first server pays the cold load once.
+        cold = max((row.get('cold', 0) for row in rows), default=0)
+        ordered = sorted(rows, key=lambda row: -row['seconds'])
         jobs = []
-        for row in sorted(rows, key=lambda row: -row['seconds']):
-            job = next((job for job in jobs if job['seconds'] + row['seconds'] <= limit), None)
+        for row in ordered:
+            job = next((job for job in jobs if job['seconds'] + row['seconds'] <= budget), None)
             if job is None:
-                # The job's first server pays the cold load once.
-                job = {'rows': [], 'seconds': max((r.get('cold', 0) for r in rows), default=0)}
+                job = {'rows': [], 'seconds': cold}
                 jobs.append(job)
             job['rows'].append(row)
             job['seconds'] += row['seconds']
+        # A model with max_jobs N fetches its weights on at most N devices: past
+        # the budget, its work spreads over N jobs, each piece on the least loaded.
+        cap = models.get(pool, {}).get('max_jobs')
+        if cap and len(jobs) > cap:
+            jobs = [{'rows': [], 'seconds': cold} for _ in range(cap)]
+            for row in ordered:
+                job = min(jobs, key=lambda job: job['seconds'])
+                job['rows'].append(row)
+                job['seconds'] += row['seconds']
         for index, job in enumerate(jobs, 1):
             name = pool if len(jobs) == 1 else f'{pool}-{index}'
             parts = []
