@@ -301,7 +301,7 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
   const float a_h = a[h];
   const float dt_h = dt[h];
-  __shared__ float s_decode_gates[2];
+  __shared__ float s_decode_gates[2][2];
   float* S = state + static_cast<std::size_t>(h) * d * d + j * d + i0;
   float row[slice];
 #pragma unroll
@@ -349,12 +349,12 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
     if (threadIdx.x == 0) {
       const float alpha = alpha_beta[t * 2 * v_heads + h];
       const float beta = alpha_beta[t * 2 * v_heads + v_heads + h];
-      s_decode_gates[0] = __expf(a_h * SoftplusF(alpha + dt_h));
-      s_decode_gates[1] = SigmoidF(beta);
+      s_decode_gates[t & 1][0] = __expf(a_h * SoftplusF(alpha + dt_h));
+      s_decode_gates[t & 1][1] = SigmoidF(beta);
     }
     __syncthreads();
-    const float decay = s_decode_gates[0];
-    const float b = s_decode_gates[1];
+    const float decay = s_decode_gates[t & 1][0];
+    const float b = s_decode_gates[t & 1][1];
     float kr[slice];
     float u = 0.0f;
     const float last = row[slice - 1];
@@ -1335,7 +1335,7 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     std::uint32_t active, const float* out_base) {
   constexpr std::uint32_t d = kGdnDim;
   constexpr std::uint32_t kWaves = kThreads / 32;
-  __shared__ float s_decode_gates[2];
+  __shared__ float s_decode_gates[2][2];
   // Uniform per launch: the host writes it before the pass.
   const std::uint32_t keep = pending.keep != nullptr ? *pending.keep : 0;
   constexpr std::uint32_t kGdnBlocksPerHead = d * kGdnLanes / kThreads;
@@ -1565,12 +1565,12 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
         const float alpha = alpha_beta[t * 2 * v_heads + h + ab_lane];
         const float beta =
             alpha_beta[t * 2 * v_heads + v_heads + h + ab_lane];
-        s_decode_gates[0] = __expf(a_h * SoftplusF(alpha + dt_h));
-        s_decode_gates[1] = SigmoidF(beta);
+        s_decode_gates[t & 1][0] = __expf(a_h * SoftplusF(alpha + dt_h));
+        s_decode_gates[t & 1][1] = SigmoidF(beta);
       }
       __syncthreads();
-      const float decay = GdnUniform(s_decode_gates[0]);
-      const float b = GdnUniform(s_decode_gates[1]);
+      const float decay = GdnUniform(s_decode_gates[t & 1][0]);
+      const float b = GdnUniform(s_decode_gates[t & 1][1]);
       float kr[slice];
       float u = 0.0f;
       const float last = row[slice - 1];
@@ -2173,7 +2173,7 @@ __global__ void GdnTreeKernel(const float* conv_out, const float* qn,
   const float a_h = a[h];
   const float dt_h = dt[h];
   const float q_scale = rsqrtf(static_cast<float>(d));
-  __shared__ float s_decode_gates[2];
+  __shared__ float s_decode_gates[2][2];
   float row[slice];
   // A child immediately after its parent in DFS order reuses the parent's
   // state that is still in registers; branch boundaries reload the ancestor's
@@ -2208,12 +2208,13 @@ __global__ void GdnTreeKernel(const float* conv_out, const float* qn,
       const float beta =
           alpha_beta[static_cast<std::size_t>(node) * 2 * v_heads + v_heads +
                      h];
-      s_decode_gates[0] = __expf(a_h * SoftplusF(alpha + dt_h));
-      s_decode_gates[1] = SigmoidF(beta);
+      s_decode_gates[node & 1][0] =
+          __expf(a_h * SoftplusF(alpha + dt_h));
+      s_decode_gates[node & 1][1] = SigmoidF(beta);
     }
     __syncthreads();
-    const float decay = GdnUniform(s_decode_gates[0]);
-    const float b = GdnUniform(s_decode_gates[1]);
+    const float decay = GdnUniform(s_decode_gates[node & 1][0]);
+    const float b = GdnUniform(s_decode_gates[node & 1][1]);
     float kr[slice];
     float u = 0.0f;
     const float last = row[slice - 1];
