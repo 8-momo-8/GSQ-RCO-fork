@@ -2000,11 +2000,12 @@ static void launch_moe_grouped(const void* gate, const void* up,
 }
 
 // Rows per wave of the grouped Q8 dense kernels; GUFO_Q8_ROWS overrides
-// for diagnostics (2 or 4; other values keep the one-row-per-wave kernel).
+// for diagnostics (1, 2 or 4). One row per wave keeps more warps resident
+// for the exact MTP verification rows.
 static int Q8DenseRows() {
   static const int value = [] {
     const char* env = std::getenv("GUFO_Q8_ROWS");
-    return env != nullptr ? std::atoi(env) : 4;
+    return env != nullptr ? std::atoi(env) : 1;
   }();
   return value;
 }
@@ -2206,11 +2207,12 @@ __launch_bounds__(waves * 32, 1) static __global__
 }
 
 // Rows per wave of the grouped Q4_K dense projection; GUFO_Q4_ROWS overrides
-// for diagnostics (2 or 4).
+// for diagnostics (1, 2 or 4). One row per wave exposes twice the warps to
+// hide DRAM latency on the few-row MTP verifications.
 static int Q4DenseRows() {
   static const int value = [] {
     const char* env = std::getenv("GUFO_Q4_ROWS");
-    return env != nullptr ? std::atoi(env) : 2;
+    return env != nullptr ? std::atoi(env) : 1;
   }();
   return value;
 }
