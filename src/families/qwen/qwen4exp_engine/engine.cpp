@@ -2095,6 +2095,14 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // still backs off to AR.
   std::uint32_t drafts = 0;
   const bool d2_available = D2Enabled() && cap > 1;
+  // Exact greedy alone uses a two-draft chain: confidence-gated widths
+  // usually stop after one draft, while a fixed two-draft verification pays
+  // on the target's lower verification cost. The length controller still
+  // backs off to fewer drafts or AR when acceptance is poor.
+  const bool exact_greedy_alone =
+      !model_->options_.fast_mode && MtpEnabled() && !D2Enabled() &&
+      !batch_drafts && occupancy <= 1 &&
+      !sampler.config().uses_random_sampling();
   // `--speculative auto`: both drafters attached; pick per request by
   // committed tokens/sec (sampled requests stay on DFlash2, whose
   // rejection-sampling proposals are already batched). Unmeasured
@@ -2130,6 +2138,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     if (!batch_drafts && drafts != 0)
       drafts = std::min<std::uint32_t>(static_cast<std::uint32_t>(cap - 1),
                                        model_->options_.max_draft_tokens);
+    if (exact_greedy_alone && drafts > 2)
+      drafts = 2;
   }
   const std::size_t width = (MtpEnabled() || d2) && cap > 1 ? 1 + drafts : cap;
   if (width == 0) {
@@ -2186,7 +2196,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->chain = {anchor};
   pending->draft = draft_token_;
   pending->width = width;
-  pending->gated = true;
+  pending->gated = !exact_greedy_alone;
   pending->alone = !sampled && !batch_drafts && occupancy <= 1;
   if (pending->alone && session_->pinned_frontier_ && !request.drafts &&
       !sampler.HasConstraint() && sampler.config().can_use_unmodified_argmax())
@@ -2197,7 +2207,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // its own tuned gates and pacing: the survival fit is calibrated for
   // exact-mode verification costs, where a wider chain is much more
   // expensive than it is with the native Q4_K path.
-  if (!d2 && !model_->options_.fast_mode && (sampled || pending->alone)) {
+  if (!d2 && !model_->options_.fast_mode &&
+      (sampled || (pending->alone && !exact_greedy_alone))) {
     pending->survival = model_->traits().mtp_survival();
     pending->batched = occupancy > 1 && sampler.config().seed < 0;
     const auto priced = pending->policy_concurrency != 0
@@ -2351,7 +2362,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     const bool dense_solo =
         pending->backoff_mode == MtpBackoff::kSoloGreedy &&
         base + pending->width <= model_->config().indexer_top_k;
-    if (dense_solo && pending->width > 2 &&
+    if (pending->survival != nullptr && dense_solo && pending->width > 2 &&
         pending->draft_confidence >= pending->gate &&
         pending->draft_confidence < 0.90F && KeptHiddenRows() == 1 &&
         draft_length_.State().explored_depth != 0)
