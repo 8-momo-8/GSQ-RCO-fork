@@ -1915,6 +1915,10 @@ bool TextRunnerPool::Request::greedy_constrained() const noexcept {
          !impl_->sampler.config().uses_random_sampling();
 }
 
+bool TextRunnerPool::Request::constrained() const noexcept {
+  return impl_ && impl_->sampler.HasConstraint();
+}
+
 TextDecodeStep TextRunnerPool::Request::DecodeStep(std::size_t max_tokens) {
   if (!*this) {
     throw std::logic_error("text runner request is empty");

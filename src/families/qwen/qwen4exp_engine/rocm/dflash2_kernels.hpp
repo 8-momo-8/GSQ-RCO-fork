@@ -164,7 +164,8 @@ void TopkEval(hipStream_t s, const float* x, int ld, int n, int rows,
               const int* t_ids, const float* t_vals, const float* t_lse,
               const int* targets, int k, float* out);
 /// out[r][c] = head row ids[r][c] (rows in `fmt`) . h[r] (F16 [rows][embd]),
-/// c < kShortlist. A `planar` head (fmt kQ8_0) is in q8_planar.hpp's layout.
+/// c < kShortlist. A `planar` head (fmt kQ8_0 or kQ6_K) is in q8_planar.hpp's
+/// or q6k_planar.hpp's layout.
 void Rescore(hipStream_t s, const Shape& sh, const void* head, RowFormat fmt,
              bool planar, const _Float16* h, const int* ids, int rows,
              float* out);
@@ -193,9 +194,12 @@ struct SelectSeq {
   const float* sf;    // [7][kout][256] S[ids]
   const float* pf;    // [7][kout][256] P[ids]
   const float* pa;    // [256] P[anchor]
-  int* tokens;        // [7]
-  float* conf;        // [7]
-  unsigned* mass;     // [7][kout] (greedy: the softmax masses)
+  // Results, in memory the host reads.
+  int* tokens;      // [7]
+  float* conf;      // [7]
+  float* head;      // [7] max softmax(score), whatever the temperature
+  int* candidates;  // [7][kout] ids
+  unsigned* mass;   // [7][kout] (greedy: the softmax masses)
   int n;
   float temperature;  // 0: greedy
   float top_p;

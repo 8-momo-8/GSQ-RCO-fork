@@ -142,6 +142,8 @@ int loom_text_embed_chat_prepare(loom_text_embed_t* e, const char* body,
                                  size_t n, int32_t* tokens, size_t capacity,
                                  size_t* out_count,
                                  loom_text_embed_request_t** out_request) {
+  if (fake::state().on_render)
+    fake::state().on_render();
   const std::string text = Render(std::string(body, n));
   if (tokens) {
     for (size_t i = 0; i < text.size() && i < capacity; ++i)
@@ -313,6 +315,7 @@ int loom_text_embed_row_bind(loom_text_embed_t* e, uint32_t row,
   if (r.flag != request->logits)
     r.valid = false;
   r.flag = request->logits;
+  fake::state().bound_body = request->body;
   return 0;
 }
 void loom_text_embed_row_end(loom_text_embed_t* e, uint32_t row) {
@@ -340,6 +343,8 @@ int loom_text_embed_row_prefill(loom_text_embed_t* e, uint32_t row,
 int loom_text_embed_row_decode(loom_text_embed_t* e, uint32_t row) {
   if (!fake::state().decode_error.empty())
     return Fail(e, fake::state().decode_error.c_str());
+  if (fake::state().on_decode)
+    fake::state().on_decode();
   const int token = e->rows[row].pending;
   const std::uint32_t rows[1] = {row};
   const int32_t tokens[1] = {token};
@@ -469,8 +474,12 @@ int loom_text_embed_query_gpu(loom_text_embed_gpu_t* gpu, char*, size_t) {
   return 0;
 }
 int loom_text_embed_row_pin(loom_text_embed_t*, uint32_t,
-                            loom_text_embed_checkpoint_t**) {
-  return 1;
+                            loom_text_embed_checkpoint_t** checkpoint) {
+  if (!fake::state().pinnable)
+    return 1;
+  *checkpoint = reinterpret_cast<loom_text_embed_checkpoint_t*>(
+      std::uintptr_t{0x10} + fake::state().pins++);
+  return 0;
 }
 int loom_text_embed_row_restore(loom_text_embed_t*, uint32_t,
                                 const loom_text_embed_checkpoint_t*, int*) {

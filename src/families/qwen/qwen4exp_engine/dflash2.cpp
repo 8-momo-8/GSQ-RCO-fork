@@ -177,9 +177,8 @@ struct Dflash2::Impl {
 
   // block scratch: kMaxSessions blocks of 8 rows
   float *x, *h, *q, *k, *v, *y, *g, *u, *coef, *hid, *logits, *wsa, *tk_ws,
-      *tk_vals, *mask, *d_conf;
-  int *tk_ids, *d_anchor, *d_pos, *d_tok;
-  unsigned* d_mass;
+      *tk_vals, *mask;
+  int* tk_ids;
   _Float16 *h16, *hc16, *a16, *o16;
   float *cand_v, *cand_x, *tab_x;
   int* cand_i;
@@ -627,11 +626,6 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     D.tk_ids = D.Alloc<int>(R * D.top_k);
     D.mask = custom_mask != nullptr ? const_cast<float*>(custom_mask)
                                     : D.Alloc<float>(E);
-    D.d_anchor = D.Alloc<int>(S);
-    D.d_pos = D.Alloc<int>(S);
-    D.d_tok = D.Alloc<int>(R);
-    D.d_conf = D.Alloc<float>(R);
-    D.d_mass = D.Alloc<unsigned>(R * D.top_k);
     // GEMV activation scratch: kInjectRows rows of up to feat() inputs
     const std::size_t qrows = kInjectRows;
     D.qa = D.Alloc<char>(qrows * sh.feat());
@@ -644,22 +638,24 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
                             sh.kv());
     D.vraw = D.Alloc<float>(static_cast<std::size_t>(kLayers) * kInjectRows *
                             sh.kv());
-    Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_in), 2 * S * sizeof(int)),
+    constexpr unsigned kShared = hipHostMallocMapped | hipHostMallocCoherent;
+    Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_in), 2 * S * sizeof(int),
+                        kShared),
           "pinned");
-    D.h_out_bytes = R * (2 * sizeof(int) + D.top_k * 2 * sizeof(int));
-    Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_out), D.h_out_bytes),
+    D.h_out_bytes =
+        R * (3 * sizeof(int) + D.top_k * 2 * sizeof(int));
+    Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_out), D.h_out_bytes,
+                        kShared),
           "pinned");
     // The mask row: the drafter's learned mask embedding when supplied,
     // otherwise the target's embedding of the mask token.
     if (custom_mask == nullptr) {
-      Check(hipMemcpy(D.d_anchor, &D.mask_id, sizeof(int),
-                      hipMemcpyHostToDevice),
-            "mask");
-      d2::EmbedRow(nullptr, sh, target.token_embd, EmbdFormat(target),
-                   D.d_anchor, D.mask);
+      D.h_in[0] = D.mask_id;
+      d2::EmbedRow(nullptr, sh, target.token_embd, EmbdFormat(target), D.h_in,
+                   D.mask);
       Check(hipDeviceSynchronize(), "mask");
     }
-    for (const auto& region : regions)
+    for (const auto& region : D.reader->GetMappedRegions())
       ::gufo::platform::ReleaseMappedPages(region.data, region.size);
     std::unique_ptr<Dflash2> out(new Dflash2(std::move(ip)));
     out->weight_bytes_ = total;
@@ -899,10 +895,10 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
   }
   if (nmax == 0)
     return;
-  Check(hipMemcpyAsync(D.d_anchor, D.h_in, 4 * ns, hipMemcpyHostToDevice, s),
-        "anchor");
-  Check(hipMemcpyAsync(D.d_pos, D.h_in + S, 4 * ns, hipMemcpyHostToDevice, s),
-        "pos");
+  // The kernels read the anchors and positions, and write the proposals, in
+  // host memory: every copy cost a launch of its own.
+  const int* anchor = D.h_in;
+  const int* position = D.h_in + S;
   const auto row = [](int g) { return static_cast<std::size_t>(g) * B; };
   const int rows = B * ns;
   // The head and the selector read only the rows proposals come from:
@@ -920,9 +916,8 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
   const auto run_body = [&]() {
     // Every matrix is a K-quant: each producer writes the int8 copy its
     // consumer reads, no F16 copies.
-    d2::Embed(s, sh, D.target.token_embd, EmbdFormat(D.target), D.d_anchor,
-              D.mask, D.layer[0].attn_norm, D.x, D.h, nullptr, ns, D.eps,
-              D.Kq());
+    d2::Embed(s, sh, D.target.token_embd, EmbdFormat(D.target), anchor, D.mask,
+              D.layer[0].attn_norm, D.x, D.h, nullptr, ns, D.eps, D.Kq());
     for (int l = 0; l < kLayers; ++l) {
       const auto& Y = D.layer[l];
       // attention, wrapped in the attention convolution
@@ -936,7 +931,7 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
         float* y[3] = {D.q, D.k, D.v};
         D.Gemv(s, 3, w, m, E, D.a16, y, rows, true, invariant);
       }
-      d2::QkNormRope(s, sh, D.q, D.k, Y.q_norm, Y.k_norm, D.d_pos, D.theta,
+      d2::QkNormRope(s, sh, D.q, D.k, Y.q_norm, Y.k_norm, position, D.theta,
                      D.eps, ns);
       d2::AttnBatch ab{};
       ab.count = ns;
@@ -949,7 +944,7 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
         aa.kc = st.k[l];
         aa.vc = st.v[l];
         aa.cap = static_cast<int>(kRingRows);
-        aa.pos = D.d_pos + g;
+        aa.pos = position + g;
         // block row 0 sees keys within kWindow - 1 positions
         aa.window = static_cast<int>(kWindow) - 1;
         aa.first = static_cast<int>(st.first);
@@ -1035,7 +1030,7 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
                        D.succ_f);
     d2::DequantRows256(s, D.pcb.type, D.pcb.w, D.tk_ids, hrows * D.top_k,
                        D.pred_f);
-    d2::DequantRows256(s, D.pcb.type, D.pcb.w, D.d_anchor, ns, D.panc_f);
+    d2::DequantRows256(s, D.pcb.type, D.pcb.w, anchor, ns, D.panc_f);
   };
 
   if (ns == 1) {
@@ -1086,6 +1081,13 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
   } else {
     run_body();
   }
+  const std::size_t hr = static_cast<std::size_t>(hrows);
+  int* out_tok = reinterpret_cast<int*>(D.h_out);
+  float* out_conf = reinterpret_cast<float*>(out_tok + hr);
+  float* out_head = out_conf + hr;
+  int* out_ids = reinterpret_cast<int*>(out_head + hr);
+  unsigned* out_mass =
+      reinterpret_cast<unsigned*>(out_ids + hr * D.top_k);
   d2::SelectBatch sb{};
   sb.count = 0;
   sb.top_k = D.top_k;
@@ -1100,9 +1102,11 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
     q.sf = D.succ_f + o * D.top_k * d2::kRank;
     q.pf = D.pred_f + o * D.top_k * d2::kRank;
     q.pa = D.panc_f + static_cast<std::size_t>(g) * d2::kRank;
-    q.tokens = D.d_tok + o;
-    q.conf = D.d_conf + o;
-    q.mass = D.d_mass + o * D.top_k;
+    q.tokens = out_tok + o;
+    q.conf = out_conf + o;
+    q.head = out_head + o;
+    q.candidates = out_ids + o * D.top_k;
+    q.mass = out_mass + o * D.top_k;
     q.n = req[g].n;
     q.temperature = req[g].sampled ? std::max(req[g].temperature, 1e-3f) : 0.f;
     q.top_p = req[g].top_p;
@@ -1110,37 +1114,7 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
     std::memcpy(q.u, req[g].u.data(), sizeof q.u);
   }
   d2::Select(s, D.softcap, sb);
-  // one transfer: tokens, confidences, candidate ids, masses (hrows rows)
-  const std::size_t hr = static_cast<std::size_t>(hrows);
-  int* out_tok = reinterpret_cast<int*>(D.h_out);
-  float* out_conf = reinterpret_cast<float*>(out_tok + hr);
-  int* out_ids = reinterpret_cast<int*>(out_conf + hr);
-  unsigned* out_mass = reinterpret_cast<unsigned*>(out_ids + hr * D.top_k);
-  // GUFO_D2_TREE: also copy candidate ids/masses for greedy requests so
-  // the host tree builder can be evaluated (diagnostic; see
-  // TREE_VERIFY_DESIGN.md).
-  static const bool tree_candidates = [] {
-    const char* v = std::getenv("GUFO_D2_TREE");
-    return v != nullptr && std::atoi(v) != 0;
-  }();
-  bool any_candidates = false;
-  for (int g = 0; g < ns; ++g)
-    any_candidates =
-        any_candidates ||
-        ((req[g].sampled || req[g].constrained || tree_candidates) &&
-         req[g].n > 0);
-  Check(hipMemcpyAsync(out_tok, D.d_tok, hr * 4, hipMemcpyDeviceToHost, s),
-        "drafts");
-  Check(hipMemcpyAsync(out_conf, D.d_conf, hr * 4, hipMemcpyDeviceToHost, s),
-        "confidence");
-  if (any_candidates) {
-    Check(hipMemcpyAsync(out_ids, D.tk_ids, hr * D.top_k * 4,
-                         hipMemcpyDeviceToHost, s),
-          "candidates");
-    Check(hipMemcpyAsync(out_mass, D.d_mass, hr * D.top_k * 4,
-                         hipMemcpyDeviceToHost, s),
-          "masses");
-  }
+  (void)hr;
   if (queued)
     queued();
   Check(hipStreamSynchronize(s), "propose sync");
@@ -1150,16 +1124,16 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
     for (int j = 0; j < rq.n; ++j) {
       rq.tokens[j] = out_tok[o + j];
       rq.confidence[j] = out_conf[o + j];
-      rq.top[j] = rq.confidence[j];  // greedy draws the top candidate
+      rq.top[j] = out_head[o + j];
+      static const bool tree_candidates = [] {
+        const char* v = std::getenv("GUFO_D2_TREE");
+        return v != nullptr && std::atoi(v) != 0;
+      }();
       if (rq.sampled || rq.constrained || tree_candidates) {
-        std::memcpy(rq.ids[j].data(), out_ids + (o + j) * D.top_k, D.top_k * 4);
+        std::memcpy(rq.ids[j].data(), out_ids + (o + j) * D.top_k,
+                    D.top_k * 4);
         std::memcpy(rq.mass[j].data(), out_mass + (o + j) * D.top_k,
                     D.top_k * 4);
-      }
-      if (rq.sampled) {
-        const std::uint32_t top = *std::max_element(
-            rq.mass[j].begin(), rq.mass[j].begin() + rq.top_k);
-        rq.top[j] = static_cast<float>(top) / static_cast<float>(1U << 24);
       }
     }
   }

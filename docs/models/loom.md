@@ -38,6 +38,19 @@ Useful options:
 - `--speculative off`: decode without the package's drafter. A package with
   one drafts by default.
 
+Requests that set no sampling fields use the defaults the package ships, as
+Gufo's other models use theirs. For Qwen4 35B-A3B that is temperature 1, top-p
+0.95 and top-k 20, with thinking on or off. A package that ships none answers
+greedily. For greedy output, start with `--temperature 0` or send
+`"temperature": 0`. The startup log and `/props` show the values in use.
+
+Most packages return no logits, so Gufo can't constrain or score their output.
+On those, a request with `response_format`, a required or named tool,
+`logprobs` or a repetition, frequency or presence penalty gets a 400 error that
+names the option. So does `min_p`, unless the package samples it itself.
+`tool_choice: "auto"` works with every package, but without logits the arguments
+aren't held to the tool's schema, even with `"strict": true`.
+
 ## Platforms
 
 Loom runs on Linux and Windows, on the Strix Halo GPU, and needs no ROCm.

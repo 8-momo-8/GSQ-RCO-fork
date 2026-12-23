@@ -422,6 +422,7 @@ public:
                 .batched_multi_token_decode_max_width = width_,
                 .prefix_reuse = true,
             },
+        .sampling_defaults = model_->sampling_defaults(),
         .scheduling =
             {
                 .pass_tokens =
@@ -479,6 +480,35 @@ public:
     const auto token = static_cast<std::int32_t>(id);
     return loom_text_embed_is_stop_token(model_->embed(), token) != 0 ||
            model_->ExtraStop(token);
+  }
+
+  // What the request asks for and this load cannot enforce: grammars, log
+  // probabilities and penalties need the logits the package does not return,
+  // a tool grammar also a call syntax Gufo knows.
+  [[nodiscard]] std::string UnsupportedReason(
+      const ext::ChatRequest& request,
+      const sampling::SamplingConfig& sampling) const override {
+    const bool logits = model_->logits().enabled;
+    const char* const why =
+        !logits ? "this Loom package returns no logits"
+        : reasoning_ok_ && native_.tools
+            ? "this Loom package makes optional tool calls without a grammar"
+            : "this Loom package's tool or reasoning syntax has no grammar";
+    const auto refuse = [&](std::string_view what) {
+      return std::string(what) + " is not supported: " + why;
+    };
+    if (AsksForGrammar(request) && !CanConstrain(request))
+      return refuse(request.response_format ? "response_format"
+                                            : "a required tool call");
+    if (logits)
+      return {};
+    if (sampling.logprobs)
+      return refuse("logprobs");
+    if (sampling.min_p > 0.0F && !model_->device_min_p())
+      return refuse("min_p");
+    if (sampling.penalties_enabled())
+      return refuse("a repetition, frequency or presence penalty");
+    return {};
   }
 
   [[nodiscard]] std::uint32_t VocabularySize() const override {
@@ -598,15 +628,8 @@ public:
     if (model_->draft_depth() > 0)
       context->tokens = tokens;
     context->opens_reasoning = OpensReasoningLocked(tokens);
-    RememberReasoningLocked(key, context->opens_reasoning);
-    // Automatic tool use stays on the device where a lazy grammar cannot
-    // follow the model (NativeDialect::auto_on_device).
-    const bool lazy_ambiguous =
-        native_.auto_on_device &&
-        request.tool_choice == ext::ChatRequest::ToolChoice::kAuto;
-    context->constraint_ok =
-        model_->logits().enabled && reasoning_ok_ &&
-        (request.tools.empty() || (native_.tools && !lazy_ambiguous));
+    RememberReasoning(key, context->opens_reasoning);
+    context->constraint_ok = CanConstrain(request);
     if (native_.tools)
       context->lazy_open = native_.tools->open;
     context->lazy_tools =
@@ -615,11 +638,7 @@ public:
     context->stream_calls =
         !raw_calls_.empty() && !request.tools.empty() &&
         request.tool_choice != ext::ChatRequest::ToolChoice::kNone;
-    context->shaped =
-        request.response_format != nullptr ||
-        (!request.tools.empty() &&
-         request.tool_choice == ext::ChatRequest::ToolChoice::kRequired) ||
-        !request.forced_tool_name.empty();
+    context->shaped = AsksForGrammar(request);
     if (request.reasoning.budget_tokens && !close_tokens_.empty())
       context->reasoning_budget = request.reasoning.budget_tokens;
     if (const std::size_t media =
@@ -657,9 +676,11 @@ public:
     // prompt cache keeps a checkpoint where a render of only those (and a
     // placeholder user turn) departs from this prompt.
     std::size_t shared = 0;
-    // Other sessions decode between the renders: each of a long conversation
-    // holds the model mutex for tens of milliseconds.
-    lock.unlock();
+    // Other sessions decode between the renders of a long conversation: each
+    // holds the model mutex for tens of milliseconds. A short one renders in
+    // a few, less than it would wait for another epoch before each render.
+    if (body.size() > kHeldRenderBytes)
+      lock.unlock();
     if (next_turn && !request.messages.empty()) {
       ext::ChatRequest next = request;
       next.messages.emplace_back(ext::ChatRole::kAssistant, "\x01");
@@ -689,17 +710,18 @@ public:
 
   // How many leading tokens of `tokens` (`count` of them) a render of
   // `request` shares; zero when the package refuses it. `with_effort` is
-  // whether the prompt rendered with the request's reasoning effort. Holds
-  // `lock` (the model mutex, released on entry) for the render only.
+  // whether the prompt rendered with the request's reasoning effort. Takes
+  // `lock` (the model mutex) for the render only, unless the caller holds it.
   [[nodiscard]] std::size_t CommonPrefix(
       const ext::ChatRequest& request, bool with_effort,
       const std::vector<std::int32_t>& tokens, std::size_t count,
-      std::unique_lock<std::recursive_mutex>& lock) const {
+      std::unique_lock<FairRecursiveMutex>& lock) const {
     const std::string body =
         ChatBody(model_->info().model_id, request, with_effort);
     std::vector<std::int32_t> other(model_->info().context_capacity);
     std::size_t other_count = 0;
-    if (!lock.owns_lock())
+    const bool held = lock.owns_lock();
+    if (!held)
       lock.lock();
     std::size_t common = 0;
     if (loom_text_embed_chat_prepare(model_->embed(), body.data(), body.size(),
@@ -709,7 +731,8 @@ public:
       while (common < limit && tokens[common] == other[common])
         ++common;
     }
-    lock.unlock();
+    if (!held)
+      lock.unlock();
     return common;
   }
 
@@ -807,7 +830,8 @@ public:
     return hasher.Finish();
   }
 
-  void RememberReasoningLocked(const BodyDigest& key, bool opens) const {
+  void RememberReasoning(const BodyDigest& key, bool opens) const {
+    std::lock_guard lock(recent_reasoning_mutex_);
     std::erase_if(recent_reasoning_,
                   [&](const auto& entry) { return entry.first == key; });
     if (recent_reasoning_.size() >= kRecentPrompts)
@@ -816,7 +840,7 @@ public:
   }
 
   std::optional<bool> RecalledReasoning(const BodyDigest& key) const {
-    std::lock_guard lock(model_->mutex());
+    std::lock_guard lock(recent_reasoning_mutex_);
     for (const auto& [digest, opens] : recent_reasoning_) {
       if (digest == key)
         return opens;
@@ -1524,15 +1548,34 @@ private:
 
   // --------------------------------------------------- host sampling ---
 
+  // Whether the request itself asks for output only a grammar can guarantee.
+  [[nodiscard]] static bool AsksForGrammar(const ext::ChatRequest& request) {
+    return request.response_format != nullptr ||
+           (!request.tools.empty() &&
+            request.tool_choice == ext::ChatRequest::ToolChoice::kRequired) ||
+           !request.forced_tool_name.empty();
+  }
+
+  // Whether this load can hold the request's output to a grammar. Automatic
+  // tool use stays on the device where a lazy grammar cannot follow the model
+  // (NativeDialect::auto_on_device).
+  [[nodiscard]] bool CanConstrain(const ext::ChatRequest& request) const {
+    const bool lazy_ambiguous =
+        native_.auto_on_device &&
+        request.tool_choice == ext::ChatRequest::ToolChoice::kAuto;
+    return model_->logits().enabled && reasoning_ok_ &&
+           (request.tools.empty() || (native_.tools && !lazy_ambiguous));
+  }
+
   [[nodiscard]] bool CanConstrain(const LoomState& loom) const {
     return model_->logits().enabled && loom.context != nullptr &&
            loom.context->constraint_ok;
   }
 
   // Controls the device sampler does not implement: they need the logit row.
-  [[nodiscard]] static bool StaticNeed(const sampling::SamplingConfig& config) {
+  [[nodiscard]] bool StaticNeed(const sampling::SamplingConfig& config) const {
     return config.logprobs.has_value() || config.penalties_enabled() ||
-           config.min_p > 0.0F;
+           (config.min_p > 0.0F && !model_->device_min_p());
   }
 
   // Whether this request samples on the host when it needs to: logits are on
@@ -1607,7 +1650,8 @@ private:
                   const sampling::SamplingConfig& config) const {
     auto* embed = model_->embed();
     std::string body = SamplingBody(model_->info().model_id, config,
-                                    loom.flag && model_->logits().enabled);
+                                    loom.flag && model_->logits().enabled,
+                                    model_->device_min_p());
     if (body != loom.bound) {
       std::size_t count = 0;
       loom_text_embed_request_t* request = nullptr;
@@ -1631,7 +1675,9 @@ private:
       Unconstrain(loom, sampler);
     if (!model_->logits().enabled && StaticNeed(sampler.config()))
       WarnOnce(unenforced_controls_, "this package returns no logits",
-               "logprobs, min_p and repetition penalties are ignored");
+               model_->device_min_p()
+                   ? "logprobs and repetition penalties are ignored"
+                   : "logprobs, min_p and repetition penalties are ignored");
     EnsureExtentLocked(loom, 2);
     const bool hosted = HostedLocked(loom, sampler.config());
     const bool consuming = loom.slot->deferred >= 0;
@@ -2215,9 +2261,13 @@ private:
   // Whether the log already said what this load does not enforce (WarnOnce).
   mutable std::atomic<bool> unenforced_grammar_{false};
   mutable std::atomic<bool> unenforced_controls_{false};
-  // Guarded by the model mutex: whether recently prepared prompts end inside
-  // reasoning, by the SHA-256 of their chat body (InitialOutputState).
+  // The longest chat body whose renders share one hold of the model mutex.
+  static constexpr std::size_t kHeldRenderBytes = std::size_t{64} << 10;
+  // Whether recently prepared prompts end inside reasoning, by the SHA-256 of
+  // their chat body (InitialOutputState). Under a mutex of its own, taken
+  // last, so that asking does not wait for an epoch.
   static constexpr std::size_t kRecentPrompts = 32;
+  mutable std::mutex recent_reasoning_mutex_;
   mutable std::vector<std::pair<BodyDigest, bool>> recent_reasoning_;
 
   // Device bytes of the KV pool's pages.

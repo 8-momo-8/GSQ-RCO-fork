@@ -12,6 +12,7 @@
 
 #include "src/families/qwen/hip_common/rope.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/dflash2_kernels.hpp"
+#include "src/families/qwen/qwen4exp_mmq/q6k_planar.hpp"
 #include "src/families/qwen/qwen4exp_mmq/q8_planar.hpp"
 
 namespace gufo::models::qwen4exp::d2 {
@@ -937,22 +938,22 @@ __global__ void __launch_bounds__(256) k_select(float cap, SelectBatch b) {
         mx = fmaxf(mx, __shfl_xor(mx, o, 32));
       // the first candidate with the best score
       const int best = __ffsll((long long)__ballot(sc == mx && l < K)) - 1;
+      const float e = __expf(sc - mx);
+      float es = 0.f;
+      for (int x = 0; x < K; ++x)
+        es += __shfl(e, x, 32);
       int tok;
       float conf;
       int chosen;
       if (q.temperature <= 0.f) {
-        const float e = __expf(sc - mx);
-        float zs = 0.f;
-        for (int x = 0; x < K; ++x)
-          zs += __shfl(e, x, 32);
         tok = q.ids[j * K + best];
-        conf = 1.f / zs;
+        conf = 1.f / es;
         chosen = best;
         // every candidate's mass: a grammar may draft another one
         // (Session::D2Constrain)
         if (l < K)
           q.mass[j * K + c] =
-              (unsigned)fminf(e / zs * (float)(1u << 24), (float)(1u << 24));
+              (unsigned)fminf(e / es * (float)(1u << 24), (float)(1u << 24));
       } else {
         // rank in score order (stable: candidate index among ties)
         int rank = 0;
@@ -1010,9 +1011,12 @@ __global__ void __launch_bounds__(256) k_select(float cap, SelectBatch b) {
         conf = (float)__shfl(m, pick, 32) / (float)kUnits;
         chosen = pick;
       }
+      if (l < K)
+        q.candidates[j * K + c] = q.ids[j * K + c];
       if (l == 0) {
         q.tokens[j] = tok;
         q.conf[j] = conf;
+        q.head[j] = 1.f / es;
         pred = chosen;
       }
     }
@@ -1707,24 +1711,44 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-// A planar head row's (q8_planar.hpp) products d * q of code l of every
-// block against x, as the Q8_0 rows' loops below form them.
-template<int kEmbd>
+// A planar head row's (q8_planar.hpp, q6k_planar.hpp) products d * q of code
+// l of every 32 values against x, as the stored rows' loops below form them.
+template<RowFormat F, int kEmbd>
 __device__ __forceinline__ float PlanarHeadDot(const uint8_t* __restrict__ head,
                                                int id,
                                                const _Float16* __restrict__ x,
                                                int l) {
-  const auto w = qwen4exp_q8p::RowOf(head, id, kEmbd / 32);
   float acc = 0.f;
-  for (int b = 0; b < kEmbd / 32; ++b)
-    acc += __half2float(qwen4exp_q8p::Scale(qwen4exp_q8p::ScaleBits(w, b))) *
-           (float)qwen4exp_q8p::CodeByte(w, b, l) * (float)x[b * 32 + l];
+  if constexpr (F == RowFormat::kQ6_K) {
+    static_assert(kEmbd == qwen4exp_q6p::kCols);
+    const auto w = qwen4exp_q6p::RowOf(head, id);
+    for (int b = 0; b < kEmbd / 32; ++b)
+      acc += qwen4exp_q6p::Value(w, b * 32 + l) * (float)x[b * 32 + l];
+  } else {
+    const auto w = qwen4exp_q8p::RowOf(head, id, kEmbd / 32);
+    for (int b = 0; b < kEmbd / 32; ++b)
+      acc += __half2float(qwen4exp_q8p::Scale(qwen4exp_q8p::ScaleBits(w, b))) *
+             (float)qwen4exp_q8p::CodeByte(w, b, l) * (float)x[b * 32 + l];
+  }
   return acc;
 }
 
+// The planar formats of a drafter width: Q8_0 heads, and Q6_K ones of the
+// planar layout's width.
+template<Shape S, class F>
+void AtPlanarFormat(RowFormat fmt, F&& f) {
+  if constexpr (S.embd == qwen4exp_q6p::kCols) {
+    if (fmt == RowFormat::kQ6_K)
+      return f.template operator()<RowFormat::kQ6_K>();
+  }
+  if (fmt != RowFormat::kQ8_0)
+    throw std::runtime_error("dflash2: planar head format");
+  f.template operator()<RowFormat::kQ8_0>();
+}
+
 // Exact rescoring of shortlisted head rows: wave per (row, candidate), the
-// head row against the F16 hidden row: a Q8_0 (or `planar` Q8_0) head's
-// loops as before, other formats through row_val.
+// head row against the F16 hidden row: a planar head's (PlanarHeadDot), a
+// Q8_0 one's loop, other formats through row_val.
 template<Shape S, RowFormat F, bool planar>
 __global__ void __launch_bounds__(256)
     k_rescore(const uint8_t* __restrict__ head, const _Float16* __restrict__ h,
@@ -1737,7 +1761,7 @@ __global__ void __launch_bounds__(256)
   const int r = wid / per_row;
   float acc;
   if constexpr (planar) {
-    acc = PlanarHeadDot<kEmbd>(head, ids[wid], h + (size_t)r * kEmbd, l);
+    acc = PlanarHeadDot<F, kEmbd>(head, ids[wid], h + (size_t)r * kEmbd, l);
   } else if constexpr (F == RowFormat::kQ8_0) {
     const uint8_t* w = head + (size_t)ids[wid] * (kEmbd / 32) * 34;
     const _Float16* x = h + (size_t)r * kEmbd;
@@ -1774,7 +1798,7 @@ __global__ void __launch_bounds__(256)
   const int r = q.row0 + wid / q.count, c = wid % q.count;
   float acc;
   if constexpr (planar) {
-    acc = PlanarHeadDot<kEmbd>(head, q.ids[c], h + (size_t)r * kEmbd, l);
+    acc = PlanarHeadDot<F, kEmbd>(head, q.ids[c], h + (size_t)r * kEmbd, l);
   } else if constexpr (F == RowFormat::kQ8_0) {
     const uint8_t* w = head + (size_t)q.ids[c] * (kEmbd / 32) * 34;
     const _Float16* x = h + (size_t)r * kEmbd;
@@ -2622,11 +2646,11 @@ void Rescore(hipStream_t s, const Shape& sh, const void* head, RowFormat fmt,
              float* out) {
   const int total = rows * kShortlist;
   AtShape(sh, [&]<Shape S>() {
-    if (planar && fmt != RowFormat::kQ8_0)
-      throw std::runtime_error("dflash2: planar head format");
     if (planar)
-      k_rescore<S, RowFormat::kQ8_0, true><<<(total + 7) / 8, 256, 0, s>>>(
-          static_cast<const uint8_t*>(head), h, ids, kShortlist, total, out);
+      AtPlanarFormat<S>(fmt, [&]<RowFormat F>() {
+        k_rescore<S, F, true><<<(total + 7) / 8, 256, 0, s>>>(
+            static_cast<const uint8_t*>(head), h, ids, kShortlist, total, out);
+      });
     else
       AtFormat(fmt, [&]<RowFormat F>() {
         k_rescore<S, F, false><<<(total + 7) / 8, 256, 0, s>>>(
@@ -2662,12 +2686,12 @@ void RescoreTable(hipStream_t s, const Shape& sh, const void* head,
   if (waves == 0)
     return;
   AtShape(sh, [&]<Shape S>() {
-    if (planar && fmt != RowFormat::kQ8_0)
-      throw std::runtime_error("dflash2: planar head format");
     if (planar)
-      k_rescore_table<S, RowFormat::kQ8_0, true>
-          <<<dim3((waves + 7) / 8, b.count), 256, 0, s>>>(
-              static_cast<const uint8_t*>(head), h, b, out);
+      AtPlanarFormat<S>(fmt, [&]<RowFormat F>() {
+        k_rescore_table<S, F, true>
+            <<<dim3((waves + 7) / 8, b.count), 256, 0, s>>>(
+                static_cast<const uint8_t*>(head), h, b, out);
+      });
     else
       AtFormat(fmt, [&]<RowFormat F>() {
         k_rescore_table<S, F, false>

@@ -1391,7 +1391,7 @@ void CheckQ6KHeadArgmax() {
   CheckHip(hipMalloc(&fused, tokens * sizeof(HeadCandidate)), "head fused");
   CheckHip(hipMalloc(&scratch, tokens * kParts * sizeof(*scratch)),
            "head scratch");
-  CheckHip(hipMalloc(&ref_ids, tokens * sizeof(*ref_ids)), "head ids");
+  CheckHip(hipMalloc(&ref_ids, tokens * 2 * sizeof(*ref_ids)), "head ids");
   CheckHip(hipMalloc(&greedy_ids, tokens * sizeof(*greedy_ids)), "greedy ids");
   CheckHip(hipMalloc(&greedy_out, tokens * sizeof(*greedy_out)), "greedy out");
   float* greedy_scratch_dev = nullptr;
@@ -1414,7 +1414,9 @@ void CheckQ6KHeadArgmax() {
       if (parts <= 0 || qwen4exp_mmq_q6_K_head_argmax_finish_preq(
                             partials, fused, n, parts, nullptr))
         throw std::runtime_error("fused Q6_K argmax finish failed");
-      q::Argmax(full, scratch, ref_ids, n, rows, nullptr);
+      for (int t = 0; t < n; ++t)
+        q::SelectDraftToken(full + static_cast<std::size_t>(t) * rows, scratch,
+                            ref_ids + 2 * t, rows, {}, nullptr);
       if (finite_only) {
         gufo::hip::LaunchBatchedGPUArgmax(
             full, greedy_ids, n, rows,
@@ -1424,13 +1426,13 @@ void CheckQ6KHeadArgmax() {
       }
       const auto host_full = Download(full, std::size_t{n} * rows);
       const auto host_fused = Download(fused, n);
-      const auto ids = Download(ref_ids, n);
+      const auto ids = Download(ref_ids, 2 * n);
       std::vector<q::ArgmaxCandidate> gpu_out;
       if (finite_only)
         gpu_out = Download(greedy_out, n);
       for (int t = 0; t < n; ++t) {
         const float* row = host_full.data() + std::size_t{t} * rows;
-        const std::int32_t id = ids[t];
+        const std::int32_t id = ids[2 * t];
         const float expected = row[id];
         if (host_fused[t].index != id ||
             std::memcmp(&host_fused[t].value, &expected, sizeof(float)) != 0) {

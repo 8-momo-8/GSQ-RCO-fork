@@ -26,6 +26,17 @@ gufo serve llm --model loom-fun/<name>
 | KV memory | logs it | allocates and pages it |
 | Sampling | with logits: grammars, logprobs, min-p, penalties | otherwise, on device |
 
+Every Loom call runs under one model mutex: decode epochs, prefill, snapshot
+captures, and the tokenization and rendering that HTTP threads do to prepare a
+request. A decode loop releases it and asks for it again at once, so the mutex
+(`loom_lock.hpp`) is first come, first served: a thread that is waiting gets it
+at the next release, after one hold of each thread ahead of it.
+`std::recursive_mutex` promises no order, and there the decode loop usually won.
+Preparing a request renders up to three prompts (its own, the next turn's and
+the shared prefix's). A chat body up to 64 KiB renders them under one hold; a
+longer one releases the mutex between them, so that other sessions keep
+decoding.
+
 One Gufo session is one Loom row. Prefill runs in chunks of the package's
 prefill capacity; there is no layered prefill.
 
@@ -39,6 +50,38 @@ drafter, not Qwen4's MTP drafter), so the runner copies only in epochs of
 one row and measures: runs of copying and drafting epochs are compared by
 output tokens per millisecond, and copies back off where they lose
 (`CopyGate`).
+
+Sampling defaults are the package's own: the `sampling` options of the served
+preset in `model.json`, which Loom itself gives the package's chat program,
+else `sampling_defaults` or `sampling` in `llm_config.json`. The runner
+publishes `temperature`, `top_p` and `top_k` from them in its descriptor, so
+server options and request fields override them as for every other model. Each
+request then sends its resolved values, neutral ones included: a field left out
+of a request takes the package's default, so `top_k: 0` (the whole vocabulary)
+must be sent. Qwen's chat program refuses `top_p: 0`, so it's sent as the
+smallest value it accepts, which also keeps only the most likely token.
+
+`min_p` is published and sent the same way when the served preset's options
+name it, as NemoChonk Nano's do (0.005): that package samples it on the device.
+A chat program without it ignores it without an error, so a request that
+succeeds proves nothing. Where the preset doesn't name it, `min_p` needs logits,
+or a request that sets it is refused, even if the package's sampler has it.
+
+Four limits:
+
+- Default penalties aren't published, because Gufo doesn't send them. The
+  package's sampler still applies its own, and the load log says so.
+- The defaults are the same with thinking off. Qwen's chat program switches to
+  temperature 0.7 and top-p 0.8 when a request turns thinking off, for the
+  fields the request leaves out. The body that binds a row's sampling names no
+  thinking mode and always sets them, so that switch never applies. `model.json`
+  and `llm_config.json` don't state these values; the sampling record
+  `loom_text_embed_chat_prepare` returns for such a request holds them, but Gufo
+  doesn't read it.
+- `gufo prompt` and `gufo chat` don't use a runner's defaults, so they stay
+  greedy unless `--temperature` is given.
+- Without a seed, the package draws one from its own request counter, so the
+  first requests after two restarts can sample the same text.
 
 ## Install and load
 
@@ -106,9 +149,12 @@ Windows) when the first package opens, so Gufo runs without it otherwise.
 
 ## Limits
 
-- Strict tools, JSON schemas, logprobs, min-p and penalties need a package
-  built with logits. Without them, requests are served unconstrained, and
-  the log says so once per load, the first time a request needs them.
+- JSON schemas, required or named tools, logprobs, min-p and penalties need a
+  package built with logits. Without them, a request that asks for one gets a
+  400 that names it (`UnsupportedReason`). Defaults the server was started with
+  are not refused: the log says once per load that they are ignored.
+- `"strict": true` on a tool the model may choose to call also needs logits, but
+  isn't refused: many clients always send it. Its arguments are unconstrained.
 - Greedy output can differ from loom-serve at near-ties, because Loom's
   results depend on batch shape.
 - Containers need `--security-opt seccomp=unconfined`.

@@ -56,12 +56,12 @@
       "src/runtime/constraint/json_constraint.cpp": 3081,
       "src/serving/text/component_text_cache.cpp": 4545,
       "src/serving/text/text_generation_scheduler.cpp": 3682,
-      "src/families/qwen/qwen4exp_engine/engine.cpp": 3199,
+      "src/families/qwen/qwen4exp_engine/engine.cpp": 3267,
       "src/families/qwen/qwen4exp_engine/rocm/executor_layers.cpp": 3687,
       "src/families/qwen/qwen4exp_engine/rocm/executor_passes.cpp": 3856,
-      "src/families/qwen/qwen4exp_engine/rocm/kernels.hip.cpp": 3237,
+      "src/families/qwen/qwen4exp_engine/rocm/kernels.hip.cpp": 3250,
       "src/families/qwen/qwen4exp_engine/rocm/kernels_attention.hip.cpp": 3175,
-      "src/families/qwen/qwen4exp_mmq/mmvq.hip.cpp": 3476,
+      "src/families/qwen/qwen4exp_mmq/mmvq.hip.cpp": 3485,
       "tests/families/qwen/qwen4exp/text_lora_test.cpp": 3340,
       "src/models/nemochonk_nano/tests/bench/nemochonk_moe_wip.hip": 3161
     }

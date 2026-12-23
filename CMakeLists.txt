@@ -771,9 +771,10 @@ add_library(gufo_http STATIC
   src/serving/api/audio_asr_api.cpp
   src/serving/audio/asr_service.cpp
   src/serving/api/embeddings_api.cpp
-  src/serving/embed/embedding_service.cpp
+  src/serving/embed/cpp/embed_service.cpp
+  src/serving/embed/cpp/embedding_service.cpp
   src/serving/api/rerank_api.cpp
-  src/serving/embed/rerank_service.cpp
+  src/serving/embed/cpp/rerank_service.cpp
   src/serving/api/media_api.cpp
   src/serving/media/media_jobs.cpp
   src/serving/media/media_service.cpp
@@ -805,13 +806,13 @@ target_link_libraries(gufo_http PUBLIC gufo_logging gufo_ext_runtime gufo_core g
 add_library(gufo_serve_launch STATIC
   src/serving/launch/serve_launch.cpp
   src/serving/launch/serve_process.cpp
+  src/serving/launch/serve_host/cpp/serve_host.cpp
   src/serving/text/text_serve_launch.cpp
   src/serving/audio/speech_serve_launch.cpp
   src/serving/vision/image_serve_launch.cpp
   src/serving/vision/video_serve_launch.cpp
   src/serving/media/media_serve_launch.cpp
-  src/serving/embed/embedding_serve_launch.cpp
-  src/serving/embed/rerank_serve_launch.cpp
+  src/serving/embed/cpp/embed_serve_launch.cpp
   src/serving/decision/decision_serve_launch.cpp)
 target_link_libraries(gufo_serve_launch PUBLIC gufo_http gufo_serving
   gufo_diagnostics gufo_logging gufo_core)
@@ -1342,6 +1343,14 @@ endfunction()
   set_tests_properties(embedding_metrics_test PROPERTIES
     LABELS "cpu;server;http;correctness" TIMEOUT 30)
 
+  gufo_add_test(embed_scenario_test
+    SOURCES tests/serving/embed/embed_scenario_test.cpp
+    LIBS gufo_serve_launch
+    LABELS cpu server http correctness
+    TIMEOUT 30)
+  target_compile_definitions(embed_scenario_test PRIVATE
+    GUFO_EMBED_SCENARIOS="${PROJECT_SOURCE_DIR}/tests/serving/embed/embed_scenarios.golden")
+
   add_executable(metrics_golden_test tests/serving/metrics/metrics_golden_test.cpp)
   target_link_libraries(metrics_golden_test PRIVATE gufo_http)
   target_compile_definitions(metrics_golden_test PRIVATE
@@ -1606,16 +1615,20 @@ endfunction()
       add_dependencies(platform_rdma_events_test
         platform_rdma_fake_verbs_${variant})
     endforeach()
+    # The preload also wins over an RPATH that lists the system library
+    # directory, which the loader searches before LD_LIBRARY_PATH.
+    # GCC's shared ASan runtime refuses to start behind a preloaded library,
+    # so the cpu-sanitizer build turns that link-order check off.
     add_test(NAME platform_rdma_events_test
       COMMAND platform_rdma_events_test current)
     set_tests_properties(platform_rdma_events_test PROPERTIES
       LABELS "cpu;platform" TIMEOUT 30 ENVIRONMENT
-      "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_rdma_fake_verbs_current>")
+      "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_rdma_fake_verbs_current>;LD_PRELOAD=$<TARGET_FILE:platform_rdma_fake_verbs_current>;ASAN_OPTIONS=verify_asan_link_order=0")
     add_test(NAME platform_rdma_events_old_test
       COMMAND platform_rdma_events_test old)
     set_tests_properties(platform_rdma_events_old_test PROPERTIES
       LABELS "cpu;platform" TIMEOUT 30 ENVIRONMENT
-      "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_rdma_fake_verbs_old>")
+      "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_rdma_fake_verbs_old>;LD_PRELOAD=$<TARGET_FILE:platform_rdma_fake_verbs_old>;ASAN_OPTIONS=verify_asan_link_order=0")
     # The TP communicator's fatal path when the driver stops the link,
     # against the same fake (injected flushed completion and ENOTCONN).
     if(TARGET gufo_distributed_hip)
@@ -1632,7 +1645,7 @@ endfunction()
         COMMAND distributed_rdma_link_stop_test)
       set_tests_properties(distributed_rdma_link_stop_test PROPERTIES
         LABELS "distributed;hip;gpu;rdna35" TIMEOUT 60 ENVIRONMENT
-        "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_rdma_fake_verbs_current>")
+        "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_rdma_fake_verbs_current>;LD_PRELOAD=$<TARGET_FILE:platform_rdma_fake_verbs_current>;ASAN_OPTIONS=verify_asan_link_order=0")
     endif()
   endif()
 

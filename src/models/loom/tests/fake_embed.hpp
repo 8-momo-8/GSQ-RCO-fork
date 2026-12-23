@@ -44,6 +44,8 @@ struct State {
       "<tool_call>\n{\"name\": \"qprobe\", \"arguments\": {\"zz\": "
       "7}}\n</tool_call>"};
   std::string reasoning_close{"</think>"};
+  // The body of the last request bound to a row: its sampling.
+  std::string bound_body;
   // The document a request naming Q7copy9 renders in its prompt.
   std::string copy_text;
   // The output reader withholds tool calls from this marker on, as
@@ -60,6 +62,13 @@ struct State {
   // kernel; the spans the last open asked for.
   std::uint32_t reject_spans_below{0};
   std::uint32_t opened_spans{0};
+  // Runs as each decode epoch starts, under the runner's model lock.
+  std::function<void()> on_decode;
+  // Runs as each chat render starts, under the runner's model lock.
+  std::function<void()> on_render;
+  // Pinning a row succeeds (no capacity otherwise); the pins made.
+  bool pinnable{false};
+  std::uint32_t pins{0};
   // Checkpoints released, in order.
   std::vector<const void*> released;
 };
