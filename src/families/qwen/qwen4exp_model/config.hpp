@@ -42,9 +42,8 @@ inline constexpr Geometry kQwen4_35B_A3BGeometry{40,  2048, 256, 16, 32,
 inline constexpr Geometry kQwen4_15B_A2BGeometry{28,  2048, 256, 16, 32,
                                                  128, 8,    512, 128};
 /// Every geometry the family kernels implement.
-inline constexpr Geometry kKnownGeometries[] = {kFlashNextGeometry,
-                                                kQwen4_35B_A3BGeometry,
-                                                kQwen4_15B_A2BGeometry};
+inline constexpr Geometry kKnownGeometries[] = {
+    kFlashNextGeometry, kQwen4_35B_A3BGeometry, kQwen4_15B_A2BGeometry};
 /// The widest stream and hyper-connection rank among kKnownGeometries: the
 /// capacity of fixed-size kernel state and scratch.
 inline constexpr std::uint32_t kMaxKnownHidden = [] {
@@ -66,6 +65,12 @@ inline constexpr std::uint32_t kMaxKnownHcRank = [] {
 struct Config {
   static constexpr std::uint32_t kMaxPleHeads = 16;
   static constexpr std::uint32_t kMaxPleNgram = 3;
+  /// Tokens and blocks one query selects; sparse attention sizes its list for
+  /// them.
+  static constexpr std::uint32_t kIndexerTopK = 2048;
+  static constexpr std::uint32_t kCompressRatio = 4;
+  static constexpr std::uint32_t kSelectedBlocks =
+      kIndexerTopK / kCompressRatio;
 
   std::uint32_t num_layers{0};      ///< Trunk layers (MTP block excluded).
   std::uint32_t num_layers_all{0};  ///< block_count, includes the MTP block.

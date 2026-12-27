@@ -1178,7 +1178,8 @@ __global__ void HcCombineMoeF32Kernel(
 #pragma unroll 8
         for (std::uint32_t k = 0; k < used; ++k) {
           const float wk = weights[static_cast<std::size_t>(t) * used + k];
-          const float4 e = Load4(rows + static_cast<std::size_t>(k) * hidden + i);
+          const float4 e =
+              Load4(rows + static_cast<std::size_t>(k) * hidden + i);
           b.x = __fmaf_rn(wk, e.x, b.x);
           b.y = __fmaf_rn(wk, e.y, b.y);
           b.z = __fmaf_rn(wk, e.z, b.z);
@@ -1288,8 +1289,7 @@ __global__ void HcCombineMoeF32Kernel(
       // A stream starting mid-chunk rotates the natural hidden-chunk waves
       // by whole waves; place them in the separate build's shared slots so
       // the ordered eight-wave total is the same.
-      const std::uint32_t shift =
-          ((k * hidden) % (kThreads * 4)) / (32 * 4);
+      const std::uint32_t shift = ((k * hidden) % (kThreads * 4)) / (32 * 4);
       shared[k][(wave + shift) % (kThreads / 32)] = ss[k];
     }
   }
@@ -2157,9 +2157,8 @@ bool HcCombineMoeF32(float* res, const float* expert_out, const float* weights,
   constexpr std::uint32_t kHalves = 2;
   const auto launch = [&]<std::uint32_t kMaxChunks, bool kSteer>() {
     const auto combine =
-        inject_w != nullptr
-            ? HcCombineMoeF32Kernel<true, true, true, kMaxChunks, kHalves,
-                                    kSteer>
+        inject_w != nullptr ? HcCombineMoeF32Kernel<true, true, true,
+                                                    kMaxChunks, kHalves, kSteer>
         : prior_out != nullptr
             ? (gamma ? HcCombineMoeF32Kernel<true, true, false, kMaxChunks,
                                              kHalves, kSteer>

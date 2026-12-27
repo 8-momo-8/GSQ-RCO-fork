@@ -34,6 +34,9 @@ ds41_expert_store* ds41_expert_store_create(
     uint64_t cache_limit_bytes = 0, uint32_t prefill_batch = 0,
     const char* histogram_path = nullptr);
 void ds41_expert_store_destroy(ds41_expert_store* store);
+/* Device memory such a store holds beside its cache. */
+uint64_t ds41_expert_store_stage_bytes(const ds41_model* model,
+                                       const ds41_weights* weights);
 
 /* Splits every expert read between the model's GGUF and a tails file built by
  * tools/models/deepseek41flash/pack_expert_tails.py, normally on a second
@@ -41,6 +44,10 @@ void ds41_expert_store_destroy(ds41_expert_store* store);
  * match this model's expert tensors byte for byte; false (with a message)
  * leaves reads unchanged. */
 bool ds41_expert_store_attach_tails(ds41_expert_store* store, const char* path);
+
+/* Whether decode batches' predictions read: once the cache's seed measured
+ * the drives' rate, which sizes their reads in flight. */
+bool ds41_expert_store_decode_prefetch(const ds41_expert_store* store);
 
 /* The underlying store, which serving sizes once the sessions exist
  * (gufo::ext::TextRunnerExpertCacheClaim). */
@@ -84,7 +91,7 @@ bool ds41_expert_store_prefetch(ds41_expert_store* store, uint32_t layer,
  * Returns false when the record was refused (best effort by design). */
 bool ds41_expert_store_predict(ds41_expert_store* store, uint32_t layer,
                                hipEvent_t done, const int32_t* ids,
-                               uint32_t count, bool wide);
+                               uint32_t count, bool wide, bool decode = false);
 
 /* Reopens the prediction window at `layer`, the next prepare's target, when
  * an evaluation starts somewhere other than after the last prepared layer
@@ -114,5 +121,19 @@ bool ds41_expert_store_prefetch_idle(const ds41_expert_store* store);
 ds41_expert_store_stats ds41_expert_store_get_stats(
     const ds41_expert_store* store);
 void ds41_expert_store_log(const ds41_expert_store* store);
+
+/* How long one default prompt pass waits for uncached experts. One more pass
+ * reads them again, so this is what each pass a prompt saves is worth beside
+ * its compute (DS41_PREFILL_PASS_NS). */
+struct ds41_expert_pass_wait {
+  /* The mean of the default passes run so far; before the first, an estimate
+   * from the share of the experts the cache misses. */
+  bool measured = false;
+  double ns = 0.0;
+};
+ds41_expert_pass_wait ds41_expert_store_pass_wait(
+    const ds41_expert_store_stats& stats);
+/* What the drive delivered for the cache's seed, or a default rate. */
+double ds41_expert_store_read_rate(const ds41_expert_store_stats& stats);
 
 #endif  // GUFO_MODELS_DEEPSEEK_V41_FLASH_RUNTIME_EXPERT_STORE_H_

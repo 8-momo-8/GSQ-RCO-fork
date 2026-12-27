@@ -198,9 +198,10 @@ __global__ void matmul_bf16_vec8_kernel(const uint16_t* w, const float* x,
 }
 
 template<uint32_t kTT>
-__global__ void matmul_bf16_vec8_tokens_kernel(
-    const uint16_t* w, const float* x, float* out, uint32_t rows, uint32_t k,
-    uint32_t n) {
+__global__ void matmul_bf16_vec8_tokens_kernel(const uint16_t* w,
+                                               const float* x, float* out,
+                                               uint32_t rows, uint32_t k,
+                                               uint32_t n) {
   const uint32_t row =
       blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   if (row >= rows)
@@ -208,8 +209,7 @@ __global__ void matmul_bf16_vec8_tokens_kernel(
   const uint32_t lane = threadIdx.x % warpSize;
   const uint32_t t0 = blockIdx.y * kTT;
   const uint32_t tn = min(kTT, n - t0);
-  const uint4* r =
-      reinterpret_cast<const uint4*>(w + (uint64_t)row * k);
+  const uint4* r = reinterpret_cast<const uint4*>(w + (uint64_t)row * k);
   float acc[kTT] = {};
 #pragma unroll 4
   for (uint32_t i = lane; i < k / 8; i += warpSize) {
@@ -225,8 +225,8 @@ __global__ void matmul_bf16_vec8_tokens_kernel(
     for (uint32_t t = 0; t < kTT; t++) {
       if (t >= tn)
         continue;
-      const float4* xt = reinterpret_cast<const float4*>(
-          x + (uint64_t)(t0 + t) * k);
+      const float4* xt =
+          reinterpret_cast<const float4*>(x + (uint64_t)(t0 + t) * k);
       const float4 a = xt[2 * i], b = xt[2 * i + 1];
       acc[t] = bf16_dot8_fma(acc[t], wv, a, b);
     }
@@ -574,8 +574,7 @@ __global__ void hc_read_norm_kernel(const float* s0, const float* s1,
 #pragma unroll
     for (int k = 0; k < 12; ++k) {
       const uint32_t i = threadIdx.x + 256 * k;
-      const float v =
-          w0 * s0[base + i] + w1 * s1[base + i] + w2 * s2[base + i];
+      const float v = w0 * s0[base + i] + w1 * s1[base + i] + w2 * s2[base + i];
       r[k] = v;
       ss += v * v;
     }
@@ -599,11 +598,11 @@ __global__ void hc_read_norm_kernel(const float* s0, const float* s1,
     out[base + i] = (norm_w ? norm_w[i] : 1.0f) * (out[base + i] * scale);
 }
 
-__global__ void hc_read_norm2_kernel(
-    const float* s0, const float* s1, const float* s2,
-    const float* read_w1, const float* norm_w1, float* out1,
-    const float* read_w2, const float* norm_w2, float* out2, uint32_t n,
-    float eps) {
+__global__ void hc_read_norm2_kernel(const float* s0, const float* s1,
+                                     const float* s2, const float* read_w1,
+                                     const float* norm_w1, float* out1,
+                                     const float* read_w2, const float* norm_w2,
+                                     float* out2, uint32_t n, float eps) {
   const uint64_t base = (uint64_t)blockIdx.x * n;
   const float a0 = read_w1[0], a1 = read_w1[1], a2 = read_w1[2];
   const float b0 = read_w2[0], b1 = read_w2[1], b2 = read_w2[2];
@@ -883,9 +882,10 @@ __global__ void conv1d_silu_state_kernel(const float* qkv, const float* weight,
   state[2 * channels + c] = h2;
 }
 
-__device__ __forceinline__ float gdp_raw_at(
-    const float* q, const float* k, const float* v, const float* state,
-    int row, uint32_t c, uint32_t channels) {
+__device__ __forceinline__ float gdp_raw_at(const float* q, const float* k,
+                                            const float* v, const float* state,
+                                            int row, uint32_t c,
+                                            uint32_t channels) {
   if (row < 0)
     return state[(uint64_t)(3 + row) * channels + c];
   if (c < kModelDim)
@@ -898,8 +898,8 @@ __global__ __launch_bounds__(256) void gdp_conv_direct_kernel(
     const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, const float* __restrict__ weight,
     const float* __restrict__ state, float* __restrict__ out, uint32_t n,
-    uint32_t channels, float* __restrict__ snapshots,
-    uint64_t snapshot_stride, uint32_t capture_tokens) {
+    uint32_t channels, float* __restrict__ snapshots, uint64_t snapshot_stride,
+    uint32_t capture_tokens) {
   const uint32_t t = blockIdx.x;
   if (t >= n)
     return;
@@ -1197,29 +1197,33 @@ __global__ __launch_bounds__(256) void gdp_prep_tiled_kernel(
     const int sr = idx / 128, d = idx % 128;
     const int row = t0 - 3 + sr;
     const uint32_t c = static_cast<uint32_t>(head) * 128 + d;
-    rq[sr][d] = row < 0
-        ? conv_state[static_cast<uint64_t>(3 + row) * kGdpChannels + c]
-        : q_raw[static_cast<uint64_t>(row) * kModelDim + head * 128 + d];
+    rq[sr][d] =
+        row < 0
+            ? conv_state[static_cast<uint64_t>(3 + row) * kGdpChannels + c]
+            : q_raw[static_cast<uint64_t>(row) * kModelDim + head * 128 + d];
   }
   for (int idx = tid; idx < rn * 384; idx += 256) {
     const int sr = idx / 384, rem = idx % 384, step = rem / 128, d = rem % 128;
     const int row = t0 - 3 + sr;
-    const uint32_t c = kModelDim +
-        (static_cast<uint32_t>(step) * kGdpHeads + head) * 128 + d;
-    rk[sr][step][d] = row < 0
-        ? conv_state[static_cast<uint64_t>(3 + row) * kGdpChannels + c]
-        : k_raw[static_cast<uint64_t>(row) * kGdpKDim +
-                (static_cast<uint64_t>(step) * kGdpHeads + head) * 128 + d];
+    const uint32_t c =
+        kModelDim + (static_cast<uint32_t>(step) * kGdpHeads + head) * 128 + d;
+    rk[sr][step][d] =
+        row < 0
+            ? conv_state[static_cast<uint64_t>(3 + row) * kGdpChannels + c]
+            : k_raw[static_cast<uint64_t>(row) * kGdpKDim +
+                    (static_cast<uint64_t>(step) * kGdpHeads + head) * 128 + d];
   }
   for (int idx = tid; idx < rn * 192; idx += 256) {
     const int sr = idx / 192, rem = idx % 192, step = rem / 64, d = rem % 64;
     const int row = t0 - 3 + sr;
     const uint32_t c = kModelDim + kGdpKDim +
-        (static_cast<uint32_t>(step) * kGdpHeads + head) * 64 + d;
-    rv[sr][step][d] = row < 0
-        ? conv_state[static_cast<uint64_t>(3 + row) * kGdpChannels + c]
-        : v_raw[static_cast<uint64_t>(row) * kGdpVDim +
-                (static_cast<uint64_t>(step) * kGdpHeads + head) * 64 + d];
+                       (static_cast<uint32_t>(step) * kGdpHeads + head) * 64 +
+                       d;
+    rv[sr][step][d] =
+        row < 0
+            ? conv_state[static_cast<uint64_t>(3 + row) * kGdpChannels + c]
+            : v_raw[static_cast<uint64_t>(row) * kGdpVDim +
+                    (static_cast<uint64_t>(step) * kGdpHeads + head) * 64 + d];
   }
   __syncthreads();
   if (warp >= len)
@@ -1242,8 +1246,8 @@ __global__ __launch_bounds__(256) void gdp_prep_tiled_kernel(
     for (int k = 0; k < 4; ++k) {
       const uint32_t d = lane + 32 * k;
       const uint32_t c = head * 128 + d;
-      qv[k] = conv_at(c, rq[sr][d], rq[sr + 1][d], rq[sr + 2][d],
-                      rq[sr + 3][d]);
+      qv[k] =
+          conv_at(c, rq[sr][d], rq[sr + 1][d], rq[sr + 2][d], rq[sr + 3][d]);
       qss += qv[k] * qv[k];
     }
     qss = warp_sum(qss);
@@ -1261,15 +1265,15 @@ __global__ __launch_bounds__(256) void gdp_prep_tiled_kernel(
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       const uint32_t d = lane + 32 * k;
-      const uint32_t c = kModelDim +
-          (step * kGdpHeads + head) * 128 + d;
+      const uint32_t c = kModelDim + (step * kGdpHeads + head) * 128 + d;
       kv[k] = conv_at(c, rk[sr][step][d], rk[sr + 1][step][d],
                       rk[sr + 2][step][d], rk[sr + 3][step][d]);
       kss += kv[k] * kv[k];
     }
     kss = warp_sum(kss);
     const float scale = rsqrtf(kss + 1e-6f);
-    float* dst = k_buf +
+    float* dst =
+        k_buf +
         (((static_cast<uint64_t>(t) * kGdpR + step) * kGdpHeads + head) * 128);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -1278,28 +1282,29 @@ __global__ __launch_bounds__(256) void gdp_prep_tiled_kernel(
     }
   }
   for (uint32_t step = 0; step < kGdpR; ++step) {
-    float* dst = v_buf +
+    float* dst =
+        v_buf +
         (((static_cast<uint64_t>(t) * kGdpR + step) * kGdpHeads + head) * 128);
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
       const uint32_t d = lane + 32 * k;
-      const uint32_t c = kModelDim + kGdpKDim +
-          (step * kGdpHeads + head) * 64 + d;
+      const uint32_t c =
+          kModelDim + kGdpKDim + (step * kGdpHeads + head) * 64 + d;
       dst[d] = conv_at(c, rv[sr][step][d], rv[sr + 1][step][d],
                        rv[sr + 2][step][d], rv[sr + 3][step][d]);
     }
   }
   if (lane == 0) {
-    const float a = alpha[static_cast<uint64_t>(t) * kGdpHeads + head] +
-                    dt_bias[head];
+    const float a =
+        alpha[static_cast<uint64_t>(t) * kGdpHeads + head] + dt_bias[head];
     float g = softplus_f(a) * ssm_a[head];
     if (has_decay_min)
       g = fminf(fmaxf(g, decay_min), 0.0f);
     g_buf[static_cast<uint64_t>(t) * kGdpHeads + head] = expf(g);
     for (uint32_t step = 0; step < kGdpR; ++step) {
-      const float raw = beta_logits[
-          static_cast<uint64_t>(t) * (kGdpHeads * kGdpR) +
-          step * kGdpHeads + head];
+      const float raw =
+          beta_logits[static_cast<uint64_t>(t) * (kGdpHeads * kGdpR) +
+                      step * kGdpHeads + head];
       beta_buf[((static_cast<uint64_t>(t) * kGdpR + step) * kGdpHeads + head)] =
           sigmoid_f(raw);
     }
@@ -1359,8 +1364,7 @@ __global__ __launch_bounds__(512) void gdp_recurrence_kernel(
 #pragma unroll
     for (uint32_t ss = 0; ss < kGdpR; ss++)
       cur_v[ss] =
-          v_buf[(((uint64_t)(0 * kGdpR + ss)) * kGdpHeads + head) * kGdpD +
-                j];
+          v_buf[(((uint64_t)(0 * kGdpR + ss)) * kGdpHeads + head) * kGdpD + j];
   }
   store_scalar(0, load_scalar(0), tid < kGdpR + 1 ? load_meta(0) : 0.0f);
   __syncthreads();
@@ -1380,10 +1384,8 @@ __global__ __launch_bounds__(512) void gdp_recurrence_kernel(
     if (has_next && lane == 0) {
 #pragma unroll
       for (uint32_t ss = 0; ss < kGdpR; ss++)
-        next_v[ss] = v_buf[(((uint64_t)((t + 1) * kGdpR + ss) * kGdpHeads +
-                             head) *
-                                kGdpD +
-                            j)];
+        next_v[ss] = v_buf[(
+            ((uint64_t)((t + 1) * kGdpR + ss) * kGdpHeads + head) * kGdpD + j)];
     }
     const float decay = smeta[buf][kGdpR];
 #pragma unroll
@@ -1444,7 +1446,8 @@ __global__ __launch_bounds__(32) void gdp_recurrence_nano_kernel(
     float* __restrict__ out_raw, int rows, float* __restrict__ snapshots,
     uint64_t snapshot_stride, uint32_t capture_tokens) {
   const int h = blockIdx.x;
-  const int j = blockIdx.y * kNanoRecurRowsPerBlock + threadIdx.x / kNanoRecurLanes;
+  const int j =
+      blockIdx.y * kNanoRecurRowsPerBlock + threadIdx.x / kNanoRecurLanes;
   const int sub = threadIdx.x % kNanoRecurLanes;
   __shared__ __attribute__((aligned(16))) float red[32];
   constexpr int kKeys = kNanoRecurKeys;
@@ -1455,8 +1458,8 @@ __global__ __launch_bounds__(32) void gdp_recurrence_nano_kernel(
     const f4 a = r[0], c = r[1];
     return ((a.x + c.x) + (a.z + c.z)) + ((a.y + c.y) + (a.w + c.w));
   };
-  float* st = state + (static_cast<std::size_t>(h) * kGdpV + j) * kGdpD +
-              sub * kKeys;
+  float* st =
+      state + (static_cast<std::size_t>(h) * kGdpV + j) * kGdpD + sub * kKeys;
   float s[kKeys];
 #pragma unroll
   for (int i = 0; i < kKeys; ++i)
@@ -1470,8 +1473,8 @@ __global__ __launch_bounds__(32) void gdp_recurrence_nano_kernel(
     float g;
   };
   const auto load = [&](int t, In& in) {
-    const uint64_t qb = (static_cast<uint64_t>(t) * kGdpHeads + h) * kGdpD +
-                        sub * kKeys;
+    const uint64_t qb =
+        (static_cast<uint64_t>(t) * kGdpHeads + h) * kGdpD + sub * kKeys;
     const float4* qr = reinterpret_cast<const float4*>(q_buf + qb);
 #pragma unroll
     for (int i = 0; i < kKeys / 4; ++i) {
@@ -1538,8 +1541,8 @@ __global__ __launch_bounds__(32) void gdp_recurrence_nano_kernel(
           o = __fmaf_rn(s[i], cur.q[i], o);
         o = row_sum(o);
         if (sub == 0)
-          out_raw[static_cast<std::size_t>(t) * kGdpHeads * kGdpV +
-                  h * kGdpV + j] = o * qscale;
+          out_raw[static_cast<std::size_t>(t) * kGdpHeads * kGdpV + h * kGdpV +
+                  j] = o * qscale;
         if constexpr (kSnap) {
           if (static_cast<uint32_t>(t) < capture_tokens) {
             float* sn = snapshots + static_cast<uint64_t>(t) * snapshot_stride +
@@ -1585,12 +1588,14 @@ __global__ __launch_bounds__(256) void gdp_recurrence_shared_kernel(
   __shared__ float gs[kChunk];
   constexpr int kKeys = 16;
   float s[kKeys];
-  float* st = state + (static_cast<std::size_t>(h) * kGdpV + j) * kGdpD +
-              sub * kKeys;
+  float* st =
+      state + (static_cast<std::size_t>(h) * kGdpV + j) * kGdpD + sub * kKeys;
 #pragma unroll
-  for (int i = 0; i < kKeys; ++i) s[i] = st[i];
+  for (int i = 0; i < kKeys; ++i)
+    s[i] = st[i];
   const float qscale = 1.0f / sqrtf(static_cast<float>(kGdpD));
-  if (rows <= 0) return;
+  if (rows <= 0)
+    return;
   for (int t0 = 0; t0 < rows; t0 += kChunk) {
     const int len = min(kChunk, rows - t0);
     for (int idx = tid; idx < len * 128; idx += 256) {
@@ -1599,14 +1604,19 @@ __global__ __launch_bounds__(256) void gdp_recurrence_shared_kernel(
           q_buf[((uint64_t)(t0 + tt) * kGdpHeads + h) * kGdpD + d];
     }
     for (int idx = tid; idx < len * 384; idx += 256) {
-      const int tt = idx / 384, rem = idx % 384, step = rem / 128, d = rem % 128;
+      const int tt = idx / 384, rem = idx % 384, step = rem / 128,
+                d = rem % 128;
       ks[tt][step][(d & 15) * 8 + (d >> 4)] =
-          k_buf[(((uint64_t)((t0 + tt) * kGdpR + step) * kGdpHeads + h) * kGdpD) + d];
+          k_buf[(((uint64_t)((t0 + tt) * kGdpR + step) * kGdpHeads + h) *
+                 kGdpD) +
+                d];
     }
     for (int idx = tid; idx < len * 192; idx += 256) {
       const int tt = idx / 192, rem = idx % 192, step = rem / 64, jj = rem % 64;
       vs[tt][step][jj] =
-          v_buf[(((uint64_t)((t0 + tt) * kGdpR + step) * kGdpHeads + h) * kGdpD) + jj];
+          v_buf[(((uint64_t)((t0 + tt) * kGdpR + step) * kGdpHeads + h) *
+                 kGdpD) +
+                jj];
     }
     if (tid < len * 3) {
       const int tt = tid / 3, step = tid % 3;
@@ -1620,7 +1630,8 @@ __global__ __launch_bounds__(256) void gdp_recurrence_shared_kernel(
       const int t = t0 + tt;
       const float decay = gs[tt];
 #pragma unroll
-      for (int i = 0; i < kKeys; ++i) s[i] *= decay;
+      for (int i = 0; i < kKeys; ++i)
+        s[i] *= decay;
 #pragma unroll
       for (int step = 0; step < kGdpR; ++step) {
         float dot = 0.0f;
@@ -1639,20 +1650,22 @@ __global__ __launch_bounds__(256) void gdp_recurrence_shared_kernel(
         o = __fmaf_rn(s[i], qs[tt][i * 8 + sub], o);
       o = gdp_row_sum8(o);
       if (sub == 0)
-        out_raw[static_cast<std::size_t>(t) * kGdpHeads * kGdpV + h * kGdpV + j] =
-            o * qscale;
+        out_raw[static_cast<std::size_t>(t) * kGdpHeads * kGdpV + h * kGdpV +
+                j] = o * qscale;
       if (snapshots != nullptr && static_cast<uint32_t>(t) < capture_tokens) {
         float* sn = snapshots + static_cast<uint64_t>(t) * snapshot_stride +
                     (static_cast<std::size_t>(h) * kGdpV + j) * kGdpD +
                     sub * kKeys;
 #pragma unroll
-        for (int i = 0; i < kKeys; ++i) sn[i] = s[i];
+        for (int i = 0; i < kKeys; ++i)
+          sn[i] = s[i];
       }
     }
     __syncthreads();
   }
 #pragma unroll
-  for (int i = 0; i < kKeys; ++i) st[i] = s[i];
+  for (int i = 0; i < kKeys; ++i)
+    st[i] = s[i];
 }
 
 __global__ void gdp_gate_epilogue_kernel(const float* raw, const float* gate,
@@ -1691,9 +1704,8 @@ __global__ __launch_bounds__(256) void route_kernel(
   constexpr uint32_t kMaxPerLane = 16;
   float score[kMaxPerLane];
   float prob[kMaxPerLane];
-  const uint32_t cnt = (n_experts > lane)
-                           ? ((n_experts - 1 - lane) / warpSize + 1)
-                           : 0;
+  const uint32_t cnt =
+      (n_experts > lane) ? ((n_experts - 1 - lane) / warpSize + 1) : 0;
   for (uint32_t i = 0; i < cnt; i++) {
     const uint32_t e = lane + i * warpSize;
     const float p = sigmoid_f(row[e]);
@@ -1874,8 +1886,7 @@ __global__ void moe_reduce_f16_kernel(const uint16_t* down_slots,
     float acc = 0.0f;
     for (uint32_t j = 0; j < k; j++) {
       const uint64_t slot = (uint64_t)t * k + j;
-      acc += weights[slot] *
-             f16_to_f32(down_slots[slot * width + d]);
+      acc += weights[slot] * f16_to_f32(down_slots[slot * width + d]);
     }
     out[(uint64_t)t * width + d] = acc;
   }
@@ -2406,8 +2417,7 @@ __global__ __launch_bounds__(256) void matmul_q8_0_packed_rows_kernel(
     const uint4 lo = *reinterpret_cast<const uint4*>(rp + (uint64_t)b * 32);
     const uint4 hi =
         *reinterpret_cast<const uint4*>(rp + (uint64_t)b * 32 + 16);
-    const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w,
-                               hi.x, hi.y, hi.z, hi.w};
+    const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
     const float* xb = xs + (uint64_t)b * 32;
     const uint32_t sw = b & 31u;
     float sum = 0.0f;
@@ -2416,8 +2426,8 @@ __global__ __launch_bounds__(256) void matmul_q8_0_packed_rows_kernel(
       const uint32_t word = words[w];
 #pragma unroll
       for (int j = 0; j < 4; j++) {
-        const float q = (float)static_cast<std::int8_t>(
-            (word >> (8 * j)) & 0xffu);
+        const float q =
+            (float)static_cast<std::int8_t>((word >> (8 * j)) & 0xffu);
         sum += q * xb[(w * 4 + j + sw) & 31];
       }
     }
@@ -2747,8 +2757,7 @@ __global__ void mxfp4_gemv_experts_native_kernel(
   const uint32_t row_packed_bytes = k / 2;
   const uint8_t* packed_expert =
       packed + (uint64_t)expert * packed_expert_bytes;
-  const uint8_t* scales_expert =
-      scales + (uint64_t)expert * scale_expert_bytes;
+  const uint8_t* scales_expert = scales + (uint64_t)expert * scale_expert_bytes;
   const uint8_t* wp[kRowsPerWarp];
   const uint8_t* sp[kRowsPerWarp];
   float acc[kRowsPerWarp] = {};
@@ -3457,7 +3466,6 @@ extern "C" int nemo_mxfp4_experts_grouped(
   return launch_ok("mxfp4 experts grouped");
 }
 
-
 // ---- GGUF quantized formats used by mixed-precision NemoChonk files ----
 __device__ __forceinline__ uint16_t ld_u16(const uint8_t* p) {
   uint16_t v;
@@ -3535,14 +3543,10 @@ __global__ __launch_bounds__(256) void matmul_q8_0_gguf_rows4_kernel(
     for (int i = 0; i < 8; i++)
       xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
     const float xv[32] = {
-        xf[0].x, xf[0].y, xf[0].z, xf[0].w,
-        xf[1].x, xf[1].y, xf[1].z, xf[1].w,
-        xf[2].x, xf[2].y, xf[2].z, xf[2].w,
-        xf[3].x, xf[3].y, xf[3].z, xf[3].w,
-        xf[4].x, xf[4].y, xf[4].z, xf[4].w,
-        xf[5].x, xf[5].y, xf[5].z, xf[5].w,
-        xf[6].x, xf[6].y, xf[6].z, xf[6].w,
-        xf[7].x, xf[7].y, xf[7].z, xf[7].w};
+        xf[0].x, xf[0].y, xf[0].z, xf[0].w, xf[1].x, xf[1].y, xf[1].z, xf[1].w,
+        xf[2].x, xf[2].y, xf[2].z, xf[2].w, xf[3].x, xf[3].y, xf[3].z, xf[3].w,
+        xf[4].x, xf[4].y, xf[4].z, xf[4].w, xf[5].x, xf[5].y, xf[5].z, xf[5].w,
+        xf[6].x, xf[6].y, xf[6].z, xf[6].w, xf[7].x, xf[7].y, xf[7].z, xf[7].w};
 #pragma unroll
     for (uint32_t r = 0; r < 4; r++) {
       if (r >= row_count)
@@ -3673,14 +3677,12 @@ __global__ __launch_bounds__(256) void matmul_q6_k_kernel(
   const uint32_t ql_base = half * 64;
   const uint32_t ql_off = ql_base + ((segment & 1u) ? 32u : 0u) + lane32_base;
   const uint32_t qh_off = 128u + half * 32 + lane32_base;
-  const uint32_t scale_index =
-      (half * 8) + (lane32_base / 16) + (segment * 2);
+  const uint32_t scale_index = (half * 8) + (lane32_base / 16) + (segment * 2);
   const bool high_nibble = (segment & 2u) != 0;
   const uint32_t qh_shift = 2 * (segment & 3u);
   for (uint32_t b = 0; b < blocks; b++) {
     const uint8_t* blk = rp + (uint64_t)b * 210;
-    const float d =
-        f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
+    const float d = f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
     const float sc = (float)static_cast<std::int8_t>(blk[192 + scale_index]);
     uint2 ql2, qh2;
     __builtin_memcpy(&ql2, blk + ql_off, 8);
@@ -3701,12 +3703,10 @@ __global__ __launch_bounds__(256) void matmul_q6_k_kernel(
     for (uint32_t t = 0; t < kTT; t++) {
       if (t >= tn)
         continue;
-      const float* xp =
-          x + (uint64_t)(t0 + t) * k + (uint64_t)b * 256 + within;
+      const float* xp = x + (uint64_t)(t0 + t) * k + (uint64_t)b * 256 + within;
       const float4 x0 = *reinterpret_cast<const float4*>(xp);
       const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
-      const float xv[8] = {x0.x, x0.y, x0.z, x0.w,
-                           x1.x, x1.y, x1.z, x1.w};
+      const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
       float sum = 0.0f;
 #pragma unroll
       for (uint32_t j = 0; j < 8; j++)
@@ -3747,8 +3747,7 @@ __global__ __launch_bounds__(256) void matmul_q6_k_shared_tokens_kernel(
   const uint32_t ql_base = half * 64;
   const uint32_t ql_off = ql_base + ((segment & 1u) ? 32u : 0u) + lane32_base;
   const uint32_t qh_off = 128u + half * 32 + lane32_base;
-  const uint32_t scale_index =
-      (half * 8) + (lane32_base / 16) + (segment * 2);
+  const uint32_t scale_index = (half * 8) + (lane32_base / 16) + (segment * 2);
   const bool high_nibble = (segment & 2u) != 0;
   const uint32_t qh_shift = 2 * (segment & 3u);
   const uint8_t* rp[kRows];
@@ -3776,8 +3775,7 @@ __global__ __launch_bounds__(256) void matmul_q6_k_shared_tokens_kernel(
       if (r >= row_count)
         continue;
       const uint8_t* blk = rp[r] + (uint64_t)b * 210;
-      const float d =
-          f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
+      const float d = f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
       const float sc = (float)static_cast<std::int8_t>(blk[192 + scale_index]);
       uint2 ql2, qh2;
       __builtin_memcpy(&ql2, blk + ql_off, 8);
@@ -3841,8 +3839,7 @@ __global__ __launch_bounds__(256) void matmul_q6_k_rows4_kernel(
   const uint32_t ql_base = half * 64;
   const uint32_t ql_off = ql_base + ((segment & 1u) ? 32u : 0u) + lane32_base;
   const uint32_t qh_off = 128u + half * 32 + lane32_base;
-  const uint32_t scale_index =
-      (half * 8) + (lane32_base / 16) + (segment * 2);
+  const uint32_t scale_index = (half * 8) + (lane32_base / 16) + (segment * 2);
   const bool high_nibble = (segment & 2u) != 0;
   const uint32_t qh_shift = 2 * (segment & 3u);
   const uint8_t* rp[4];
@@ -3855,15 +3852,13 @@ __global__ __launch_bounds__(256) void matmul_q6_k_rows4_kernel(
     const float* xp = x + (uint64_t)b * 256 + within;
     const float4 x0 = *reinterpret_cast<const float4*>(xp);
     const float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
-    const float xv[8] = {x0.x, x0.y, x0.z, x0.w,
-                         x1.x, x1.y, x1.z, x1.w};
+    const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
 #pragma unroll
     for (uint32_t r = 0; r < 4; r++) {
       if (r >= row_count)
         continue;
       const uint8_t* blk = rp[r] + (uint64_t)b * 210;
-      const float d =
-          f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
+      const float d = f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
       const float sc = (float)static_cast<std::int8_t>(blk[192 + scale_index]);
       uint2 ql2, qh2;
       __builtin_memcpy(&ql2, blk + ql_off, 8);
@@ -3878,8 +3873,7 @@ __global__ __launch_bounds__(256) void matmul_q6_k_rows4_kernel(
         const uint8_t qhb = (uint8_t)(qhw[j / 4] >> (8 * (j & 3)));
         const uint8_t low = high_nibble ? (qlb >> 4) : (qlb & 0x0f);
         const uint32_t high = (qhb >> qh_shift) & 0x03u;
-        const float q =
-            dsc * ((float)(int)((high << 4) | low) - 32.0f);
+        const float q = dsc * ((float)(int)((high << 4) | low) - 32.0f);
         sum = __fmaf_rn(q, xv[j], sum);
       }
       acc[r] += sum;
@@ -4135,9 +4129,8 @@ extern "C" int nemo_matmul_bf16(const uint16_t* w, const float* x, float* out,
   return launch_ok("bf16 matmul");
 }
 
-extern "C" int nemo_matmul_f32_wmma(const float* w, const float* x,
-                                     float* out, uint32_t rows, uint32_t k,
-                                     uint32_t n);
+extern "C" int nemo_matmul_f32_wmma(const float* w, const float* x, float* out,
+                                    uint32_t rows, uint32_t k, uint32_t n);
 
 extern "C" int nemo_matmul_f32(const float* w, const float* x, float* out,
                                uint32_t rows, uint32_t k, uint32_t n) {
@@ -4192,8 +4185,7 @@ extern "C" int nemo_matmul_q8_0(const uint8_t* w, const float* x, float* out,
           <<<dim3(rows / 64, tiles_y), 256>>>(w, x, out, rows, k, n);
     return launch_ok("q8 matmul wmma");
   }
-  if (n == 1 && k % 128 == 0 && k <= 12288 &&
-      (uintptr_t)w % 16 == 0) {
+  if (n == 1 && k % 128 == 0 && k <= 12288 && (uintptr_t)w % 16 == 0) {
     const uint32_t grid = (rows + kThreads / 32 - 1) / (kThreads / 32);
     matmul_q8_0_packed_rows_kernel<<<grid, kThreads, k * sizeof(float)>>>(
         w, x, out, rows, k);
@@ -4223,7 +4215,6 @@ extern "C" int nemo_matmul_q8_0(const uint8_t* w, const float* x, float* out,
   }
   return launch_ok("q8 matmul grouped");
 }
-
 
 template<int kType>
 __global__ __launch_bounds__(256) void gguf_experts_grouped_kernel(
@@ -4397,19 +4388,21 @@ __global__ __launch_bounds__(256) void gguf_experts_grouped_kernel(
               for (int l = 0; l < 4; l++) {
                 const uint8_t sg = signs[(aux[r] >> (7 * l)) & 127u];
                 const uint32_t b0 = 2 * l, b1 = b0 + 1;
-                const uint8_t q0 = (uint8_t)(
-                    qword[r][b0 / 4] >> (8 * (b0 % 4)));
-                const uint8_t q1 = (uint8_t)(
-                    qword[r][b1 / 4] >> (8 * (b1 % 4)));
+                const uint8_t q0 =
+                    (uint8_t)(qword[r][b0 / 4] >> (8 * (b0 % 4)));
+                const uint8_t q1 =
+                    (uint8_t)(qword[r][b1 / 4] >> (8 * (b1 % 4)));
                 const uint32_t g1 = g3xxs[q0];
                 const uint32_t g2 = g3xxs[q1];
 #pragma unroll
                 for (int j = 0; j < 4; j++) {
                   float v1 = (float)((g1 >> (8 * j)) & 0xffu);
-                  if ((sg >> j) & 1) v1 = -v1;
+                  if ((sg >> j) & 1)
+                    v1 = -v1;
                   sum += v1 * xv[l * 8 + j];
                   float v2 = (float)((g2 >> (8 * j)) & 0xffu);
-                  if ((sg >> (j + 4)) & 1) v2 = -v2;
+                  if ((sg >> (j + 4)) & 1)
+                    v2 = -v2;
                   sum += v2 * xv[l * 8 + j + 4];
                 }
               }
@@ -4424,7 +4417,8 @@ __global__ __launch_bounds__(256) void gguf_experts_grouped_kernel(
 #pragma unroll
                 for (int j = 0; j < 8; j++) {
                   float v = (float)((gv >> (8 * j)) & 0xffu);
-                  if ((sg >> j) & 1) v = -v;
+                  if ((sg >> j) & 1)
+                    v = -v;
                   sum += v * xv[l * 8 + j];
                 }
               }
@@ -4441,10 +4435,14 @@ __global__ __launch_bounds__(256) void gguf_experts_grouped_kernel(
 #pragma unroll
                 for (int j = 0; j < 8; j++) {
                   float v = (float)((gv >> (8 * j)) & 0xffu);
-                  if ((sg >> j) & 1) v = -v;
+                  if ((sg >> j) & 1)
+                    v = -v;
                   s += v * xv[l * 8 + j];
                 }
-                if (l < 2) sum0 += s; else sum1 += s;
+                if (l < 2)
+                  sum0 += s;
+                else
+                  sum1 += s;
               }
               acc[r][t] += db[r][0] * sum0 + db[r][1] * sum1;
             }
@@ -4468,7 +4466,6 @@ __global__ __launch_bounds__(256) void gguf_experts_grouped_kernel(
   }
 }
 
-
 constexpr uint32_t kGgufMoeRows = 128;
 constexpr uint32_t kGgufMoeK = 64;
 constexpr uint32_t kGgufMoePitch = kGgufMoeK + 8;
@@ -4479,7 +4476,7 @@ using nemo_iq_u8 = unsigned __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ uint32_t nemo_iq_pack_half2(float lo, float hi) {
   return __builtin_bit_cast(uint32_t, nemo_iq_h2{static_cast<_Float16>(lo),
-                                                  static_cast<_Float16>(hi)});
+                                                 static_cast<_Float16>(hi)});
 }
 __device__ __forceinline__ float nemo_iq_half_bits(uint32_t bits) {
   return static_cast<float>(
@@ -4491,8 +4488,8 @@ __device__ __forceinline__ void nemo_iq_scale(const uint32_t* pairs,
   const nemo_iq_h2 sc = __builtin_bit_cast(nemo_iq_h2, scale_bits);
 #pragma unroll
   for (int i = 0; i < 4; ++i)
-    out[i] = __builtin_bit_cast(
-        uint32_t, __builtin_bit_cast(nemo_iq_h2, pairs[i]) * sc);
+    out[i] = __builtin_bit_cast(uint32_t,
+                                __builtin_bit_cast(nemo_iq_h2, pairs[i]) * sc);
 }
 __device__ __forceinline__ uint2 nemo_iq_sign_bytes(uint32_t bits) {
   uint32_t w[2] = {0, 0};
@@ -4527,11 +4524,10 @@ __device__ __forceinline__ void nemo_iq_apply(uint2 g, uint2 sg,
   const uint32_t hi1 = __builtin_amdgcn_perm(0U, kHi, g.y) ^ sg.y;
   const uint32_t lo0 = __builtin_amdgcn_perm(0U, kLo, g.x);
   const uint32_t lo1 = __builtin_amdgcn_perm(0U, kLo, g.y);
-  const uint32_t pairs[4] = {
-      __builtin_amdgcn_perm(hi0, lo0, 0x05010400U),
-      __builtin_amdgcn_perm(hi0, lo0, 0x07030602U),
-      __builtin_amdgcn_perm(hi1, lo1, 0x05010400U),
-      __builtin_amdgcn_perm(hi1, lo1, 0x07030602U)};
+  const uint32_t pairs[4] = {__builtin_amdgcn_perm(hi0, lo0, 0x05010400U),
+                             __builtin_amdgcn_perm(hi0, lo0, 0x07030602U),
+                             __builtin_amdgcn_perm(hi1, lo1, 0x05010400U),
+                             __builtin_amdgcn_perm(hi1, lo1, 0x07030602U)};
   nemo_iq_scale(pairs, scale_bits, out);
 }
 __device__ __forceinline__ void nemo_iq3_apply(uint2 g0, uint2 g1, uint2 sg,
@@ -4567,8 +4563,7 @@ struct GgufRawW {
 
 template<int kType>
 __device__ __forceinline__ void gguf_load_raw(const uint8_t* rp, uint32_t kb,
-                                              uint32_t half,
-                                              GgufRawW& raw) {
+                                              uint32_t half, GgufRawW& raw) {
   if constexpr (kType == 39) {
     const uint8_t* blk = rp + (uint64_t)((kb >> 5) + half) * 17;
     const uint4 codes = *reinterpret_cast<const uint4*>(blk + 1);
@@ -4607,9 +4602,10 @@ __device__ __forceinline__ void gguf_load_raw(const uint8_t* rp, uint32_t kb,
 }
 
 template<int kType>
-__device__ __forceinline__ void gguf_decode_raw(
-    const GgufRawW& raw, uint32_t* outw, const uint2* grid_tbl,
-    const uint2* sign_tbl) {
+__device__ __forceinline__ void gguf_decode_raw(const GgufRawW& raw,
+                                                uint32_t* outw,
+                                                const uint2* grid_tbl,
+                                                const uint2* sign_tbl) {
   if constexpr (kType == 39) {
     const uint4 codes = make_uint4(raw.w[0], raw.w[1], raw.w[2], raw.w[3]);
     const float sf = mxfp4_scale(raw.extra);
@@ -4678,10 +4674,10 @@ __global__ __launch_bounds__(256) void gguf_experts_wmma_kernel(
     uint32_t x_slot, uint32_t x_div, float* __restrict__ y, uint32_t m,
     uint32_t k) {
   constexpr uint32_t kGgufMoeTokens = 16 * kTokFrags;
-  __shared__ __attribute__((aligned(16)))
-      uint16_t w_sh[kGgufMoeRows * kGgufMoePitch];
-  __shared__ __attribute__((aligned(16)))
-      uint16_t x_sh[2][kGgufMoeTokens * kGgufMoePitch];
+  __shared__
+      __attribute__((aligned(16))) uint16_t w_sh[kGgufMoeRows * kGgufMoePitch];
+  __shared__ __attribute__((
+      aligned(16))) uint16_t x_sh[2][kGgufMoeTokens * kGgufMoePitch];
   __shared__ uint2 grid_tbl[kType == 17 ? 512 : (kType == 39 ? 1 : 256)];
   __shared__ uint2 sign_tbl[kType == 39 ? 1 : 128];
   const uint32_t tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
@@ -4809,14 +4805,14 @@ __global__ __launch_bounds__(256) void gguf_experts_wmma_kernel(
         c[f] = f16_acc{};
 #pragma unroll
       for (uint32_t kk = 0; kk < kGgufMoeK; kk += 16) {
-        const f16x16 a = f16_fragment(
-            w_sh + wr * kGgufMoePitch + kk, kGgufMoePitch, lane);
+        const f16x16 a =
+            f16_fragment(w_sh + wr * kGgufMoePitch + kk, kGgufMoePitch, lane);
 #pragma unroll
         for (int part = 1; part >= 0; part--) {
           for (uint32_t f = 0; f < frags; f++) {
-            const f16x16 b = f16_fragment(
-                x_sh[part] + (f * 16) * kGgufMoePitch + kk, kGgufMoePitch,
-                lane);
+            const f16x16 b =
+                f16_fragment(x_sh[part] + (f * 16) * kGgufMoePitch + kk,
+                             kGgufMoePitch, lane);
             c[f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c[f]);
           }
         }
@@ -5146,11 +5142,10 @@ extern "C" int nemo_mxfp4_experts_wmma_f16(
 }
 
 extern "C" int nemo_gguf_experts_wmma(
-    int type, const uint8_t* w, uint64_t expert_bytes,
-    const int32_t* offsets, const int32_t* sorted_slots,
-    const int32_t* active_experts, const uint32_t* active_count,
-    uint32_t slots, const float* x, uint32_t x_slot, uint32_t x_div,
-    float* y, uint32_t m, uint32_t k) {
+    int type, const uint8_t* w, uint64_t expert_bytes, const int32_t* offsets,
+    const int32_t* sorted_slots, const int32_t* active_experts,
+    const uint32_t* active_count, uint32_t slots, const float* x,
+    uint32_t x_slot, uint32_t x_div, float* y, uint32_t m, uint32_t k) {
   if (slots == 0 || m == 0 || k == 0 || x_div == 0)
     return 0;
   if (k % 64 != 0 || m % kGgufMoeRows != 0)
@@ -5181,20 +5176,22 @@ extern "C" int nemo_gguf_experts_wmma(
   using F1 = std::integral_constant<int, 1>;
   using F2 = std::integral_constant<int, 2>;
   using F4 = std::integral_constant<int, 4>;
-  if (frags == 1) launch(F1{});
-  else if (frags == 2) launch(F2{});
-  else launch(F4{});
+  if (frags == 1)
+    launch(F1{});
+  else if (frags == 2)
+    launch(F2{});
+  else
+    launch(F4{});
   if (type != 39 && type != 16 && type != 17 && type != 18)
     return 1;
   return launch_ok("gguf experts wmma");
 }
 
 extern "C" int nemo_gguf_experts_grouped(
-    int type, const uint8_t* w, uint64_t expert_bytes,
-    const int32_t* offsets, const int32_t* sorted_slots,
-    const int32_t* active_experts, const uint32_t* active_count,
-    uint32_t slots, const float* x, uint32_t x_slot, uint32_t x_div,
-    float* y, uint32_t m, uint32_t k) {
+    int type, const uint8_t* w, uint64_t expert_bytes, const int32_t* offsets,
+    const int32_t* sorted_slots, const int32_t* active_experts,
+    const uint32_t* active_count, uint32_t slots, const float* x,
+    uint32_t x_slot, uint32_t x_div, float* y, uint32_t m, uint32_t k) {
   if (slots == 0 || m == 0 || k == 0 || x_div == 0)
     return 0;
   if (k % 256 != 0 && type != 39)
@@ -5223,7 +5220,6 @@ extern "C" int nemo_gguf_experts_grouped(
     return 1;
   return launch_ok("gguf experts grouped");
 }
-
 
 // ---- Packed Q8_0 GGUF dense projections -----------------------------------
 // The loader repacks Gguf Q8_0 into int8 rows [rows][ldq] and F16 block
@@ -5254,7 +5250,6 @@ __device__ __forceinline__ q8h16 q8_to_half(uint4 q) {
   }
   return __builtin_bit_cast(q8h16, r) - static_cast<_Float16>(1152.0f);
 }
-
 
 template<int TMW, int TN, int NW, int NA, bool kExact>
 __global__ __launch_bounds__(NW * 32) void matmul_f32_regw_kernel(
@@ -5357,8 +5352,7 @@ __global__ __launch_bounds__(NW * 32) void matmul_f32_regw_kernel(
       QFrag a0[kG], a1[kG];
 #pragma unroll
       for (int u = 0; u < kG; ++u) {
-        const _Float16* ap =
-            &lds[buf][((m0 + u) * 16 + ln) * kStride + kk];
+        const _Float16* ap = &lds[buf][((m0 + u) * 16 + ln) * kStride + kk];
         a0[u].v = *reinterpret_cast<const q8h16_a16*>(ap);
         a1[u].v = *reinterpret_cast<const q8h16_a16*>(ap + 16);
       }
@@ -5453,28 +5447,33 @@ int matmul_f32_wmma_impl(const float* w, const float* x, float* out,
     return ((n + bm - 1) / bm) * ((rows + bn - 1) / bn);
   };
   const Shape shapes[] = {
-      {8, 16, blocks_for(128, 256)},
-      {4, 16, blocks_for(64, 256)},
-      {2, 16, blocks_for(32, 256)},
-      {4, 8, blocks_for(64, 128)},
-      {2, 8, blocks_for(32, 128)},
-      {1, 8, blocks_for(16, 128)},
-      {1, 4, blocks_for(16, 64)},
-      {1, 2, blocks_for(16, 32)},
+      {8, 16, blocks_for(128, 256)}, {4, 16, blocks_for(64, 256)},
+      {2, 16, blocks_for(32, 256)},  {4, 8, blocks_for(64, 128)},
+      {2, 8, blocks_for(32, 128)},   {1, 8, blocks_for(16, 128)},
+      {1, 4, blocks_for(16, 64)},    {1, 2, blocks_for(16, 32)},
   };
   int want_tmw = 0, want_nw = 0;
   if (const char* env = std::getenv("NEMO_F32_TILE")) {
     if (std::sscanf(env, "%d,%d", &want_tmw, &want_nw) == 2) {
       auto run = [&]() {
-        if (want_tmw == 8 && want_nw == 16) launch(I8{}, N16{});
-        else if (want_tmw == 4 && want_nw == 16) launch(I4{}, N16{});
-        else if (want_tmw == 4 && want_nw == 8) launch(I4{}, N8{});
-        else if (want_tmw == 2 && want_nw == 16) launch(I2{}, N16{});
-        else if (want_tmw == 2 && want_nw == 8) launch(I2{}, N8{});
-        else if (want_tmw == 1 && want_nw == 8) launch(I1{}, N8{});
-        else if (want_tmw == 1 && want_nw == 4) launch(I1{}, N4{});
-        else if (want_tmw == 1 && want_nw == 2) launch(I1{}, N2{});
-        else return false;
+        if (want_tmw == 8 && want_nw == 16)
+          launch(I8{}, N16{});
+        else if (want_tmw == 4 && want_nw == 16)
+          launch(I4{}, N16{});
+        else if (want_tmw == 4 && want_nw == 8)
+          launch(I4{}, N8{});
+        else if (want_tmw == 2 && want_nw == 16)
+          launch(I2{}, N16{});
+        else if (want_tmw == 2 && want_nw == 8)
+          launch(I2{}, N8{});
+        else if (want_tmw == 1 && want_nw == 8)
+          launch(I1{}, N8{});
+        else if (want_tmw == 1 && want_nw == 4)
+          launch(I1{}, N4{});
+        else if (want_tmw == 1 && want_nw == 2)
+          launch(I1{}, N2{});
+        else
+          return false;
         return true;
       };
       if (run())
@@ -5502,23 +5501,31 @@ int matmul_f32_wmma_impl(const float* w, const float* x, float* out,
     if (best != nullptr)
       pick = best;
   }
-  if (pick->tmw == 8) launch(I8{}, N16{});
+  if (pick->tmw == 8)
+    launch(I8{}, N16{});
   else if (pick->tmw == 4) {
-    if (pick->nw == 16) launch(I4{}, N16{});
-    else launch(I4{}, N8{});
+    if (pick->nw == 16)
+      launch(I4{}, N16{});
+    else
+      launch(I4{}, N8{});
   } else if (pick->tmw == 2) {
-    if (pick->nw == 16) launch(I2{}, N16{});
-    else launch(I2{}, N8{});
+    if (pick->nw == 16)
+      launch(I2{}, N16{});
+    else
+      launch(I2{}, N8{});
   } else {
-    if (pick->nw == 8) launch(I1{}, N8{});
-    else if (pick->nw == 4) launch(I1{}, N4{});
-    else launch(I1{}, N2{});
+    if (pick->nw == 8)
+      launch(I1{}, N8{});
+    else if (pick->nw == 4)
+      launch(I1{}, N4{});
+    else
+      launch(I1{}, N2{});
   }
   return launch_ok("f32 regw");
 }
 
 extern "C" int nemo_matmul_f32_wmma(const float* w, const float* x, float* out,
-                                     uint32_t rows, uint32_t k, uint32_t n) {
+                                    uint32_t rows, uint32_t k, uint32_t n) {
   return matmul_f32_wmma_impl<false>(w, x, out, rows, k, n);
 }
 extern "C" int nemo_matmul_f32_exact(const float* w, const float* x, float* out,
@@ -5556,7 +5563,8 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_rows4_kernel(
     for (uint32_t r = 0; r < 4; r++) {
       if (r >= row_count)
         continue;
-      const uint4 lo = *reinterpret_cast<const uint4*>(rp[r] + (uint64_t)b * 32);
+      const uint4 lo =
+          *reinterpret_cast<const uint4*>(rp[r] + (uint64_t)b * 32);
       const uint4 hi =
           *reinterpret_cast<const uint4*>(rp[r] + (uint64_t)b * 32 + 16);
       const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w,
@@ -5567,8 +5575,8 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_rows4_kernel(
         const uint32_t word = words[w];
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-          const float qv = (float)static_cast<std::int8_t>(
-              (word >> (8 * j)) & 0xffu);
+          const float qv =
+              (float)static_cast<std::int8_t>((word >> (8 * j)) & 0xffu);
           sum += qv * xv[w * 4 + j];
         }
       }
@@ -5603,28 +5611,24 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_kernel(
   float acc[kTT] = {};
   for (uint32_t b = lane; b < blocks; b += warpSize) {
     const uint4 lo = *reinterpret_cast<const uint4*>(rp + (uint64_t)b * 32);
-    const uint4 hi = *reinterpret_cast<const uint4*>(rp + (uint64_t)b * 32 + 16);
-    const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w,
-                               hi.x, hi.y, hi.z, hi.w};
+    const uint4 hi =
+        *reinterpret_cast<const uint4*>(rp + (uint64_t)b * 32 + 16);
+    const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
     float sc = f16_to_f32(dp[b]);
 #pragma unroll
     for (uint32_t t = 0; t < kTT; t++) {
       if (t >= tn)
         continue;
-      const float* xb =
-          x + (uint64_t)(t0 + t) * k + (uint64_t)b * 32;
+      const float* xb = x + (uint64_t)(t0 + t) * k + (uint64_t)b * 32;
       float4 xf[8];
 #pragma unroll
       for (int i = 0; i < 8; i++)
         xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
       const float xv[32] = {
-          xf[0].x, xf[0].y, xf[0].z, xf[0].w,
-          xf[1].x, xf[1].y, xf[1].z, xf[1].w,
-          xf[2].x, xf[2].y, xf[2].z, xf[2].w,
-          xf[3].x, xf[3].y, xf[3].z, xf[3].w,
-          xf[4].x, xf[4].y, xf[4].z, xf[4].w,
-          xf[5].x, xf[5].y, xf[5].z, xf[5].w,
-          xf[6].x, xf[6].y, xf[6].z, xf[6].w,
+          xf[0].x, xf[0].y, xf[0].z, xf[0].w, xf[1].x, xf[1].y, xf[1].z,
+          xf[1].w, xf[2].x, xf[2].y, xf[2].z, xf[2].w, xf[3].x, xf[3].y,
+          xf[3].z, xf[3].w, xf[4].x, xf[4].y, xf[4].z, xf[4].w, xf[5].x,
+          xf[5].y, xf[5].z, xf[5].w, xf[6].x, xf[6].y, xf[6].z, xf[6].w,
           xf[7].x, xf[7].y, xf[7].z, xf[7].w};
       float sum = 0.0f;
 #pragma unroll
@@ -5632,8 +5636,8 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_kernel(
         const uint32_t word = words[w];
 #pragma unroll
         for (int j = 0; j < 4; j++) {
-          const float qv = (float)static_cast<std::int8_t>(
-              (word >> (8 * j)) & 0xffu);
+          const float qv =
+              (float)static_cast<std::int8_t>((word >> (8 * j)) & 0xffu);
           sum = __fmaf_rn(qv, xv[w * 4 + j], sum);
         }
       }
@@ -5691,13 +5695,10 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_rowsN_tokens_kernel(
       for (int i = 0; i < 8; i++)
         xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
       const float xv[32] = {
-          xf[0].x, xf[0].y, xf[0].z, xf[0].w,
-          xf[1].x, xf[1].y, xf[1].z, xf[1].w,
-          xf[2].x, xf[2].y, xf[2].z, xf[2].w,
-          xf[3].x, xf[3].y, xf[3].z, xf[3].w,
-          xf[4].x, xf[4].y, xf[4].z, xf[4].w,
-          xf[5].x, xf[5].y, xf[5].z, xf[5].w,
-          xf[6].x, xf[6].y, xf[6].z, xf[6].w,
+          xf[0].x, xf[0].y, xf[0].z, xf[0].w, xf[1].x, xf[1].y, xf[1].z,
+          xf[1].w, xf[2].x, xf[2].y, xf[2].z, xf[2].w, xf[3].x, xf[3].y,
+          xf[3].z, xf[3].w, xf[4].x, xf[4].y, xf[4].z, xf[4].w, xf[5].x,
+          xf[5].y, xf[5].z, xf[5].w, xf[6].x, xf[6].y, xf[6].z, xf[6].w,
           xf[7].x, xf[7].y, xf[7].z, xf[7].w};
 #pragma unroll
       for (uint32_t r = 0; r < kRows; r++) {
@@ -5709,8 +5710,8 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_rowsN_tokens_kernel(
           const uint32_t word = words[w];
 #pragma unroll
           for (int j = 0; j < 4; j++) {
-            const float qv = (float)static_cast<std::int8_t>(
-                (word >> (8 * j)) & 0xffu);
+            const float qv =
+                (float)static_cast<std::int8_t>((word >> (8 * j)) & 0xffu);
             sum = __fmaf_rn(qv, xv[w * 4 + j], sum);
           }
         }
@@ -5764,17 +5765,29 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_gdp_tokens_kernel(
     rp[r] = qs + (uint64_t)row * ldq;
     dp[r] = d + (uint64_t)row * blocks;
     if (row < 3072) {
-      op[r] = out_q; old[r] = 3072; oloc[r] = row;
+      op[r] = out_q;
+      old[r] = 3072;
+      oloc[r] = row;
     } else if (row < 12288) {
-      op[r] = out_k; old[r] = 9216; oloc[r] = row - 3072;
+      op[r] = out_k;
+      old[r] = 9216;
+      oloc[r] = row - 3072;
     } else if (row < 16896) {
-      op[r] = out_v; old[r] = 4608; oloc[r] = row - 12288;
+      op[r] = out_v;
+      old[r] = 4608;
+      oloc[r] = row - 12288;
     } else if (row < 18432) {
-      op[r] = out_gate; old[r] = 1536; oloc[r] = row - 16896;
+      op[r] = out_gate;
+      old[r] = 1536;
+      oloc[r] = row - 16896;
     } else if (row < 18456) {
-      op[r] = out_alpha; old[r] = 24; oloc[r] = row - 18432;
+      op[r] = out_alpha;
+      old[r] = 24;
+      oloc[r] = row - 18432;
     } else {
-      op[r] = out_beta; old[r] = 72; oloc[r] = row - 18456;
+      op[r] = out_beta;
+      old[r] = 72;
+      oloc[r] = row - 18456;
     }
   }
   float acc[kRows][kTT] = {};
@@ -5789,20 +5802,18 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_gdp_tokens_kernel(
     }
 #pragma unroll
     for (uint32_t t = 0; t < kTT; t++) {
-      if (t >= tn) continue;
+      if (t >= tn)
+        continue;
       const float* xb = x + (uint64_t)(t0 + t) * 3072 + (uint64_t)b * 32;
       float4 xf[8];
 #pragma unroll
       for (int i = 0; i < 8; i++)
         xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
       const float xv[32] = {
-          xf[0].x, xf[0].y, xf[0].z, xf[0].w,
-          xf[1].x, xf[1].y, xf[1].z, xf[1].w,
-          xf[2].x, xf[2].y, xf[2].z, xf[2].w,
-          xf[3].x, xf[3].y, xf[3].z, xf[3].w,
-          xf[4].x, xf[4].y, xf[4].z, xf[4].w,
-          xf[5].x, xf[5].y, xf[5].z, xf[5].w,
-          xf[6].x, xf[6].y, xf[6].z, xf[6].w,
+          xf[0].x, xf[0].y, xf[0].z, xf[0].w, xf[1].x, xf[1].y, xf[1].z,
+          xf[1].w, xf[2].x, xf[2].y, xf[2].z, xf[2].w, xf[3].x, xf[3].y,
+          xf[3].z, xf[3].w, xf[4].x, xf[4].y, xf[4].z, xf[4].w, xf[5].x,
+          xf[5].y, xf[5].z, xf[5].w, xf[6].x, xf[6].y, xf[6].z, xf[6].w,
           xf[7].x, xf[7].y, xf[7].z, xf[7].w};
 #pragma unroll
       for (uint32_t r = 0; r < kRows; r++) {
@@ -5814,8 +5825,8 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_gdp_tokens_kernel(
           const uint32_t word = words[w];
 #pragma unroll
           for (int j = 0; j < 4; j++) {
-            const float qv = (float)static_cast<std::int8_t>(
-                (word >> (8 * j)) & 0xffu);
+            const float qv =
+                (float)static_cast<std::int8_t>((word >> (8 * j)) & 0xffu);
             sum = __fmaf_rn(qv, xv[w * 4 + j], sum);
           }
         }
@@ -5825,10 +5836,12 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_gdp_tokens_kernel(
   }
 #pragma unroll
   for (uint32_t r = 0; r < kRows; r++) {
-    if (!row_ok[r]) continue;
+    if (!row_ok[r])
+      continue;
 #pragma unroll
     for (uint32_t t = 0; t < kTT; t++) {
-      if (t >= tn) continue;
+      if (t >= tn)
+        continue;
       const float v = warp_sum(acc[r][t]);
       if (lane == 0)
         op[r][(uint64_t)(t0 + t) * old[r] + oloc[r]] = v;
@@ -5839,18 +5852,15 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_gdp_tokens_kernel(
 template<uint32_t kTT, uint32_t kRows>
 __global__ __launch_bounds__(256) void matmul_q8_packed_attn_tokens_kernel(
     const uint8_t* __restrict__ qs0, const uint16_t* __restrict__ d0,
-    float* __restrict__ out0, uint32_t rows0,
-    const uint8_t* __restrict__ qs1, const uint16_t* __restrict__ d1,
-    float* __restrict__ out1, uint32_t rows1,
+    float* __restrict__ out0, uint32_t rows0, const uint8_t* __restrict__ qs1,
+    const uint16_t* __restrict__ d1, float* __restrict__ out1, uint32_t rows1,
     const uint8_t* __restrict__ qs2, const uint16_t* __restrict__ d2,
-    float* __restrict__ out2, uint32_t rows2,
-    const uint8_t* __restrict__ qs3, const uint16_t* __restrict__ d3,
-    float* __restrict__ out3, uint32_t rows3,
+    float* __restrict__ out2, uint32_t rows2, const uint8_t* __restrict__ qs3,
+    const uint16_t* __restrict__ d3, float* __restrict__ out3, uint32_t rows3,
     const uint8_t* __restrict__ qs4, const uint16_t* __restrict__ d4,
-    float* __restrict__ out4, uint32_t rows4,
-    uint32_t ldq, const float* __restrict__ x, uint32_t n) {
-  const uint32_t total =
-      rows0 + rows1 + rows2 + rows3 + rows4;
+    float* __restrict__ out4, uint32_t rows4, uint32_t ldq,
+    const float* __restrict__ x, uint32_t n) {
+  const uint32_t total = rows0 + rows1 + rows2 + rows3 + rows4;
   const uint32_t warp = threadIdx.x / warpSize;
   const uint32_t lane = threadIdx.x % warpSize;
   const uint32_t row_base = (blockIdx.x * 8 + warp) * kRows;
@@ -5873,17 +5883,34 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_attn_tokens_kernel(
     uint32_t ld = 0;
     uint32_t local = 0;
     if (row < rows0) {
-      qs = qs0; d = d0; out = out0; ld = rows0; local = row;
+      qs = qs0;
+      d = d0;
+      out = out0;
+      ld = rows0;
+      local = row;
     } else if (row < rows0 + rows1) {
-      qs = qs1; d = d1; out = out1; ld = rows1; local = row - rows0;
+      qs = qs1;
+      d = d1;
+      out = out1;
+      ld = rows1;
+      local = row - rows0;
     } else if (row < rows0 + rows1 + rows2) {
-      qs = qs2; d = d2; out = out2; ld = rows2;
+      qs = qs2;
+      d = d2;
+      out = out2;
+      ld = rows2;
       local = row - rows0 - rows1;
     } else if (row < rows0 + rows1 + rows2 + rows3) {
-      qs = qs3; d = d3; out = out3; ld = rows3;
+      qs = qs3;
+      d = d3;
+      out = out3;
+      ld = rows3;
       local = row - rows0 - rows1 - rows2;
     } else {
-      qs = qs4; d = d4; out = out4; ld = rows4;
+      qs = qs4;
+      d = d4;
+      out = out4;
+      ld = rows4;
       local = row - rows0 - rows1 - rows2 - rows3;
     }
     rp[r] = qs + (uint64_t)local * ldq;
@@ -5906,20 +5933,18 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_attn_tokens_kernel(
     }
 #pragma unroll
     for (uint32_t t = 0; t < kTT; t++) {
-      if (t >= tn) continue;
+      if (t >= tn)
+        continue;
       const float* xb = x + (uint64_t)(t0 + t) * 3072 + (uint64_t)b * 32;
       float4 xf[8];
 #pragma unroll
       for (int i = 0; i < 8; i++)
         xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
       const float xv[32] = {
-          xf[0].x, xf[0].y, xf[0].z, xf[0].w,
-          xf[1].x, xf[1].y, xf[1].z, xf[1].w,
-          xf[2].x, xf[2].y, xf[2].z, xf[2].w,
-          xf[3].x, xf[3].y, xf[3].z, xf[3].w,
-          xf[4].x, xf[4].y, xf[4].z, xf[4].w,
-          xf[5].x, xf[5].y, xf[5].z, xf[5].w,
-          xf[6].x, xf[6].y, xf[6].z, xf[6].w,
+          xf[0].x, xf[0].y, xf[0].z, xf[0].w, xf[1].x, xf[1].y, xf[1].z,
+          xf[1].w, xf[2].x, xf[2].y, xf[2].z, xf[2].w, xf[3].x, xf[3].y,
+          xf[3].z, xf[3].w, xf[4].x, xf[4].y, xf[4].z, xf[4].w, xf[5].x,
+          xf[5].y, xf[5].z, xf[5].w, xf[6].x, xf[6].y, xf[6].z, xf[6].w,
           xf[7].x, xf[7].y, xf[7].z, xf[7].w};
 #pragma unroll
       for (uint32_t r = 0; r < kRows; r++) {
@@ -5931,8 +5956,8 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_attn_tokens_kernel(
           const uint32_t word = words[w];
 #pragma unroll
           for (int j = 0; j < 4; j++) {
-            const float qv = (float)static_cast<std::int8_t>(
-                (word >> (8 * j)) & 0xffu);
+            const float qv =
+                (float)static_cast<std::int8_t>((word >> (8 * j)) & 0xffu);
             sum = __fmaf_rn(qv, xv[w * 4 + j], sum);
           }
         }
@@ -5942,10 +5967,12 @@ __global__ __launch_bounds__(256) void matmul_q8_packed_attn_tokens_kernel(
   }
 #pragma unroll
   for (uint32_t r = 0; r < kRows; r++) {
-    if (!row_ok[r]) continue;
+    if (!row_ok[r])
+      continue;
 #pragma unroll
     for (uint32_t t = 0; t < kTT; t++) {
-      if (t >= tn) continue;
+      if (t >= tn)
+        continue;
       const float v = warp_sum(acc[r][t]);
       if (lane == 0)
         op[r][(uint64_t)(t0 + t) * old[r] + oloc[r]] = v;
@@ -5960,29 +5987,30 @@ extern "C" int nemo_matmul_q8_attn_fused_tokens(
     const uint8_t* qs3, const uint16_t* d3, float* out3, uint32_t rows3,
     const uint8_t* qs4, const uint16_t* d4, float* out4, uint32_t rows4,
     uint32_t ldq, const float* x, uint32_t n) {
-  if (n == 0 || n >= 32) return 1;
+  if (n == 0 || n >= 32)
+    return 1;
   constexpr uint32_t rpb = 256 / 32;
   const uint32_t total = rows0 + rows1 + rows2 + rows3 + rows4;
   if (n == 1) {
     const dim3 g((total + rpb * 4 - 1) / (rpb * 4));
     matmul_q8_packed_attn_tokens_kernel<1, 4><<<g, 256>>>(
-        qs0, d0, out0, rows0, qs1, d1, out1, rows1, qs2, d2, out2, rows2,
-        qs3, d3, out3, rows3, qs4, d4, out4, rows4, ldq, x, n);
+        qs0, d0, out0, rows0, qs1, d1, out1, rows1, qs2, d2, out2, rows2, qs3,
+        d3, out3, rows3, qs4, d4, out4, rows4, ldq, x, n);
   } else if (n <= 2) {
     const dim3 g((total + rpb * 2 - 1) / (rpb * 2), 1);
     matmul_q8_packed_attn_tokens_kernel<2, 2><<<g, 256>>>(
-        qs0, d0, out0, rows0, qs1, d1, out1, rows1, qs2, d2, out2, rows2,
-        qs3, d3, out3, rows3, qs4, d4, out4, rows4, ldq, x, n);
+        qs0, d0, out0, rows0, qs1, d1, out1, rows1, qs2, d2, out2, rows2, qs3,
+        d3, out3, rows3, qs4, d4, out4, rows4, ldq, x, n);
   } else if (n <= 4) {
     const dim3 g((total + rpb * 2 - 1) / (rpb * 2), 1);
     matmul_q8_packed_attn_tokens_kernel<4, 2><<<g, 256>>>(
-        qs0, d0, out0, rows0, qs1, d1, out1, rows1, qs2, d2, out2, rows2,
-        qs3, d3, out3, rows3, qs4, d4, out4, rows4, ldq, x, n);
+        qs0, d0, out0, rows0, qs1, d1, out1, rows1, qs2, d2, out2, rows2, qs3,
+        d3, out3, rows3, qs4, d4, out4, rows4, ldq, x, n);
   } else {
     const dim3 g((total + rpb * 2 - 1) / (rpb * 2), (n + 7) / 8);
     matmul_q8_packed_attn_tokens_kernel<8, 2><<<g, 256>>>(
-        qs0, d0, out0, rows0, qs1, d1, out1, rows1, qs2, d2, out2, rows2,
-        qs3, d3, out3, rows3, qs4, d4, out4, rows4, ldq, x, n);
+        qs0, d0, out0, rows0, qs1, d1, out1, rows1, qs2, d2, out2, rows2, qs3,
+        d3, out3, rows3, qs4, d4, out4, rows4, ldq, x, n);
   }
   return launch_ok("q8 packed attn fused gemv");
 }
@@ -5991,7 +6019,8 @@ extern "C" int nemo_matmul_q8_gdp_fused_tokens(
     const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
     uint32_t n, float* out_q, float* out_k, float* out_v, float* out_gate,
     float* out_alpha, float* out_beta) {
-  if (n == 0 || n >= 32) return 1;
+  if (n == 0 || n >= 32)
+    return 1;
   constexpr uint32_t rpb = 256 / 32;
   if (n == 1) {
     const dim3 g((18528 + rpb * 4 - 1) / (rpb * 4));
@@ -6015,9 +6044,9 @@ extern "C" int nemo_matmul_q8_gdp_fused_tokens(
 
 template<int TMW, int TN, int NW, int NA, bool kHalfX = false>
 __global__ __launch_bounds__(NW * 32) void matmul_q8_packed_regw_kernel(
-    const uint8_t* __restrict__ wq, const uint16_t* __restrict__ ws,
-    int ldq, const void* __restrict__ xp, int ldx, float* __restrict__ y,
-    int ldy, int rows, int n, int k, int swap_xy) {
+    const uint8_t* __restrict__ wq, const uint16_t* __restrict__ ws, int ldq,
+    const void* __restrict__ xp, int ldx, float* __restrict__ y, int ldy,
+    int rows, int n, int k, int swap_xy) {
   constexpr int kKc = 64, kStride = kKc + 8;
   constexpr int kThreads = NW * 32;
   constexpr int kBm = 16 * TMW, kBn = NW * 16 * TN;
@@ -6082,8 +6111,7 @@ __global__ __launch_bounds__(NW * 32) void matmul_q8_packed_regw_kernel(
         *reinterpret_cast<q8h4*>(&lds[buf][aofs[p]]) = hv[p];
       } else {
         q8h4 h;
-        h = q8h4{static_cast<_Float16>(av[p].x),
-                 static_cast<_Float16>(av[p].y),
+        h = q8h4{static_cast<_Float16>(av[p].x), static_cast<_Float16>(av[p].y),
                  static_cast<_Float16>(av[p].z),
                  static_cast<_Float16>(av[p].w)};
         *reinterpret_cast<q8h4*>(&lds[buf][aofs[p]]) = h;
@@ -6122,8 +6150,7 @@ __global__ __launch_bounds__(NW * 32) void matmul_q8_packed_regw_kernel(
       QFrag a0[kG], a1[kG];
 #pragma unroll
       for (int u = 0; u < kG; ++u) {
-        const _Float16* ap =
-            &lds[buf][((m0 + u) * 16 + ln) * kStride + kk];
+        const _Float16* ap = &lds[buf][((m0 + u) * 16 + ln) * kStride + kk];
         a0[u].v = *reinterpret_cast<const q8h16_a16*>(ap);
         a1[u].v = *reinterpret_cast<const q8h16_a16*>(ap + 16);
       }
@@ -6140,8 +6167,8 @@ __global__ __launch_bounds__(NW * 32) void matmul_q8_packed_regw_kernel(
         for (int u = 0; u < kG; ++u)
 #pragma unroll
           for (int e = 0; e < 8; ++e)
-            acc[m0 + u][j][e] = __builtin_fmaf(
-                sc[j][e % kScaleCopies], t[u][e], acc[m0 + u][j][e]);
+            acc[m0 + u][j][e] = __builtin_fmaf(sc[j][e % kScaleCopies], t[u][e],
+                                               acc[m0 + u][j][e]);
       }
     }
   };
@@ -6177,7 +6204,6 @@ __global__ __launch_bounds__(NW * 32) void matmul_q8_packed_regw_kernel(
     }
   }
 }
-
 
 __global__ void f32_to_f16_rows_kernel(const float* in, uint16_t* out,
                                        uint64_t count) {
@@ -6225,7 +6251,7 @@ extern "C" int nemo_f32_to_f16_rows_stream(const float* in, uint16_t* out,
     return 0;
   f32_to_f16_rows_kernel<<<(uint32_t)((count + 255) / 256), 256, 0,
                            reinterpret_cast<hipStream_t>(stream)>>>(in, out,
-                                                                   count);
+                                                                    count);
   return launch_ok("f32 to f16 rows");
 }
 extern "C" int nemo_f32_to_f16_rows(const float* in, uint16_t* out,
@@ -6260,15 +6286,14 @@ extern "C" int nemo_f16_to_f32_rows(const uint16_t* in, float* out,
   if (count == 0)
     return 0;
   f16_to_f32_rows_kernel<<<(uint32_t)((count + 255) / 256), 256>>>(in, out,
-                                                                  count);
+                                                                   count);
   return launch_ok("f16 to f32 rows");
 }
 extern "C" int nemo_relu_sqr_clamp_f16(uint16_t* x, uint64_t count,
                                        float limit) {
   if (count == 0)
     return 0;
-  relu_sqr_clamp_f16_kernel<<<(uint32_t)((count + 255) / 256), 256>>>(x,
-                                                                      count,
+  relu_sqr_clamp_f16_kernel<<<(uint32_t)((count + 255) / 256), 256>>>(x, count,
                                                                       limit);
   return launch_ok("relu sqr clamp f16");
 }
@@ -6284,11 +6309,10 @@ extern "C" int nemo_iq_build_tiles(const int32_t* offsets,
   return launch_ok("iq build tiles");
 }
 extern "C" int nemo_iq_experts_gemm(
-    int type, const uint8_t* w, uint64_t expert_bytes,
-    const int32_t* offsets, const int32_t* sorted_slots,
-    const int32_t* tiles, const uint32_t* n_tiles, uint32_t slots,
-    const uint16_t* x, uint32_t x_div, uint16_t* y, uint32_t m, uint32_t k,
-    int relu, uint32_t tile_slots) {
+    int type, const uint8_t* w, uint64_t expert_bytes, const int32_t* offsets,
+    const int32_t* sorted_slots, const int32_t* tiles, const uint32_t* n_tiles,
+    uint32_t slots, const uint16_t* x, uint32_t x_div, uint16_t* y, uint32_t m,
+    uint32_t k, int relu, uint32_t tile_slots) {
   if (m == 0 || k == 0 || x_div == 0)
     return 0;
   (void)expert_bytes;
@@ -6337,9 +6361,8 @@ __device__ __forceinline__ void attn_lds_barrier() {
 __global__ __launch_bounds__(256) void attention_prefill_kernel(
     const float* __restrict__ q, int ldq, const __half* __restrict__ kc,
     const __half* __restrict__ vc, int pos0,
-    const std::int32_t* __restrict__ sel,
-    const uint32_t* __restrict__ count, int sel_ld,
-    float* __restrict__ out, int ldo) {
+    const std::int32_t* __restrict__ sel, const uint32_t* __restrict__ count,
+    int sel_ld, float* __restrict__ out, int ldo) {
   __shared__ __attribute__((aligned(16))) AttnPrefillLds L;
   const int t = blockIdx.x;
   const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
@@ -6359,7 +6382,8 @@ __global__ __launch_bounds__(256) void attention_prefill_kernel(
     for (int i = 0; i < 4; ++i) {
       const int f = tid + i * 256;
       const int h = f / (kAttnHeadDim / 4), d = (f % (kAttnHeadDim / 4)) * 4;
-      const float4 v = *reinterpret_cast<const float4*>(qr + h * kAttnHeadDim + d);
+      const float4 v =
+          *reinterpret_cast<const float4*>(qr + h * kAttnHeadDim + d);
       const float a[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
@@ -6374,7 +6398,7 @@ __global__ __launch_bounds__(256) void attention_prefill_kernel(
   float m_run = -INFINITY, l_run = 0.0f;
   const int kt = wave & 3, dh = wave >> 2;
   attn_v8f o[2] = {attn_v8f{0, 0, 0, 0, 0, 0, 0, 0},
-                  attn_v8f{0, 0, 0, 0, 0, 0, 0, 0}};
+                   attn_v8f{0, 0, 0, 0, 0, 0, 0, 0}};
   attn_v8f ol[2] = {o[0], o[1]};
   const attn_v8f zero = attn_v8f{0, 0, 0, 0, 0, 0, 0, 0};
   const int nb = (n + kAttnKeyBlock - 1) / kAttnKeyBlock;
@@ -6401,8 +6425,8 @@ __global__ __launch_bounds__(256) void attention_prefill_kernel(
     }
     {
       const _Float16* kr =
-          kh + static_cast<std::size_t>(key_of(j0 + kt * 16 + ln)) *
-                   kAttnHeadDim +
+          kh +
+          static_cast<std::size_t>(key_of(j0 + kt * 16 + ln)) * kAttnHeadDim +
           dh * 128;
       attn_v16h kb[8];
 #pragma unroll
@@ -6427,15 +6451,13 @@ __global__ __launch_bounds__(256) void attention_prefill_kernel(
 #pragma unroll
     for (int it = 0; it < 2; ++it) {
       const attn_v16h v0 = __builtin_bit_cast(
-          attn_v16h,
-          (attn_v8u{va[it][0][0].x, va[it][0][0].y, va[it][0][0].z,
-                    va[it][0][0].w, va[it][0][1].x, va[it][0][1].y,
-                    va[it][0][1].z, va[it][0][1].w}));
+          attn_v16h, (attn_v8u{va[it][0][0].x, va[it][0][0].y, va[it][0][0].z,
+                               va[it][0][0].w, va[it][0][1].x, va[it][0][1].y,
+                               va[it][0][1].z, va[it][0][1].w}));
       const attn_v16h v1 = __builtin_bit_cast(
-          attn_v16h,
-          (attn_v8u{va[it][1][0].x, va[it][1][0].y, va[it][1][0].z,
-                    va[it][1][0].w, va[it][1][1].x, va[it][1][1].y,
-                    va[it][1][1].z, va[it][1][1].w}));
+          attn_v16h, (attn_v8u{va[it][1][0].x, va[it][1][0].y, va[it][1][0].z,
+                               va[it][1][0].w, va[it][1][1].x, va[it][1][1].y,
+                               va[it][1][1].z, va[it][1][1].w}));
 #pragma unroll
       for (int i = 0; i < 16; ++i) {
         using h2 = _Float16 __attribute__((ext_vector_type(2)));
@@ -6534,9 +6556,8 @@ struct AttnFastLds {
 __global__ __launch_bounds__(256) void attention_prefill_fast_kernel(
     const float* __restrict__ q, int ldq, const __half* __restrict__ kc,
     const __half* __restrict__ vc, int pos0,
-    const std::int32_t* __restrict__ sel,
-    const uint32_t* __restrict__ count, int sel_ld,
-    float* __restrict__ out, int ldo) {
+    const std::int32_t* __restrict__ sel, const uint32_t* __restrict__ count,
+    int sel_ld, float* __restrict__ out, int ldo) {
   __shared__ __attribute__((aligned(16))) AttnFastLds L;
   const int t = blockIdx.x;
   const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
@@ -6556,17 +6577,19 @@ __global__ __launch_bounds__(256) void attention_prefill_fast_kernel(
     for (int i = 0; i < 4; ++i) {
       const int f = tid + i * 256;
       const int h = f / (kAttnHeadDim / 4), d = (f % (kAttnHeadDim / 4)) * 4;
-      const float4 v = *reinterpret_cast<const float4*>(qr + h * kAttnHeadDim + d);
+      const float4 v =
+          *reinterpret_cast<const float4*>(qr + h * kAttnHeadDim + d);
       const float a[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-      for (int c = 0; c < 4; ++c) L.qh[h][d + c] = static_cast<_Float16>(a[c]);
+      for (int c = 0; c < 4; ++c)
+        L.qh[h][d + c] = static_cast<_Float16>(a[c]);
     }
   }
   const int sh = tid / 16, sk = tid % 16;
   float m_run = -INFINITY, l_run = 0.0f;
   const int kt = wave & 3, dh = wave >> 2;
   attn_v8f o[2] = {attn_v8f{0, 0, 0, 0, 0, 0, 0, 0},
-                  attn_v8f{0, 0, 0, 0, 0, 0, 0, 0}};
+                   attn_v8f{0, 0, 0, 0, 0, 0, 0, 0}};
   const int nb = (n + kAttnKeyBlock - 1) / kAttnKeyBlock;
   attn_lds_barrier();
   for (int b = 0; b < nb; ++b) {
@@ -6581,8 +6604,9 @@ __global__ __launch_bounds__(256) void attention_prefill_fast_kernel(
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
         const uint4* src = reinterpret_cast<const uint4*>(
-            vh + static_cast<std::size_t>(key_of(j0 + 2 * vkp[it] + r)) *
-                     kAttnHeadDim +
+            vh +
+            static_cast<std::size_t>(key_of(j0 + 2 * vkp[it] + r)) *
+                kAttnHeadDim +
             vdc[it] * 16);
         va[it][r][0] = src[0];
         va[it][r][1] = src[1];
@@ -6590,14 +6614,14 @@ __global__ __launch_bounds__(256) void attention_prefill_fast_kernel(
     }
     {
       const _Float16* kr =
-          kh + static_cast<std::size_t>(key_of(j0 + kt * 16 + ln)) *
-                   kAttnHeadDim +
+          kh +
+          static_cast<std::size_t>(key_of(j0 + kt * 16 + ln)) * kAttnHeadDim +
           dh * 128;
       attn_v16h kb[8];
 #pragma unroll
       for (int st = 0; st < 8; ++st)
         kb[st] = *reinterpret_cast<const attn_v16h_a16*>(kr + st * 16);
-      attn_v8f acc = {0,0,0,0,0,0,0,0};
+      attn_v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
       for (int st = 0; st < 8; ++st) {
         const int d = dh * 128 + st * 16;
@@ -6612,15 +6636,13 @@ __global__ __launch_bounds__(256) void attention_prefill_fast_kernel(
 #pragma unroll
     for (int it = 0; it < 2; ++it) {
       const attn_v16h v0 = __builtin_bit_cast(
-          attn_v16h,
-          (attn_v8u{va[it][0][0].x, va[it][0][0].y, va[it][0][0].z,
-                    va[it][0][0].w, va[it][0][1].x, va[it][0][1].y,
-                    va[it][0][1].z, va[it][0][1].w}));
+          attn_v16h, (attn_v8u{va[it][0][0].x, va[it][0][0].y, va[it][0][0].z,
+                               va[it][0][0].w, va[it][0][1].x, va[it][0][1].y,
+                               va[it][0][1].z, va[it][0][1].w}));
       const attn_v16h v1 = __builtin_bit_cast(
-          attn_v16h,
-          (attn_v8u{va[it][1][0].x, va[it][1][0].y, va[it][1][0].z,
-                    va[it][1][0].w, va[it][1][1].x, va[it][1][1].y,
-                    va[it][1][1].z, va[it][1][1].w}));
+          attn_v16h, (attn_v8u{va[it][1][0].x, va[it][1][0].y, va[it][1][0].z,
+                               va[it][1][0].w, va[it][1][1].x, va[it][1][1].y,
+                               va[it][1][1].z, va[it][1][1].w}));
 #pragma unroll
       for (int i = 0; i < 16; ++i) {
         using h2 = _Float16 __attribute__((ext_vector_type(2)));
@@ -6644,7 +6666,8 @@ __global__ __launch_bounds__(256) void attention_prefill_fast_kernel(
     const float corr = expf(m_run - m_new);
     float pv[4];
 #pragma unroll
-    for (int c = 0; c < 4; ++c) pv[c] = expf(sv[c] - m_new);
+    for (int c = 0; c < 4; ++c)
+      pv[c] = expf(sv[c] - m_new);
     float bs = ((pv[0] + pv[1]) + pv[2]) + pv[3];
 #pragma unroll
     for (int x = 8; x > 0; x >>= 1)
@@ -6655,7 +6678,8 @@ __global__ __launch_bounds__(256) void attention_prefill_fast_kernel(
 #pragma unroll
     for (int c = 0; c < 4; ++c)
       L.u.p.ph[sh][sk * 4 + c] = static_cast<_Float16>(pv[c]);
-    if (sk == 0) L.corr[sh] = corr;
+    if (sk == 0)
+      L.corr[sh] = corr;
     attn_lds_barrier();
 #pragma unroll
     for (int jt = 0; jt < 2; ++jt) {
@@ -6679,7 +6703,8 @@ __global__ __launch_bounds__(256) void attention_prefill_fast_kernel(
     }
     attn_lds_barrier();
   }
-  if (sk == 0) L.l[sh] = l_run;
+  if (sk == 0)
+    L.l[sh] = l_run;
   attn_lds_barrier();
 #pragma unroll
   for (int jt = 0; jt < 2; ++jt) {
@@ -6713,10 +6738,11 @@ extern "C" int nemo_attention_prefill(const float* q, const uint16_t* k_cache,
   return launch_ok("attention prefill");
 }
 
-static int matmul_q8_packed_impl(
-    const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
-    const uint16_t* x_half, float* out, uint32_t rows, uint32_t k, uint32_t n,
-    hipStream_t stream) {
+static int matmul_q8_packed_impl(const uint8_t* qs, const uint16_t* d,
+                                 uint32_t ldq, const float* x,
+                                 const uint16_t* x_half, float* out,
+                                 uint32_t rows, uint32_t k, uint32_t n,
+                                 hipStream_t stream) {
   if (rows == 0 || k == 0 || n == 0)
     return 0;
   if (k % 32 != 0 || ldq % 16 != 0)
@@ -6725,27 +6751,28 @@ static int matmul_q8_packed_impl(
     const uint32_t rpb = kThreads / 32;
     if (n == 1) {
       const dim3 g((rows + rpb * 4 - 1) / (rpb * 4));
-      matmul_q8_packed_rows4_kernel<<<g, kThreads, 0, stream>>>(qs, d, ldq, x, out,
-                                                     rows, k);
+      matmul_q8_packed_rows4_kernel<<<g, kThreads, 0, stream>>>(qs, d, ldq, x,
+                                                                out, rows, k);
     } else {
       const uint32_t tt = n <= 2 ? 2 : n <= 4 ? 4 : 8;
       const dim3 grid((rows + rpb - 1) / rpb, (n + tt - 1) / tt);
       if (tt == 2)
-        matmul_q8_packed_kernel<2><<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out,
-                                                       rows, k, n);
+        matmul_q8_packed_kernel<2>
+            <<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows, k, n);
       else if (tt == 4)
-        matmul_q8_packed_kernel<4><<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out,
-                                                       rows, k, n);
+        matmul_q8_packed_kernel<4>
+            <<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows, k, n);
       else
-        matmul_q8_packed_kernel<8><<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out,
-                                                       rows, k, n);
+        matmul_q8_packed_kernel<8>
+            <<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows, k, n);
     }
     return launch_ok("q8 packed token gemv");
   }
   if (n == 1) {
     const uint32_t rpb = kThreads / 32;
     const dim3 g((rows + rpb * 4 - 1) / (rpb * 4));
-    matmul_q8_packed_rows4_kernel<<<g, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows, k);
+    matmul_q8_packed_rows4_kernel<<<g, kThreads, 0, stream>>>(qs, d, ldq, x,
+                                                              out, rows, k);
     return launch_ok("q8 packed rows4");
   }
   if (n < 32) {
@@ -6753,14 +6780,14 @@ static int matmul_q8_packed_impl(
     const uint32_t tt = n <= 2 ? 2 : n <= 4 ? 4 : 8;
     const dim3 grid((rows + rpb * 2 - 1) / (rpb * 2), (n + tt - 1) / tt);
     if (tt == 2)
-      matmul_q8_packed_rowsN_tokens_kernel<2, 2><<<grid, kThreads, 0, stream>>>(
-          qs, d, ldq, x, out, rows, k, n);
+      matmul_q8_packed_rowsN_tokens_kernel<2, 2>
+          <<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows, k, n);
     else if (tt == 4)
-      matmul_q8_packed_rowsN_tokens_kernel<4, 2><<<grid, kThreads, 0, stream>>>(
-          qs, d, ldq, x, out, rows, k, n);
+      matmul_q8_packed_rowsN_tokens_kernel<4, 2>
+          <<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows, k, n);
     else
-      matmul_q8_packed_rowsN_tokens_kernel<8, 2><<<grid, kThreads, 0, stream>>>(
-          qs, d, ldq, x, out, rows, k, n);
+      matmul_q8_packed_rowsN_tokens_kernel<8, 2>
+          <<<grid, kThreads, 0, stream>>>(qs, d, ldq, x, out, rows, k, n);
     return launch_ok("q8 packed token gemv");
   }
   // Matrix-core prefill. Tile shapes: TMW token fragments (16 values each)
@@ -6777,8 +6804,8 @@ static int matmul_q8_packed_impl(
     // activation panel (F32) or weight panel is streamed once per sweep.
     constexpr std::uint64_t kL2Bytes = std::uint64_t{32} << 20;
     const std::uint64_t act_bytes =
-        std::uint64_t{n} * k * (x_half != nullptr ? sizeof(uint16_t)
-                                                  : sizeof(float));
+        std::uint64_t{n} * k *
+        (x_half != nullptr ? sizeof(uint16_t) : sizeof(float));
     const std::uint64_t weight_bytes =
         std::uint64_t{rows} * ldq + std::uint64_t{rows} * (k / 32) * 2;
     const std::uint64_t normal_cost =
@@ -6788,22 +6815,20 @@ static int matmul_q8_packed_impl(
         act_bytes +
         (weight_bytes <= kL2Bytes ? weight_bytes : tok_tiles * weight_bytes);
     const int swap_xy = swap_cost < normal_cost ? 1 : 0;
-    const dim3 grid = swap_xy ? dim3(row_tiles, tok_tiles)
-                              : dim3(tok_tiles, row_tiles);
+    const dim3 grid =
+        swap_xy ? dim3(row_tiles, tok_tiles) : dim3(tok_tiles, row_tiles);
     if (x_half != nullptr)
       matmul_q8_packed_regw_kernel<TMW, TN, NW, TMW, true>
-          <<<grid, NW * 32, 0, stream>>>(qs, d, static_cast<int>(ldq), x_half,
-                              static_cast<int>(k), out,
-                              static_cast<int>(rows), static_cast<int>(n),
-                              static_cast<int>(rows), static_cast<int>(k),
-                              swap_xy);
+          <<<grid, NW * 32, 0, stream>>>(
+              qs, d, static_cast<int>(ldq), x_half, static_cast<int>(k), out,
+              static_cast<int>(rows), static_cast<int>(n),
+              static_cast<int>(rows), static_cast<int>(k), swap_xy);
     else
       matmul_q8_packed_regw_kernel<TMW, TN, NW, TMW, false>
-          <<<grid, NW * 32, 0, stream>>>(qs, d, static_cast<int>(ldq), x,
-                              static_cast<int>(k), out,
-                              static_cast<int>(rows), static_cast<int>(n),
-                              static_cast<int>(rows), static_cast<int>(k),
-                              swap_xy);
+          <<<grid, NW * 32, 0, stream>>>(
+              qs, d, static_cast<int>(ldq), x, static_cast<int>(k), out,
+              static_cast<int>(rows), static_cast<int>(n),
+              static_cast<int>(rows), static_cast<int>(k), swap_xy);
   };
   using I1 = std::integral_constant<int, 1>;
   using I2 = std::integral_constant<int, 2>;
@@ -6823,28 +6848,33 @@ static int matmul_q8_packed_impl(
     uint32_t blocks;
   };
   const Shape shapes[] = {
-      {8, 16, blocks_for(128, 256)},
-      {4, 16, blocks_for(64, 256)},
-      {2, 16, blocks_for(32, 256)},
-      {4, 8, blocks_for(64, 128)},
-      {2, 8, blocks_for(32, 128)},
-      {1, 8, blocks_for(16, 128)},
-      {1, 4, blocks_for(16, 64)},
-      {1, 2, blocks_for(16, 32)},
+      {8, 16, blocks_for(128, 256)}, {4, 16, blocks_for(64, 256)},
+      {2, 16, blocks_for(32, 256)},  {4, 8, blocks_for(64, 128)},
+      {2, 8, blocks_for(32, 128)},   {1, 8, blocks_for(16, 128)},
+      {1, 4, blocks_for(16, 64)},    {1, 2, blocks_for(16, 32)},
   };
   int want_tmw = 0, want_nw = 0;
   if (const char* env = std::getenv("NEMO_Q8_TILE")) {
     if (std::sscanf(env, "%d,%d", &want_tmw, &want_nw) == 2) {
       auto run = [&]() {
-        if (want_tmw == 8 && want_nw == 16) launch(I8{}, N16{});
-        else if (want_tmw == 4 && want_nw == 16) launch(I4{}, N16{});
-        else if (want_tmw == 4 && want_nw == 8) launch(I4{}, N8{});
-        else if (want_tmw == 2 && want_nw == 16) launch(I2{}, N16{});
-        else if (want_tmw == 2 && want_nw == 8) launch(I2{}, N8{});
-        else if (want_tmw == 1 && want_nw == 8) launch(I1{}, N8{});
-        else if (want_tmw == 1 && want_nw == 4) launch(I1{}, N4{});
-        else if (want_tmw == 1 && want_nw == 2) launch(I1{}, N2{});
-        else return false;
+        if (want_tmw == 8 && want_nw == 16)
+          launch(I8{}, N16{});
+        else if (want_tmw == 4 && want_nw == 16)
+          launch(I4{}, N16{});
+        else if (want_tmw == 4 && want_nw == 8)
+          launch(I4{}, N8{});
+        else if (want_tmw == 2 && want_nw == 16)
+          launch(I2{}, N16{});
+        else if (want_tmw == 2 && want_nw == 8)
+          launch(I2{}, N8{});
+        else if (want_tmw == 1 && want_nw == 8)
+          launch(I1{}, N8{});
+        else if (want_tmw == 1 && want_nw == 4)
+          launch(I1{}, N4{});
+        else if (want_tmw == 1 && want_nw == 2)
+          launch(I1{}, N2{});
+        else
+          return false;
         return true;
       };
       if (run())
@@ -6903,17 +6933,25 @@ static int matmul_q8_packed_impl(
     if (best != nullptr)
       pick = best;
   }
-  if (pick->tmw == 8) launch(I8{}, N16{});
+  if (pick->tmw == 8)
+    launch(I8{}, N16{});
   else if (pick->tmw == 4) {
-    if (pick->nw == 16) launch(I4{}, N16{});
-    else launch(I4{}, N8{});
+    if (pick->nw == 16)
+      launch(I4{}, N16{});
+    else
+      launch(I4{}, N8{});
   } else if (pick->tmw == 2) {
-    if (pick->nw == 16) launch(I2{}, N16{});
-    else launch(I2{}, N8{});
+    if (pick->nw == 16)
+      launch(I2{}, N16{});
+    else
+      launch(I2{}, N8{});
   } else {
-    if (pick->nw == 8) launch(I1{}, N8{});
-    else if (pick->nw == 4) launch(I1{}, N4{});
-    else launch(I1{}, N2{});
+    if (pick->nw == 8)
+      launch(I1{}, N8{});
+    else if (pick->nw == 4)
+      launch(I1{}, N4{});
+    else
+      launch(I1{}, N2{});
   }
   return launch_ok("q8 packed regw");
 }
@@ -6928,8 +6966,8 @@ extern "C" int nemo_q8_quantize_activation_stream(const float* x, void* y,
 }
 
 extern "C" int nemo_relu_quantize_q8_stream(const float* x, void* y,
-                                           uint64_t tokens, uint32_t cols,
-                                           float limit, void* stream) {
+                                            uint64_t tokens, uint32_t cols,
+                                            float limit, void* stream) {
   if (!gufo::models::nemochonk::w8a8_detail::QuantizeReluF32ToQ8Tiled(
           x, y, tokens, cols, limit, reinterpret_cast<hipStream_t>(stream)))
     return 1;
@@ -6962,15 +7000,16 @@ extern "C" int nemo_dense_f16(int type, const void* w, const void* w_d,
                               uint32_t cols, void* stream) {
   if (!gufo::models::nemochonk::dense_f16_detail::NemoDenseF16(
           type, w, static_cast<const uint16_t*>(w_d), w_ldq, x, x_half != 0,
-          out, rows, tokens, cols,
-          reinterpret_cast<hipStream_t>(stream)))
+          out, rows, tokens, cols, reinterpret_cast<hipStream_t>(stream)))
     return 1;
   return launch_ok("dense f16");
 }
 
-extern "C" int nemo_matmul_q8_0_gguf_packed(
-    const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
-    float* out, uint32_t rows, uint32_t k, uint32_t n) {
+extern "C" int nemo_matmul_q8_0_gguf_packed(const uint8_t* qs,
+                                            const uint16_t* d, uint32_t ldq,
+                                            const float* x, float* out,
+                                            uint32_t rows, uint32_t k,
+                                            uint32_t n) {
   return matmul_q8_packed_impl(qs, d, ldq, x, nullptr, out, rows, k, n,
                                nullptr);
 }
@@ -6981,16 +7020,15 @@ extern "C" int nemo_matmul_q8_0_gguf_packed_stream(
                                reinterpret_cast<hipStream_t>(stream));
 }
 extern "C" int nemo_matmul_q8_0_gguf_packed_f16_stream(
-    const uint8_t* qs, const uint16_t* d, uint32_t ldq,
-    const uint16_t* x_half, float* out, uint32_t rows, uint32_t k, uint32_t n,
-    void* stream) {
+    const uint8_t* qs, const uint16_t* d, uint32_t ldq, const uint16_t* x_half,
+    float* out, uint32_t rows, uint32_t k, uint32_t n, void* stream) {
   return matmul_q8_packed_impl(qs, d, ldq, nullptr, x_half, out, rows, k, n,
                                reinterpret_cast<hipStream_t>(stream));
 }
 
 extern "C" int nemo_matmul_q8_0_gguf(const uint8_t* w, const float* x,
-                                        float* out, uint32_t rows, uint32_t k,
-                                        uint32_t n) {
+                                     float* out, uint32_t rows, uint32_t k,
+                                     uint32_t n) {
   if (rows == 0 || k == 0 || n == 0)
     return 0;
   if (k % 32 != 0)
@@ -7016,20 +7054,16 @@ extern "C" int nemo_matmul_q8_0_gguf(const uint8_t* w, const float* x,
                   (n + token_tile - 1) / token_tile);
   switch (token_tile) {
     case 1:
-      matmul_q8_0_gguf_kernel<1>
-          <<<grid, kThreads>>>(w, x, out, rows, k, n);
+      matmul_q8_0_gguf_kernel<1><<<grid, kThreads>>>(w, x, out, rows, k, n);
       break;
     case 2:
-      matmul_q8_0_gguf_kernel<2>
-          <<<grid, kThreads>>>(w, x, out, rows, k, n);
+      matmul_q8_0_gguf_kernel<2><<<grid, kThreads>>>(w, x, out, rows, k, n);
       break;
     case 4:
-      matmul_q8_0_gguf_kernel<4>
-          <<<grid, kThreads>>>(w, x, out, rows, k, n);
+      matmul_q8_0_gguf_kernel<4><<<grid, kThreads>>>(w, x, out, rows, k, n);
       break;
     default:
-      matmul_q8_0_gguf_kernel<8>
-          <<<grid, kThreads>>>(w, x, out, rows, k, n);
+      matmul_q8_0_gguf_kernel<8><<<grid, kThreads>>>(w, x, out, rows, k, n);
       break;
   }
   return launch_ok("q8 gguf matmul");
@@ -7139,8 +7173,8 @@ __global__ __launch_bounds__(256) void q5soa_gemv_tokens_kernel(
       const uint32_t row = min(row0 + r, rows - 1);
       const uint8_t* rp = qs + (uint64_t)row * row_bytes;
       q[r] = *reinterpret_cast<const uint4*>(rp + (uint64_t)b * 16);
-      hi[r] = *reinterpret_cast<const uint32_t*>(rp + high_base +
-                                                 (uint64_t)b * 4);
+      hi[r] =
+          *reinterpret_cast<const uint32_t*>(rp + high_base + (uint64_t)b * 4);
       sc[r] = f16_to_f32(d[(uint64_t)row * kb + b]);
     }
 #pragma unroll
@@ -7189,13 +7223,12 @@ __global__ __launch_bounds__(256) void q5soa_gemv_tokens_kernel(
 }
 
 template<int kTT>
-int launch_q5soa(const uint8_t* qs, const uint16_t* d, const float* x,
-                 float* y, uint32_t rows, uint32_t k, uint32_t n,
-                 void* stream) {
+int launch_q5soa(const uint8_t* qs, const uint16_t* d, const float* x, float* y,
+                 uint32_t rows, uint32_t k, uint32_t n, void* stream) {
   auto* s = reinterpret_cast<hipStream_t>(stream);
   const uint32_t grid = (rows + 15) / 16;
-  q5soa_gemv_tokens_kernel<kTT><<<dim3(grid, 1), 256, 0, s>>>(
-      qs, d, x, y, rows, k, n);
+  q5soa_gemv_tokens_kernel<kTT>
+      <<<dim3(grid, 1), 256, 0, s>>>(qs, d, x, y, rows, k, n);
   return launch_ok("q5 soa gemv");
 }
 
@@ -7269,15 +7302,13 @@ __global__ void q6_k_to_q4_kernel(const uint8_t* __restrict__ w,
     const uint32_t segment = w_within / 32;
     const uint32_t lane32_base = w_within % 32;
     const uint32_t ql_base = half * 64;
-    const uint32_t ql_off =
-        ql_base + ((segment & 1u) ? 32u : 0u) + lane32_base;
+    const uint32_t ql_off = ql_base + ((segment & 1u) ? 32u : 0u) + lane32_base;
     const uint32_t qh_off = 128u + half * 32 + lane32_base;
     const uint32_t scale_index =
         (half * 8) + (lane32_base / 16) + (segment * 2);
     const bool high_nibble = (segment & 2u) != 0;
     const uint32_t qh_shift = 2 * (segment & 3u);
-    const float df =
-        f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
+    const float df = f16_to_f32(*reinterpret_cast<const uint16_t*>(blk + 208));
     const float sc = (float)static_cast<std::int8_t>(blk[192 + scale_index]);
     const float dsc = df * sc;
 #pragma unroll
@@ -7286,8 +7317,7 @@ __global__ void q6_k_to_q4_kernel(const uint8_t* __restrict__ w,
       const uint8_t qhb = blk[qh_off + j];
       const uint8_t low = high_nibble ? (qlb >> 4) : (qlb & 0x0f);
       const uint32_t high = (qhb >> qh_shift) & 0x03u;
-      vals[li * 8 + j] =
-          dsc * ((float)(int)((high << 4) | low) - 32.0f);
+      vals[li * 8 + j] = dsc * ((float)(int)((high << 4) | low) - 32.0f);
     }
   }
   float amax = 0.0f;
@@ -7324,8 +7354,8 @@ __global__ __launch_bounds__(256) void q4_gemv_kernel(
 #pragma unroll
     for (int r = 0; r < 2; r++) {
       const uint32_t row = min(row0 + r, rows - 1);
-      q[r] = *reinterpret_cast<const uint4*>(
-          qs + ((uint64_t)row * kb + b) * 16);
+      q[r] =
+          *reinterpret_cast<const uint4*>(qs + ((uint64_t)row * kb + b) * 16);
       sc[r] = f16_to_f32(d[(uint64_t)row * kb + b]);
     }
     const float* xp = x + (uint64_t)b * 32;
@@ -7344,8 +7374,7 @@ __global__ __launch_bounds__(256) void q4_gemv_kernel(
       float s = 0.0f;
 #pragma unroll
       for (int i = 0; i < 32; i++) {
-        const int nib =
-            (int)((w4[i / 8] >> (4 * (i % 8))) & 15u) - 8;
+        const int nib = (int)((w4[i / 8] >> (4 * (i % 8))) & 15u) - 8;
         s = __fmaf_rn((float)nib, xv[i], s);
       }
       acc[r] = __fmaf_rn(sc[r], s, acc[r]);
@@ -7426,10 +7455,10 @@ __global__ __launch_bounds__(256) void q4_gemv_tokens_kernel(
   }
 }
 
-extern "C" int nemo_q4_gemv_tokens_stream(const uint8_t* qs,
-                                          const uint16_t* d, const float* x,
-                                          float* y, uint32_t rows, uint32_t k,
-                                          uint32_t n, void* stream) {
+extern "C" int nemo_q4_gemv_tokens_stream(const uint8_t* qs, const uint16_t* d,
+                                          const float* x, float* y,
+                                          uint32_t rows, uint32_t k, uint32_t n,
+                                          void* stream) {
   if (rows == 0 || k == 0 || n == 0)
     return 0;
   if (k % 32 != 0)
@@ -7854,14 +7883,14 @@ extern "C" int nemo_matmul_q6_k(const uint8_t* w, const float* x, float* out,
   const dim3 grid((rows + rows_per_block * 8 - 1) / (rows_per_block * 8),
                   (n + token_tile - 1) / token_tile);
   if (token_tile == 2)
-    matmul_q6_k_shared_tokens_kernel<2><<<grid, kThreads>>>(w, x, out, rows,
-                                                             k, n);
+    matmul_q6_k_shared_tokens_kernel<2>
+        <<<grid, kThreads>>>(w, x, out, rows, k, n);
   else if (token_tile == 4)
-    matmul_q6_k_shared_tokens_kernel<4><<<grid, kThreads>>>(w, x, out, rows,
-                                                             k, n);
+    matmul_q6_k_shared_tokens_kernel<4>
+        <<<grid, kThreads>>>(w, x, out, rows, k, n);
   else
-    matmul_q6_k_shared_tokens_kernel<8><<<grid, kThreads>>>(w, x, out, rows,
-                                                             k, n);
+    matmul_q6_k_shared_tokens_kernel<8>
+        <<<grid, kThreads>>>(w, x, out, rows, k, n);
   return launch_ok("q6_k matmul");
 }
 
@@ -7879,7 +7908,7 @@ extern "C" int nemo_embed_gather_streams_q5_k(const uint8_t* table,
 }
 
 __device__ __forceinline__ float nemo_dot_f16words(const uint32_t* w,
-                                                  const float* x) {
+                                                   const float* x) {
   float sum = 0.0f;
 #pragma unroll
   for (int i = 0; i < 16; i++) {
@@ -7932,7 +7961,10 @@ __global__ __launch_bounds__(256) void gguf_experts_gemv_vec_kernel(
   const uint32_t row_count = min(kRowsPerWarp, m - row_base);
   const uint32_t per_x = slots_per_x ? slots_per_x : 1u;
   const float* x_row = x + (uint64_t)(slot / per_x) * x_slot;
-  constexpr int kBlockBytes = kType == 39 ? 17 : kType == 16 ? 66 : kType == 17 ? 74 : 98;
+  constexpr int kBlockBytes = kType == 39   ? 17
+                              : kType == 16 ? 66
+                              : kType == 17 ? 74
+                                            : 98;
   const uint32_t blocks = kType == 39 ? k / 32 : k / 256;
   const uint32_t row_bytes = blocks * kBlockBytes;
   const uint32_t groups = k / 32;
@@ -7950,14 +7982,10 @@ __global__ __launch_bounds__(256) void gguf_experts_gemv_vec_kernel(
     for (int i = 0; i < 8; i++)
       xf[i] = *reinterpret_cast<const float4*>(xb + 4 * i);
     const float xv[32] = {
-        xf[0].x, xf[0].y, xf[0].z, xf[0].w,
-        xf[1].x, xf[1].y, xf[1].z, xf[1].w,
-        xf[2].x, xf[2].y, xf[2].z, xf[2].w,
-        xf[3].x, xf[3].y, xf[3].z, xf[3].w,
-        xf[4].x, xf[4].y, xf[4].z, xf[4].w,
-        xf[5].x, xf[5].y, xf[5].z, xf[5].w,
-        xf[6].x, xf[6].y, xf[6].z, xf[6].w,
-        xf[7].x, xf[7].y, xf[7].z, xf[7].w};
+        xf[0].x, xf[0].y, xf[0].z, xf[0].w, xf[1].x, xf[1].y, xf[1].z, xf[1].w,
+        xf[2].x, xf[2].y, xf[2].z, xf[2].w, xf[3].x, xf[3].y, xf[3].z, xf[3].w,
+        xf[4].x, xf[4].y, xf[4].z, xf[4].w, xf[5].x, xf[5].y, xf[5].z, xf[5].w,
+        xf[6].x, xf[6].y, xf[6].z, xf[6].w, xf[7].x, xf[7].y, xf[7].z, xf[7].w};
 #pragma unroll
     for (uint32_t r = 0; r < kRowsPerWarp; r++) {
       if (r >= row_count)
@@ -7989,8 +8017,7 @@ __global__ __launch_bounds__(256) void gguf_experts_gemv_vec_kernel(
           uint32_t qw[2];
           __builtin_memcpy(qw, blk + 2 + ib * 8, 8);
           const uint32_t aux = ld_u32(blk + 66 + ib * 4);
-          const float scale =
-              d * (0.5f + (float)(aux >> 28)) * 0.5f * 64.0f;
+          const float scale = d * (0.5f + (float)(aux >> 28)) * 0.5f * 64.0f;
           const uint32_t scbits = nemo_iq_pack_half2(scale, scale);
 #pragma unroll
           for (int l = 0; l < 4; l++) {
@@ -8007,8 +8034,7 @@ __global__ __launch_bounds__(256) void gguf_experts_gemv_vec_kernel(
           uint32_t qw[2];
           __builtin_memcpy(qw, blk + 2 + ib * 8, 8);
           const uint32_t aux = qw[1];
-          const float scale =
-              d * (0.5f + (float)(aux >> 28)) * 0.25f * 64.0f;
+          const float scale = d * (0.5f + (float)(aux >> 28)) * 0.25f * 64.0f;
           const uint32_t scbits = nemo_iq_pack_half2(scale, scale);
 #pragma unroll
           for (int l = 0; l < 4; l++) {
@@ -8100,11 +8126,12 @@ extern "C" int nemo_hc_read_norm(const float* s0, const float* s1,
                                        eps);
   return launch_ok("hc read norm");
 }
-extern "C" int nemo_hc_read_norm2(
-    const float* s0, const float* s1, const float* s2,
-    const float* read_w1, const float* norm_w1, float* out1,
-    const float* read_w2, const float* norm_w2, float* out2, uint32_t n,
-    uint32_t dim, float eps) {
+extern "C" int nemo_hc_read_norm2(const float* s0, const float* s1,
+                                  const float* s2, const float* read_w1,
+                                  const float* norm_w1, float* out1,
+                                  const float* read_w2, const float* norm_w2,
+                                  float* out2, uint32_t n, uint32_t dim,
+                                  float eps) {
   if (n == 0)
     return 0;
   hc_read_norm2_kernel<<<n, kThreads>>>(s0, s1, s2, read_w1, norm_w1, out1,
@@ -8131,8 +8158,8 @@ extern "C" int nemo_hc_write_add(float* s0, float* s1, float* s2,
     return 0;
   const uint64_t count = (uint64_t)n * dim;
   const uint32_t blocks = (uint32_t)((count + kThreads - 1) / kThreads);
-  hc_write_add_kernel<<<blocks, kThreads>>>(s0, s1, s2, mix_diag, write_w, u,
-                                            v, n, dim);
+  hc_write_add_kernel<<<blocks, kThreads>>>(s0, s1, s2, mix_diag, write_w, u, v,
+                                            n, dim);
   return launch_ok("hc write add");
 }
 
@@ -8147,13 +8174,13 @@ extern "C" int nemo_hc_write_read_norm(
   if (dim != 3072)
     return 1;
   if (read_w2 != nullptr)
-    hc_write_read_norm_kernel<true><<<n, 256>>>(
-        s0, s1, s2, mix_diag, write_w, update, update2, read_w1, norm_w1, out1,
-        read_w2, norm_w2, out2, dim, eps);
+    hc_write_read_norm_kernel<true>
+        <<<n, 256>>>(s0, s1, s2, mix_diag, write_w, update, update2, read_w1,
+                     norm_w1, out1, read_w2, norm_w2, out2, dim, eps);
   else
-    hc_write_read_norm_kernel<false><<<n, 256>>>(
-        s0, s1, s2, mix_diag, write_w, update, update2, read_w1, norm_w1, out1,
-        nullptr, nullptr, nullptr, dim, eps);
+    hc_write_read_norm_kernel<false>
+        <<<n, 256>>>(s0, s1, s2, mix_diag, write_w, update, update2, read_w1,
+                     norm_w1, out1, nullptr, nullptr, nullptr, dim, eps);
   return launch_ok("hc write read norm");
 }
 
@@ -8240,15 +8267,16 @@ extern "C" int nemo_qkv_pack(const float* q, const float* k, const float* v,
   return launch_ok("qkv pack");
 }
 
-extern "C" int nemo_gdp_conv_direct(
-    const float* q, const float* k, const float* v, const float* weight,
-    float* state, float* out, uint32_t n, float* snapshots,
-    uint64_t snapshot_stride, uint32_t capture_tokens) {
+extern "C" int nemo_gdp_conv_direct(const float* q, const float* k,
+                                    const float* v, const float* weight,
+                                    float* state, float* out, uint32_t n,
+                                    float* snapshots, uint64_t snapshot_stride,
+                                    uint32_t capture_tokens) {
   if (n == 0)
     return 0;
   gdp_conv_direct_kernel<<<n, 256>>>(q, k, v, weight, state, out, n,
-                                     kGdpChannels, snapshots,
-                                     snapshot_stride, capture_tokens);
+                                     kGdpChannels, snapshots, snapshot_stride,
+                                     capture_tokens);
   if (launch_ok("gdp conv direct") != 0)
     return 1;
   gdp_conv_state_kernel<<<((kGdpChannels + 255) / 256), 256>>>(
@@ -8299,9 +8327,9 @@ extern "C" int nemo_gdp_prep_fused(
   const uint32_t blocks =
       (n * kGdpHeads + warps_per_block - 1) / warps_per_block;
   gdp_prep_fused_kernel<<<blocks, kThreads>>>(
-      q_raw, k_raw, v_raw, conv_weight, conv_state, alpha, beta_logits,
-      dt_bias, ssm_a, q_buf, k_buf, v_buf, g_buf, beta_buf, n, decay_min,
-      has_decay_min, snapshots, snapshot_stride, capture_tokens);
+      q_raw, k_raw, v_raw, conv_weight, conv_state, alpha, beta_logits, dt_bias,
+      ssm_a, q_buf, k_buf, v_buf, g_buf, beta_buf, n, decay_min, has_decay_min,
+      snapshots, snapshot_stride, capture_tokens);
   if (launch_ok("gdp prep fused") != 0)
     return 1;
   gdp_conv_state_kernel<<<((kGdpChannels + 255) / 256), 256>>>(
@@ -8357,8 +8385,8 @@ extern "C" int nemo_route(const float* logits, const float* bias, int32_t* ids,
 
 __global__ void mxfp4_gemv_experts_f16_kernel(
     const uint8_t* w, uint64_t expert_bytes, const int32_t* ids, uint32_t slots,
-    const float* x, uint32_t x_slot, uint32_t slots_per_x, float* y,
-    uint32_t m, uint32_t k) {
+    const float* x, uint32_t x_slot, uint32_t slots_per_x, float* y, uint32_t m,
+    uint32_t k) {
   __shared__ float2 table[256];
   for (uint32_t i = threadIdx.x; i < 256; i += blockDim.x) {
     const uint32_t byte = i;
@@ -8425,10 +8453,12 @@ __global__ void mxfp4_gemv_experts_f16_kernel(
   }
 }
 
-extern "C" int nemo_mxfp4_gemv_experts_f16(
-    const uint8_t* w, uint64_t expert_bytes, const int32_t* ids, uint32_t slots,
-    const float* x, uint32_t x_slot, uint32_t slots_per_x, float* y,
-    uint32_t m, uint32_t k) {
+extern "C" int nemo_mxfp4_gemv_experts_f16(const uint8_t* w,
+                                           uint64_t expert_bytes,
+                                           const int32_t* ids, uint32_t slots,
+                                           const float* x, uint32_t x_slot,
+                                           uint32_t slots_per_x, float* y,
+                                           uint32_t m, uint32_t k) {
   if (slots == 0 || m == 0 || k == 0)
     return 0;
   if (w == nullptr || k % 32 != 0)
@@ -8561,8 +8591,8 @@ __global__ __launch_bounds__(256) void indexer_scores_wmma_kernel(
     ql[row][d] = static_cast<_Float16>((v - static_cast<float>(a)) * 2048.0f);
   }
   __syncthreads();
-  v8f acc = {0,0,0,0,0,0,0,0};
-  v8f accl = {0,0,0,0,0,0,0,0};
+  v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+  v8f accl = {0, 0, 0, 0, 0, 0, 0, 0};
   const uint32_t key = key0 + wave * 16 + ln;
   const uint16_t* kp = ik_cache + (std::size_t)min(key, stride - 1) * 128;
   const int row = ln;

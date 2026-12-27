@@ -42,6 +42,7 @@
 #include "src/serving/text/text_model_runner.hpp"
 #include "tests/runtime/cache/fake_adapter.hpp"
 #include "tests/serving/text/fake_cache_resources.hpp"
+#include "tests/serving/text/fake_expert_cache.hpp"
 #include "tests/support/temporary_directory.hpp"
 // Thread state the operator new replacement (component_text_cache_test.cpp)
 // and the cases of every source share, so it has external linkage.
@@ -453,6 +454,8 @@ public:
     resources->committed_backing_bytes = [] { return std::size_t{4096}; };
     // Part of it given back to the host, below a capacity of 8192 bytes.
     resources->surrendered_backing_bytes = [] { return std::size_t{1024}; };
+    // Part of it borrowed by sessions.
+    resources->lent_backing_bytes = [] { return std::size_t{2048}; };
     resources->backing_capacity_bytes = [] { return std::size_t{8192}; };
     resources->backing_limit = [this]() -> const char* {
       return refuse_allocations ? "host_reserve" : nullptr;

@@ -549,9 +549,8 @@ struct Builder {
                   const std::uint32_t packed =
                       static_cast<std::uint32_t>(code) + bias;
                   if (soa5) {
-                    outblk[j / 2] |=
-                        static_cast<std::uint8_t>((packed & 15u)
-                                                  << (4 * (j & 1)));
+                    outblk[j / 2] |= static_cast<std::uint8_t>(
+                        (packed & 15u) << (4 * (j & 1)));
                     hi |= ((packed >> 4) & 1u) << j;
                   } else {
                     const std::uint32_t bit =
@@ -568,12 +567,11 @@ struct Builder {
                   std::memcpy(outhi, &hi, 4);
                 d4row[b] = step_bits;
               } else {
-                static constexpr float kAlphas4[5] = {1.0f, 0.95f, 0.9f,
-                                                      0.85f, 0.8f};
+                static constexpr float kAlphas4[5] = {1.0f, 0.95f, 0.9f, 0.85f,
+                                                      0.8f};
                 static constexpr float kAlphas5[3] = {1.0f, 0.95f, 0.9f};
                 const float* alphas = bits == 4 ? kAlphas4 : kAlphas5;
-                const int ncand =
-                    bits == 4 ? 5 : (bits == 5 ? 3 : 1);
+                const int ncand = bits == 4 ? 5 : (bits == 5 ? 3 : 1);
                 float best_err = 1e30f;
                 std::uint16_t best_bits = 0;
                 std::int8_t best_codes[32];
@@ -604,9 +602,8 @@ struct Builder {
                   const std::uint32_t packed =
                       static_cast<std::uint32_t>(best_codes[j]) + bias;
                   if (soa5) {
-                    outblk[j / 2] |=
-                        static_cast<std::uint8_t>((packed & 15u)
-                                                  << (4 * (j & 1)));
+                    outblk[j / 2] |= static_cast<std::uint8_t>(
+                        (packed & 15u) << (4 * (j & 1)));
                     hi |= ((packed >> 4) & 1u) << j;
                   } else {
                     const std::uint32_t bit =
@@ -707,8 +704,7 @@ struct Builder {
         }
         return tensor;
       };
-      const std::size_t up_bytes =
-          (std::size_t)kNExperts * kNExpertBytesPerUp;
+      const std::size_t up_bytes = (std::size_t)kNExperts * kNExpertBytesPerUp;
       const std::size_t dn_bytes =
           (std::size_t)kNExperts * kNExpertBytesPerDown;
       const auto* up_w = require_bytes("gufo_mx4i_up_weights", up_bytes);
@@ -720,7 +716,8 @@ struct Builder {
       raw.push_back({up_w->data, up_bytes, up_off, "mx4i up weights"});
       raw.push_back({dn_w->data, dn_bytes, dn_off, "mx4i down weights"});
       fixups.push_back([layer, up_off, dn_off](char* base) {
-        layer->experts_up = reinterpret_cast<const std::uint8_t*>(base + up_off);
+        layer->experts_up =
+            reinterpret_cast<const std::uint8_t*>(base + up_off);
         layer->experts_down =
             reinterpret_cast<const std::uint8_t*>(base + dn_off);
         layer->experts_up_scale = nullptr;
@@ -1113,8 +1110,8 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
   output_norm_ = output_norm;
   hc_head_read_ = hc_head_read;
   if (options_.load_mtp && output.format == DenseFormat::kQ8_0Gguf &&
-      output.q8_qs != nullptr &&
-      output.q8_d != nullptr && output.rows == kNVocab) {
+      output.q8_qs != nullptr && output.q8_d != nullptr &&
+      output.rows == kNVocab) {
     const std::uint32_t rows =
         std::min<std::uint32_t>(kDraftHeadVocab, output.rows);
     const std::size_t kb = output.cols / 32;
@@ -1125,8 +1122,8 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
         draft != nullptr) {
       auto* qs = static_cast<std::uint8_t*>(draft);
       auto* dv = reinterpret_cast<std::uint16_t*>(qs + qs_bytes);
-      if (nemo_q8_packed_to_q4(output.q8_qs, output.q8_d, output.q8_ldq, qs,
-                               dv, rows, output.cols) == 0) {
+      if (nemo_q8_packed_to_q4(output.q8_qs, output.q8_d, output.q8_ldq, qs, dv,
+                               rows, output.cols) == 0) {
         draft_head_allocation_ =
             std::shared_ptr<void>(draft, [](void* p) { (void)hipFree(p); });
         draft_head_qs_ = qs;
@@ -1171,15 +1168,15 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
       if (!l.is_gdp)
         continue;
       ++gdp_layers;
-      DenseWeight* const mats[6] = {&l.gdp_wq, &l.gdp_wk, &l.gdp_wv,
+      DenseWeight* const mats[6] = {&l.gdp_wq, &l.gdp_wk,    &l.gdp_wv,
                                     &l.gdp_wg, &l.ssm_alpha, &l.ssm_beta};
       const std::uint32_t want_rows[6] = {3072, 9216, 4608, 1536, 24, 72};
       for (int k = 0; k < 6; ++k) {
         const auto& w = *mats[k];
         if (w.format != DenseFormat::kQ8_0Gguf || w.cols != kNEmbd ||
             w.rows != want_rows[k] || w.q8_qs == nullptr || w.q8_d == nullptr ||
-            (fused_ldq != 0 && (w.q8_ldq != fused_ldq ||
-                                w.cols / 32 != fused_kb))) {
+            (fused_ldq != 0 &&
+             (w.q8_ldq != fused_ldq || w.cols / 32 != fused_kb))) {
           can_fuse = false;
           break;
         }
@@ -1207,9 +1204,8 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
             continue;
           auto* lq = static_cast<std::uint8_t*>(fused) +
                      (std::size_t)layer_ord * layer_stride;
-          auto* ld = reinterpret_cast<std::uint16_t*>(
-              lq + qs_per_layer);
-          DenseWeight* const mats[6] = {&l.gdp_wq, &l.gdp_wk, &l.gdp_wv,
+          auto* ld = reinterpret_cast<std::uint16_t*>(lq + qs_per_layer);
+          DenseWeight* const mats[6] = {&l.gdp_wq, &l.gdp_wk,    &l.gdp_wv,
                                         &l.gdp_wg, &l.ssm_alpha, &l.ssm_beta};
           std::uint32_t row0 = 0;
           for (int k = 0; k < 6; ++k) {
@@ -1217,8 +1213,8 @@ bool NemoModel::LoadSafetensorsWeights(const std::string& path,
             const std::size_t qbytes = (std::size_t)w.rows * fused_ldq;
             const std::size_t dbytes =
                 (std::size_t)w.rows * fused_kb * sizeof(std::uint16_t);
-            if (hipMemcpy(lq + (std::size_t)row0 * fused_ldq, w.q8_qs,
-                          qbytes, hipMemcpyDeviceToDevice) != hipSuccess ||
+            if (hipMemcpy(lq + (std::size_t)row0 * fused_ldq, w.q8_qs, qbytes,
+                          hipMemcpyDeviceToDevice) != hipSuccess ||
                 hipMemcpy(ld + (std::size_t)row0 * fused_kb, w.q8_d, dbytes,
                           hipMemcpyDeviceToDevice) != hipSuccess) {
               copied = false;

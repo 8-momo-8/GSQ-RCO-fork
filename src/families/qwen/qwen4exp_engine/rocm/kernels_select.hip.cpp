@@ -166,8 +166,7 @@ __global__ __launch_bounds__(256) void SelectScoreWmmaKernel(
   const bool need_scores = kSample || rows != nullptr || complete > budget;
   if (track_max)
     for (std::uint32_t i = tid; i < 16 * kSelectDim; i += 256)
-      dim_wave[(i / kSelectDim) >> 1][(i / kSelectDim) & 1]
-              [i % kSelectDim] = 0;
+      dim_wave[(i / kSelectDim) >> 1][(i / kSelectDim) & 1][i % kSelectDim] = 0;
   // A fragment: lane sub holds query row sub = (token sub / 4, head sub % 4).
   const std::uint32_t row_tok = tok0 + wave * 4U + sub / 4U;
   const bool row_live = row_tok < n_tokens;
@@ -1520,6 +1519,5 @@ void SelectBlocksTree(const float* q, const __half* live_blocks,
                        ratio, budget, mask_words, max_blocks);
   }
 }
-
 
 }  // namespace gufo::models::qwen4exp::rocm

@@ -126,6 +126,11 @@ struct BackingPoolConfig {
   // a shed can satisfy a borrower without freeing a page of this pool;
   // lending stops evicting once the state pool gained what was asked.
   std::function<std::size_t()> state_pool_free_pages;
+  // Optional: called once, when the first segment beside state pages takes
+  // pinned host pages. These count as the process's anonymous memory, not as
+  // GTT. Runs with this pool's growth lock held; must not call the pool.
+  std::function<void(std::size_t segment_bytes, std::size_t committed_bytes)>
+      host_pages_used;
 };
 
 class CommittedBackingPool {
@@ -162,9 +167,10 @@ public:
   [[nodiscard]] std::size_t BlockCount() const noexcept;
   [[nodiscard]] std::size_t CommittedBytes() const noexcept;
   [[nodiscard]] std::size_t PageCommitAllocations() const noexcept;
-  // Linux long-term pins prevent page migration in addition to GPU
-  // registration. Zero when io_uring or the caller's memlock limit refuses
-  // them; the existing registered-page path remains usable in that case.
+  // Bytes of host-page segments with a Linux long-term pin, which prevents
+  // page migration in addition to GPU registration. State pages are driver
+  // memory and never count. A segment whose pin io_uring or the caller's
+  // memlock limit refuses does not count either, and remains usable.
   [[nodiscard]] std::size_t LongTermPinnedBytes() const noexcept;
   // Ends loading: with state pages, later segments take free host pages
   // only, since a page made by reclaim may compact beside running work.
@@ -174,6 +180,9 @@ public:
   // Pages lent to sessions now, and in all.
   [[nodiscard]] std::size_t LentPages() const noexcept;
   [[nodiscard]] std::size_t LentPagesTotal() const noexcept;
+  // Whether `payload` (a block's data) lies in a state page, which sessions
+  // can borrow once its blocks are free. Pinned segments are never lent.
+  [[nodiscard]] bool OnStatePage(const void* payload) const noexcept;
   // Gives up to about `bytes` of committed backing whose blocks are all free
   // back to the host (whole state pages, then whole pinned segments) and
   // returns the bytes released. Their blocks stay reserved until a later

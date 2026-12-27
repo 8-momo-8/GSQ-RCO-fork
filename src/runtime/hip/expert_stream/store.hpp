@@ -12,10 +12,12 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "src/platform/os/mapped_file.hpp"
+#include "src/runtime/cache/expert_cache.hpp"
 
 namespace gufo::expert_stream {
 
@@ -96,14 +98,26 @@ struct Policy {
    * tokens (decode) evict within their size class; larger ones may take
    * larger classes' slots. */
   uint32_t recent_rows = 16;
-  /* Rows of a default (narrow) prompt pass. Batches of more than
-   * recent_rows and at most narrow_rows tokens feed the narrow prompt
-   * counters of Stats. */
+  /* Rows of a default (narrow) prompt pass. Batches of a quarter of
+   * narrow_rows up to narrow_rows tokens feed the narrow prompt counters of
+   * Stats: shorter ones route to too few experts to tell what a pass reads. */
   uint32_t narrow_rows = 2048;
   /* Batches of at least sweep_tokens adopt a prefill-scale prefetch. */
   uint32_t sweep_tokens = 1024;
   uint32_t demand_stage_rows = 64;    // expert rows the demand stage holds
   uint32_t prefetch_stage_rows = 96;  // rows of the two prefetch halves
+  /* A decode prediction (Store::Predict) reads at most this many uncached
+   * experts, best rank first, with at most decode_prefetch_tasks 512 KiB
+   * reads in flight. Few of them are routed, and the next layer's demand
+   * reads queue behind the rest on the same drives. */
+  uint32_t decode_prefetch_experts = 2;
+  /* 0 sizes the reads in flight by the drives' measured rate (the seed's,
+   * Store::ReadBytesPerSecond): as many as they finish in
+   * decode_prefetch_queue_us, so the queue a demand read waits behind lasts
+   * the same on one drive or several. Until a rate is measured, decode
+   * predictions read nothing. */
+  uint32_t decode_prefetch_tasks = 0;
+  uint32_t decode_prefetch_queue_us = 1500;
   /* A binary routing trace (see Store::Tracing) when nonempty. */
   std::string trace_path;
   /* Prefix of log lines and errors. */
@@ -122,9 +136,10 @@ struct Stats {
   uint64_t total_expert_bytes = 0;
   uint64_t prefetch_bytes = 0;          // staged by background prefetch jobs
   uint64_t prefetch_dropped_bytes = 0;  // prefetched bytes no prepare consumed
-  /* Narrow prompt passes (Policy::narrow_rows): their tokens, the expert
-   * bytes their layers read (on demand or adopted from a prefetch) and the
-   * time they waited for demand reads. */
+  /* Narrow prompt passes (Policy::narrow_rows): how many, their tokens, the
+   * expert bytes their layers read (on demand or adopted from a prefetch) and
+   * the time they waited for demand reads. */
+  uint64_t narrow_passes = 0;
   uint64_t narrow_tokens = 0;
   uint64_t narrow_bytes_read = 0;
   uint64_t narrow_read_wait_ns = 0;
@@ -154,7 +169,11 @@ struct Overlap {
   const void* const* table = nullptr;  // [pieces] device tables
 };
 
-class Store {
+/* Device memory a store holds beside its cache: the rows its reads land in, of
+ * the demand stage and of the prefetch stage. Small tables are left out. */
+uint64_t StageBytes(const Layout& layout, const Policy& policy);
+
+class Store final : public cache::ExpertCache {
 public:
   struct Impl;
 
@@ -162,7 +181,7 @@ public:
    * stream cannot be created. */
   static std::unique_ptr<Store> Create(const Layout& layout,
                                        const Policy& policy);
-  ~Store();
+  ~Store() override;
   Store(const Store&) = delete;
   Store& operator=(const Store&) = delete;
 
@@ -173,6 +192,16 @@ public:
    * NOCOW (`chattr +C`) directory: direct reads of copy-on-write files are
    * not direct. */
   bool AttachTails(const char* path);
+
+  /* The bulk read rate the seed measured across the model's drives, 0
+   * before it. */
+  double ReadBytesPerSecond() const;
+
+  /* Reads in flight a decode prediction may keep (Policy::
+   * decode_prefetch_tasks), 0 when decode predictions read nothing; Predict
+   * refuses them then, so a caller can skip the router pass that makes
+   * them. */
+  uint32_t DecodePrefetchTasks() const;
 
   /* Sizes the cache to the host's grant and fills it: the cache and its
    * prefetch stage take at most grant_bytes. Allocates the stage (bought on
@@ -186,7 +215,7 @@ public:
    * do (see TextRunnerExpertCacheClaim). A nonzero cache_limit_bytes still
    * bounds the cache. False when the stage, the shrink or the reads
    * failed. */
-  bool Fit(uint64_t grant_bytes);
+  bool Fit(uint64_t grant_bytes) override;
 
   /* Gives memory back to the host after Fit: frees whole chunks, newest
    * first, until at least `bytes` went or the cache is empty, and holds the
@@ -196,25 +225,32 @@ public:
    * be lent. Waits for queued predictions and drops any background
    * prefetch; call it only while no Prepare runs (serving does when idle).
    * Returns the bytes freed; the cache is held even when that is 0. */
-  uint64_t Release(uint64_t bytes);
+  uint64_t Release(uint64_t bytes) override;
   /* Lets the cache grow back to its grant after Release; it regrows as
    * misses need it, while more than FloorBytes stay available. Returns the
    * bytes the limit rose by: 0 when Release held nothing back. */
-  uint64_t Restore();
+  uint64_t Restore() override;
   /* Bytes Release freed since Fit or the last Restore. */
-  uint64_t ReleasedBytes() const;
+  uint64_t ReleasedBytes() const override;
+  /* Bytes of experts the cache holds (Stats::cache_bytes). */
+  uint64_t CacheBytes() const override;
   /* Free memory below which the cache stops growing
    * (Policy::live_floor_bytes). */
-  uint64_t FloorBytes() const;
+  uint64_t FloorBytes() const override;
   /* Whether the cache lives in device memory the host does not share: an
    * integrated GPU's dedicated memory where it exceeds the host's available
    * memory (Windows with a BIOS carve-out). Host memory pressure then does
    * not concern it. */
-  bool InDeviceMemory() const;
+  bool InDeviceMemory() const override;
   /* Memory the cache may grow into now, as a grant counts it: the free
    * dedicated memory when InDeviceMemory, else the host memory available
-   * (gufo::ext::HostAvailableBytes). */
-  uint64_t AvailableBytes() const;
+   * (gufo::ext::HostAvailableBytes), on Windows at most what the GPU may
+   * still use of it. `pinned_bytes` is host memory the caller pinned for the
+   * GPU, which counts against that. */
+  uint64_t AvailableBytes(uint64_t pinned_bytes = 0) const override;
+  /* Device memory Fit still allocates beside the cache: the prefetch stage,
+   * 0 once it exists. */
+  uint64_t PendingStageBytes() const;
 
   /* Routes are device [n_tokens][route_width] (0 means top_k): the first
    * top_k of each row are its experts, -1 marking a dropped slot; any more
@@ -254,9 +290,14 @@ public:
 
   /* Records a router prediction whose ids `done` signals in caller-owned
    * pinned memory; a store thread submits the prefetch when the event lands.
-   * False when the record was refused (best effort by design). */
+   * `decode` marks a decode batch's prediction, rows of top_k ids in rank
+   * order: its reads run beside and after the demand reads but never hold
+   * them back, and the layer's Prepare keeps what it routes, landed or not,
+   * and cancels the rest (Policy::decode_prefetch_experts), and only when
+   * DecodePrefetchTasks() is nonzero. False when the record was refused
+   * (best effort by design). */
   bool Predict(uint32_t layer, hipEvent_t done, const int32_t* ids,
-               uint32_t count, bool wide);
+               uint32_t count, bool wide, bool decode = false);
 
   /* Reopens the prediction window at `layer`, the next Prepare's target, when
    * an evaluation starts somewhere other than after the last prepared layer.
@@ -288,5 +329,11 @@ private:
   explicit Store(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };
+
+/* Free bytes of a GPU heap smaller than host memory (mem::HeapCoversHost: on
+ * Linux a low GTT limit), less what sessions were promised. The cache is
+ * managed memory outside such a heap, which holds everything else. nullopt
+ * where the heap covers the host's memory or is not made of it. */
+std::optional<uint64_t> SmallHeapFreeBytes();
 
 }  // namespace gufo::expert_stream

@@ -1,18 +1,10 @@
-//! What the C++ differential test (tests/serving/api/speech_request_test.cpp) reaches
-//! poorly: number and size edges, the voice fallback, callback order and the C
-//! ABI's caller and callback failures.
-#![allow(unsafe_code)]
+//! What tests/serving/api/speech_request_test.cpp reaches poorly: number and
+//! size edges, the voice fallback and the order of the host's calls.
 
 use super::*;
 
-fn texts(names: &[&'static str]) -> &'static [GufoSpeechText] {
-    let texts: Vec<_> = names.iter().map(|name| GufoSpeechText::new(name.as_bytes())).collect();
-    texts.leak()
-}
-
-fn voices(names: &[&'static str]) -> Voices<'static> {
-    // SAFETY: every entry borrows a static string.
-    unsafe { Voices::new(texts(names)) }.unwrap()
+fn voices(names: &[&str]) -> &'static [Vec<u8>] {
+    names.iter().map(|name| name.as_bytes().to_vec()).collect::<Vec<_>>().leak()
 }
 
 /// CustomVoice: a required voice out of two, no reference audio.
@@ -23,8 +15,8 @@ fn custom() -> Conditioning<'static> {
         unconditioned: true,
         require_voice: true,
         reference_presets: false,
-        reference_audio: UNSUPPORTED,
-        instructions: 1,
+        reference_audio: Mode::Unsupported,
+        instructions: Mode::Optional,
     }
 }
 
@@ -36,13 +28,13 @@ fn base() -> Conditioning<'static> {
         unconditioned: false,
         require_voice: false,
         reference_presets: true,
-        reference_audio: REQUIRED,
-        instructions: 1,
+        reference_audio: Mode::Required,
+        instructions: Mode::Optional,
     }
 }
 
-fn defaults() -> GufoSpeechOptions {
-    GufoSpeechOptions {
+fn defaults() -> Options {
+    Options {
         seed: 42,
         max_new_tokens: 3000,
         top_k: 50,
@@ -52,7 +44,7 @@ fn defaults() -> GufoSpeechOptions {
         predictor_temperature: 0.9,
         predictor_top_p: 1.0,
         repetition_penalty: 1.05,
-        ..GufoSpeechOptions::default()
+        ..Options::default()
     }
 }
 
@@ -62,41 +54,30 @@ struct Log {
     events: Vec<String>,
 }
 
-impl Host<'static> for Log {
-    fn serves_model(&mut self, name: &str) -> Outcome<'static, bool> {
+impl Host for Log {
+    fn serves_model(&mut self, name: &str) -> Outcome<bool> {
         self.events.push("model".into());
         Ok(name == "m")
     }
-    fn preset(&mut self, voice: &[u8]) -> Outcome<'static, bool> {
+    fn preset(&mut self, voice: &[u8]) -> Outcome<bool> {
         self.events.push("preset".into());
         Ok(matches!(voice, b"it" | b"emb"))
     }
-    fn reference_audio(&mut self, base64: &str) -> Outcome<'static, Result<(), &'static [u8]>> {
+    fn reference_audio(&mut self, base64: &str) -> Outcome<Result<(), Vec<u8>>> {
         self.events.push("audio".into());
-        Ok(if base64 == "bad" { Err(b"not a WAV") } else { Ok(()) })
+        Ok(if base64 == "bad" { Err(b"not a WAV".to_vec()) } else { Ok(()) })
     }
-    fn accept(&mut self, strings: &GufoSpeechStrings) -> Outcome<'static, ()> {
-        // SAFETY: the decoder lends valid ranges during the call.
-        let text =
-            |t| String::from_utf8_lossy(unsafe { GufoSpeechText::get(t) }.unwrap()).into_owned();
-        let event = [
-            strings.text,
-            strings.speaker,
-            strings.language,
-            strings.instruct,
-            strings.reference_text,
-        ]
-        .map(text)
-        .join("|");
+    fn accept(&mut self, strings: &Strings<'_>) -> Outcome<()> {
+        let Strings { text, speaker, language, instruct, reference_text } = *strings;
+        let event = [text, speaker, language, instruct, reference_text]
+            .map(|text| String::from_utf8_lossy(text).into_owned())
+            .join("|");
         self.events.push(event);
         Ok(())
     }
 }
 
-fn run(
-    body: &str,
-    conditioning: &Conditioning<'_>,
-) -> (Outcome<'static, GufoSpeechOptions>, Vec<String>) {
+fn run(body: &str, conditioning: &Conditioning<'_>) -> (Outcome<Options>, Vec<String>) {
     let mut log = Log::default();
     let result = decode(body.as_bytes(), conditioning, defaults(), &mut log);
     (result, log.events)
@@ -115,7 +96,7 @@ fn member(member: &str) -> String {
     format!(r#"{{"model":"m","input":"hi","voice":"ryan",{member}}}"#)
 }
 
-fn options(member_text: &str) -> Result<GufoSpeechOptions, &'static str> {
+fn options(member_text: &str) -> Result<Options, &'static str> {
     run(&member(member_text), &custom()).0.map_err(|failure| match failure {
         Failure::Rejected(rejection) => rejection.code,
         _ => "failed",
@@ -152,14 +133,14 @@ fn unsigned_numbers_are_bounded_integers() {
     assert_eq!(field("top_k", "4294967295").unwrap().top_k, u32::MAX as usize);
     assert_eq!(field("subtalker_top_k", "4294967296"), Err("invalid_sampling"));
     let greedy = field("greedy", "true").unwrap();
-    assert_eq!((greedy.sample, greedy.predictor_sample), (0, 0));
+    assert_eq!((greedy.sample, greedy.predictor_sample), (false, false));
     let greedy = options(r#""greedy":true,"subtalker_dosample":true"#).unwrap();
-    assert_eq!((greedy.sample, greedy.predictor_sample), (0, 1));
+    assert_eq!((greedy.sample, greedy.predictor_sample), (false, true));
 }
 
 #[test]
 fn the_fallback_voice_is_a_listed_default_or_the_first() {
-    let open = |default_voice: &'static [u8], names: &[&'static str]| Conditioning {
+    let open = |default_voice: &'static [u8], names: &[&str]| Conditioning {
         voices: voices(names),
         default_voice,
         require_voice: false,
@@ -223,194 +204,4 @@ fn callbacks_follow_the_check_order() {
     let (result, events) = run(&voice("it", r#","speed":2"#), &base());
     assert!(matches!(result, Err(Failure::Rejected(_))));
     assert_eq!(events, ["model", "preset"]);
-}
-
-// The C ABI, with callbacks that count calls and fail on request.
-
-#[derive(Default)]
-struct Calls {
-    fail: &'static str,
-    /// Lend a null range with a nonzero length.
-    null_out: bool,
-    calls: Vec<&'static str>,
-    rejected: Option<(i32, String, String)>,
-}
-
-fn calls(context: *mut c_void) -> &'static mut Calls {
-    // SAFETY: every test passes a live `Calls` as the context.
-    unsafe { &mut *context.cast::<Calls>() }
-}
-
-fn called(context: *mut c_void, name: &'static str, result: c_int) -> c_int {
-    let calls = calls(context);
-    calls.calls.push(name);
-    if calls.fail == name { -1 } else { result }
-}
-
-unsafe extern "C" fn serves(context: *mut c_void, _: *const u8, _: usize) -> c_int {
-    called(context, "serves_model", 1)
-}
-
-unsafe extern "C" fn preset(context: *mut c_void, _: Bytes, _: usize) -> c_int {
-    called(context, "preset", 0)
-}
-
-unsafe extern "C" fn audio(
-    context: *mut c_void,
-    _: Bytes,
-    _: usize,
-    error: *mut Bytes,
-    len: *mut usize,
-) -> c_int {
-    let null_out = calls(context).null_out;
-    // SAFETY: the decoder passes writable outputs.
-    unsafe {
-        *error = if null_out { std::ptr::null() } else { b"x".as_ptr() };
-        *len = 1;
-    }
-    called(context, "reference_audio", c_int::from(null_out))
-}
-
-unsafe extern "C" fn accept(context: *mut c_void, _: *const GufoSpeechStrings) -> c_int {
-    called(context, "accept", 0)
-}
-
-unsafe extern "C" fn reject_call(
-    context: *mut c_void,
-    status: i32,
-    code: *const u8,
-    code_len: usize,
-    message: *const u8,
-    message_len: usize,
-) {
-    // SAFETY: the decoder passes readable byte ranges.
-    let text = |data, len| unsafe {
-        String::from_utf8(gufo_ffi::input(data, len).unwrap().to_vec()).unwrap()
-    };
-    calls(context).rejected = Some((status, text(code, code_len), text(message, message_len)));
-}
-
-const HOST: GufoSpeechHost = GufoSpeechHost {
-    serves_model: Some(serves),
-    preset: Some(preset),
-    reference_audio: Some(audio),
-    accept: Some(accept),
-    reject: Some(reject_call),
-};
-
-const BODY: &str =
-    r#"{"model":"m","input":"hi","reference_audio":"QQ==","reference_text":"t","seed":7}"#;
-
-fn raw(voices: &[GufoSpeechText]) -> GufoSpeechConditioning {
-    GufoSpeechConditioning {
-        voices: voices.as_ptr(),
-        voice_count: voices.len(),
-        default_voice: GufoSpeechText::new(b"voice-clone"),
-        unconditioned: 0,
-        require_voice: 0,
-        reference_presets: 1,
-        reference_audio: REQUIRED,
-        instructions: 1,
-    }
-}
-
-fn abi(
-    body: &str,
-    conditioning: &GufoSpeechConditioning,
-    host: &GufoSpeechHost,
-    calls: &mut Calls,
-) -> (GufoSpeechDecode, GufoSpeechOptions) {
-    let mut options = defaults();
-    // SAFETY: every pointer is valid for the call.
-    let status = unsafe {
-        gufo_speech_decode(
-            body.as_ptr(),
-            body.len(),
-            conditioning,
-            &mut options,
-            host,
-            (calls as *mut Calls).cast(),
-        )
-    };
-    (status, options)
-}
-
-#[test]
-fn abi_accepts_and_writes_options() {
-    let mut calls = Calls::default();
-    let (status, options) = abi(BODY, &raw(texts(&["voice-clone"])), &HOST, &mut calls);
-    assert_eq!(status, GufoSpeechDecode::Accepted);
-    assert_eq!(calls.calls, ["serves_model", "preset", "reference_audio", "accept"]);
-    assert_eq!((options.seed, options.sample), (7, 1));
-    let mut calls = Calls::default();
-    let (status, options) =
-        abi(&BODY.replace("hi", ""), &raw(texts(&["voice-clone"])), &HOST, &mut calls);
-    assert_eq!(status, GufoSpeechDecode::Rejected);
-    assert_eq!(
-        calls.rejected,
-        Some((400, "missing_input".into(), "'input' must not be empty".into()))
-    );
-    assert_eq!(options, defaults());
-}
-
-#[test]
-fn abi_callback_failures_stop_at_once() {
-    let voices = texts(&["voice-clone"]);
-    for (fail, made) in [("serves_model", 1), ("preset", 2), ("reference_audio", 3), ("accept", 4)]
-    {
-        let mut calls = Calls { fail, ..Calls::default() };
-        let (status, options) = abi(BODY, &raw(voices), &HOST, &mut calls);
-        assert_eq!(status, GufoSpeechDecode::Stopped, "{fail}");
-        assert_eq!(calls.calls.len(), made, "{fail}");
-        assert!(calls.rejected.is_none());
-        assert_eq!(options, defaults());
-    }
-}
-
-#[test]
-fn abi_caller_errors_are_internal() {
-    let voices = texts(&["voice-clone"]);
-    let internal = |body: *const u8,
-                    len,
-                    conditioning: *const GufoSpeechConditioning,
-                    options: *mut GufoSpeechOptions,
-                    host: *const GufoSpeechHost| {
-        let mut calls = Calls::default();
-        // SAFETY: each call passes null only where the decoder must refuse it.
-        let status = unsafe {
-            gufo_speech_decode(body, len, conditioning, options, host, (&raw mut calls).cast())
-        };
-        assert_eq!(status, GufoSpeechDecode::Internal);
-    };
-    let body = BODY.as_bytes();
-    let mut options = defaults();
-    let good = raw(voices);
-    internal(std::ptr::null(), 1, &good, &mut options, &HOST);
-    internal(body.as_ptr(), body.len(), std::ptr::null(), &mut options, &HOST);
-    internal(body.as_ptr(), body.len(), &good, std::ptr::null_mut(), &HOST);
-    internal(body.as_ptr(), body.len(), &good, &mut options, std::ptr::null());
-    let mut missing = HOST;
-    missing.accept = None;
-    internal(body.as_ptr(), body.len(), &good, &mut options, &missing);
-    let no_voices = GufoSpeechConditioning { voices: std::ptr::null(), ..raw(voices) };
-    internal(body.as_ptr(), body.len(), &no_voices, &mut options, &HOST);
-    let null_entry = [GufoSpeechText { data: std::ptr::null(), len: 1 }];
-    internal(body.as_ptr(), body.len(), &raw(&null_entry), &mut options, &HOST);
-    let null_default = GufoSpeechConditioning {
-        default_voice: GufoSpeechText { data: std::ptr::null(), len: 1 },
-        ..raw(voices)
-    };
-    internal(body.as_ptr(), body.len(), &null_default, &mut options, &HOST);
-    for (reference_audio, instructions) in [(3, 1), (2, 3)] {
-        let mode = GufoSpeechConditioning { reference_audio, instructions, ..raw(voices) };
-        internal(body.as_ptr(), body.len(), &mode, &mut options, &HOST);
-    }
-    assert_eq!(options, defaults());
-    // A null error message with a nonzero length.
-    let mut calls = Calls { null_out: true, ..Calls::default() };
-    let (status, _) = abi(BODY, &raw(voices), &HOST, &mut calls);
-    assert_eq!(
-        (status, calls.calls.as_slice()),
-        (GufoSpeechDecode::Internal, &["serves_model", "preset", "reference_audio"][..])
-    );
 }

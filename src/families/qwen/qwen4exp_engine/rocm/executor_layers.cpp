@@ -903,14 +903,12 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     EnsureRes32(n_tokens);
     const float* fused_w = deferred ? fused_inject : nullptr;
     if (wide_mixer_ && MatrixRows(n_tokens) &&
-        HcCombineMoeF32(res, s_.down_e, s_.weights, s_.shexp_out,
-                        s_.router + c.num_experts, c.num_experts + 1,
-                        c.num_experts_used, s_.inject, inject_parts_, gamma,
-                        s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size,
-                        c.hc_count, c.rms_eps, stream_,
-                        deferred ? s_.block_out : nullptr,
-                        deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w,
-                        steer)) {
+        HcCombineMoeF32(
+            res, s_.down_e, s_.weights, s_.shexp_out, s_.router + c.num_experts,
+            c.num_experts + 1, c.num_experts_used, s_.inject, inject_parts_,
+            gamma, s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
+            c.rms_eps, stream_, deferred ? s_.block_out : nullptr,
+            deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w, steer)) {
       inject_fused_ = fused_w;
       res16_live_ = false;
       return;
@@ -918,8 +916,8 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     // Geometry the fused kernel does not cover: settle the deferred update
     // before materializing the epilogue, then run the separate combine.
     if (deferred) {
-      HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens,
-                      c.hidden_size, stream_);
+      HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens, c.hidden_size,
+                      stream_);
       deferred = false;
     }
     MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
@@ -1778,9 +1776,8 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
           heads.ssm_dim == 128 && w.rows == channels + heads.SsmValueDim() &&
           w.cols == GdnZTail::kCols && w.type == GgmlType::kQ8_0 &&
           w.native == nullptr && !w.format_state && !HasMixerInputLora(l) &&
-          !ab.format_state &&
-          ab.type == GgmlType::kF16 && ab.rows == 2 * heads.ssm_v &&
-          ab.cols == w.cols &&
+          !ab.format_state && ab.type == GgmlType::kF16 &&
+          ab.rows == 2 * heads.ssm_v && ab.cols == w.cols &&
           (reinterpret_cast<std::uintptr_t>(ab.data) |
            reinterpret_cast<std::uintptr_t>(x)) %
                   16 ==
@@ -3228,8 +3225,7 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
          (down != GgmlType::kQ6_K || l.ffn_gate_exps.rows % 256 == 0);
 }
 
-bool Executor::FusedMoeF32(const DeviceLayer& l,
-                           std::uint32_t n_tokens) const {
+bool Executor::FusedMoeF32(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const Config& c = config();
   // MoeExpertsHalf materializes F16 rows through the F16 epilogue path.
   const bool f16_experts = l.ffn_gate_exps.type == GgmlType::kF16 &&
@@ -3390,17 +3386,17 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
         : l.ffn_gate_exps.type == GgmlType::kQ8_0 ? WeightType::kQ8_0
         : l.ffn_gate_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
                                                   : WeightType::kQ4_K;
-    const bool iq_prefill_pair =
-        prefill_phase && routed_wide_tiles_ != 0 &&
-        IqPairRows(l.ffn_gate_exps.type) &&
-        WordAligned(l.ffn_gate_exps.data) && WordAligned(l.ffn_up_exps.data);
+    const bool iq_prefill_pair = prefill_phase && routed_wide_tiles_ != 0 &&
+                                 IqPairRows(l.ffn_gate_exps.type) &&
+                                 WordAligned(l.ffn_gate_exps.data) &&
+                                 WordAligned(l.ffn_up_exps.data);
     const bool gated_ok =
         iq_prefill_pair
-            ? RoutedIqGatedGemm(
-                  l.ffn_gate_exps.data, l.ffn_up_exps.data,
-                  IqWeightType(l.ffn_gate_exps.type), x_half, s_.routed_tiles,
-                  routed_wide_tiles_, s_.routed_bounds, s_.rows_token,
-                  s_.rows_slot, up_half, c.expert_ff, c.hidden_size, stream_)
+            ? RoutedIqGatedGemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                                IqWeightType(l.ffn_gate_exps.type), x_half,
+                                s_.routed_tiles, routed_wide_tiles_,
+                                s_.routed_bounds, s_.rows_token, s_.rows_slot,
+                                up_half, c.expert_ff, c.hidden_size, stream_)
         : RoutedIqType(l.ffn_gate_exps.type)
             ? RoutedIqF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
                               static_cast<int>(l.ffn_gate_exps.type), x_half,
@@ -3442,10 +3438,10 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const bool q6k_down = !wide_down && down_type == WeightType::kQ6_K;
     // The down projection's rows are F16 too: the epilogue reads half the
     // bytes of the largest routed intermediate.
-    const bool iq_prefill_down =
-        prefill_phase && routed_wide_tiles_ != 0 &&
-        IqDownRows(l.ffn_down_exps.type) &&
-        WordAligned(l.ffn_down_exps.data) && expert_ff % 256 == 0;
+    const bool iq_prefill_down = prefill_phase && routed_wide_tiles_ != 0 &&
+                                 IqDownRows(l.ffn_down_exps.type) &&
+                                 WordAligned(l.ffn_down_exps.data) &&
+                                 expert_ff % 256 == 0;
     const bool down_ok =
         iq_prefill_down
             ? RoutedIqGemm(l.ffn_down_exps.data,

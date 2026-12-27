@@ -3,10 +3,12 @@
 Strix Halo (gfx1151), Unsloth UD-Q4_K_XL target with its MTP Q8_0 sidecar, greedy, seed 1.
 Gorgon Halo (`gfx1151`, Radeon 8065S) results are in [their own section](#gorgon-halo-gfx1151-radeon-8065s).
 Reference: llama.cpp `630552ef9` (ROCm), the first pin with NemoChonk support.
-Strix Halo tables: Ryzen AI Max+ 395, Radeon 8060S, Gufo at `c9d91a33`
-(December 20, 2026), one warmed sample per point; depth 0 and llama.cpp were
-not run, so those cells read `TODO`.
-Positive gain favors Gufo. **TODO** means unmeasured.
+Strix Halo tables: Ryzen AI Max+ 395, Radeon 8060S, Gufo at `722812fb`
+(December 24, 2026), one warmed sample per point. The llama.cpp
+autoregressive cells were measured on the same machine with the same workload
+on December 19, 2026, without a record of its power profile. Its loading,
+memory and depths beyond 131,072 tokens were not measured and read `TODO`.
+Positive gain favors Gufo. **TODO** means unmeasured, **N/A** not comparable.
 Quality and measurement details belong in `QUALITY.md`.
 
 ## Single user, autoregressive
@@ -16,17 +18,17 @@ pp2048 / tg128; depth is the cached prefix in tokens.
 <!-- bench:single-ar -->
 | NemoChonk-Nano-95B-A7B UD-Q4_K_XL AR<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain | Gufo tg (tok/s) | llama.cpp tg (tok/s) | Gain |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | TODO | TODO | TODO | TODO | TODO | TODO |
-| 4,096 | 2244.95 | TODO | TODO | 38.37 | TODO | TODO |
-| 8,192 | 2223.55 | TODO | TODO | 38.28 | TODO | TODO |
-| 12,288 | 2216.11 | TODO | TODO | 38.21 | TODO | TODO |
-| 16,384 | 2206.54 | TODO | TODO | 38.11 | TODO | TODO |
-| 32,768 | 2142.41 | TODO | TODO | 37.86 | TODO | TODO |
-| 65,536 | 2068.09 | TODO | TODO | 36.94 | TODO | TODO |
-| 131,072 | 1927.73 | TODO | TODO | 36.09 | TODO | TODO |
-| 262,144 | 1777.74 | TODO | TODO | 34.41 | TODO | TODO |
-| 524,288 | 1565.11 | TODO | TODO | 31.61 | TODO | TODO |
-| 1,000,000 | 1302.32 | TODO | TODO | 27.78 | TODO | TODO |
+| 0 | 2678.53 | 322.42 | +730.8% | 52.39 | 28.45 | +84.1% |
+| 4,096 | 2581.12 | 315.88 | +717.1% | 51.97 | 28.10 | +84.9% |
+| 8,192 | 2566.47 | 311.46 | +724.0% | 51.83 | 27.83 | +86.2% |
+| 12,288 | 2563.72 | 307.29 | +734.3% | 51.68 | 27.67 | +86.8% |
+| 16,384 | 2529.81 | 301.80 | +738.2% | 51.49 | 27.47 | +87.4% |
+| 32,768 | 2449.82 | 277.71 | +782.2% | 50.93 | 26.83 | +89.8% |
+| 65,536 | 2379.05 | 238.97 | +895.5% | 49.15 | 25.77 | +90.7% |
+| 131,072 | 2226.71 | 190.58 | +1068.4% | 47.68 | 24.01 | +98.6% |
+| 262,144 | 2034.53 | TODO | TODO | 44.80 | TODO | TODO |
+| 524,288 | 1774.28 | TODO | TODO | 40.21 | TODO | TODO |
+| 1,000,000 | 1439.00 | TODO | TODO | 34.22 | TODO | TODO |
 <!-- /bench -->
 
 ![Single user, autoregressive](artifacts/charts/single-ar.svg)
@@ -35,21 +37,24 @@ pp2048 / tg128; depth is the cached prefix in tokens.
 
 One table per quantization: shared pp, separate mixed/repetitive tg and gains.
 pp is the highest measured rate per engine and depth across both text types.
+llama.cpp reads `N/A`: on the mixed text, its greedy MTP output differs from
+its own autoregressive output at 7 of the 8 depths up to 131,072 tokens, so
+its MTP speed is not compared.
 
 <!-- bench:single-drafter -->
 | NemoChonk-Nano-95B-A7B UD-Q4_K_XL MTP<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain pp | Gufo tg mixed (tok/s) | llama.cpp tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | llama.cpp tg repetitive (tok/s) | Gain repetitive |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
-| 4,096 | 2217.70 | TODO | TODO | 61.44 | TODO | TODO | 66.19 | TODO | TODO |
-| 8,192 | 2203.62 | TODO | TODO | 60.77 | TODO | TODO | 65.61 | TODO | TODO |
-| 12,288 | 2184.20 | TODO | TODO | 62.58 | TODO | TODO | 64.36 | TODO | TODO |
-| 16,384 | 2160.54 | TODO | TODO | 63.99 | TODO | TODO | 65.44 | TODO | TODO |
-| 32,768 | 2081.23 | TODO | TODO | 62.00 | TODO | TODO | 66.29 | TODO | TODO |
-| 65,536 | 2001.20 | TODO | TODO | 62.88 | TODO | TODO | 61.08 | TODO | TODO |
-| 131,072 | 1896.55 | TODO | TODO | 59.27 | TODO | TODO | 62.83 | TODO | TODO |
-| 262,144 | 1761.22 | TODO | TODO | 61.84 | TODO | TODO | 59.11 | TODO | TODO |
-| 524,288 | 1546.00 | TODO | TODO | 54.14 | TODO | TODO | 47.60 | TODO | TODO |
-| 1,000,000 | 1303.86 | TODO | TODO | 51.96 | TODO | TODO | 51.91 | TODO | TODO |
+| 0 | 2623.63 | N/A | N/A | 85.13 | N/A | N/A | 79.15 | N/A | N/A |
+| 4,096 | 2543.74 | N/A | N/A | 78.01 | N/A | N/A | 83.79 | N/A | N/A |
+| 8,192 | 2530.50 | N/A | N/A | 76.18 | N/A | N/A | 77.39 | N/A | N/A |
+| 12,288 | 2513.27 | N/A | N/A | 77.84 | N/A | N/A | 79.24 | N/A | N/A |
+| 16,384 | 2486.54 | N/A | N/A | 81.22 | N/A | N/A | 80.49 | N/A | N/A |
+| 32,768 | 2406.97 | N/A | N/A | 75.78 | N/A | N/A | 78.65 | N/A | N/A |
+| 65,536 | 2336.82 | N/A | N/A | 76.88 | N/A | N/A | 76.19 | N/A | N/A |
+| 131,072 | 2194.55 | N/A | N/A | 72.91 | N/A | N/A | 73.89 | N/A | N/A |
+| 262,144 | 1979.40 | N/A | N/A | 73.49 | N/A | N/A | 67.10 | N/A | N/A |
+| 524,288 | 1720.16 | N/A | N/A | 66.34 | N/A | N/A | 58.73 | N/A | N/A |
+| 1,000,000 | 1442.82 | N/A | N/A | 60.84 | N/A | N/A | 60.25 | N/A | N/A |
 <!-- /bench -->
 
 ![Single user, MTP](artifacts/charts/single-drafter.svg)
@@ -62,11 +67,11 @@ Prefill every session before timed decoding; sum individual request decode rates
 <!-- bench:multi-ar -->
 | NemoChonk-Nano-95B-A7B UD-Q4_K_XL AR<br>Users | Gufo AR (tok/s) | llama.cpp AR (tok/s) | Gain |
 | ---: | ---: | ---: | ---: |
-| 1 | 38.60 | TODO | TODO |
-| 2 | 72.59 | TODO | TODO |
-| 4 | 123.91 | TODO | TODO |
-| 6 | 157.64 | TODO | TODO |
-| 8 | 188.37 | TODO | TODO |
+| 1 | 52.47 | 28.45 | +84.4% |
+| 2 | 95.90 | 48.96 | +95.9% |
+| 4 | 169.48 | 78.96 | +114.6% |
+| 6 | 207.73 | 100.86 | +106.0% |
+| 8 | 255.95 | 111.00 | +130.6% |
 <!-- /bench -->
 
 ![Multiple users, autoregressive](artifacts/charts/multi-ar.svg)
@@ -75,16 +80,17 @@ Prefill every session before timed decoding; sum individual request decode rates
 
 Same pp2048 mixed/repetitive prompts as single-user d0, tg128. C1 directly
 cross-checks that row. Prefill every session before timed decoding.
-One table and figure per quantization.
+One table and figure per quantization. llama.cpp reads `N/A` for the reason
+given for one user.
 
 <!-- bench:multi-drafter -->
 | NemoChonk-Nano-95B-A7B UD-Q4_K_XL MTP<br>Users | Gufo mixed (tok/s) | llama.cpp mixed (tok/s) | Gain | Gufo repetitive (tok/s) | llama.cpp repetitive (tok/s) | Gain |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 71.33 | TODO | TODO | 66.51 | TODO | TODO |
-| 2 | 115.05 | TODO | TODO | 104.70 | TODO | TODO |
-| 4 | 125.78 | TODO | TODO | 125.50 | TODO | TODO |
-| 6 | 157.17 | TODO | TODO | 156.25 | TODO | TODO |
-| 8 | 183.72 | TODO | TODO | 182.78 | TODO | TODO |
+| 1 | 92.38 | N/A | N/A | 78.56 | N/A | N/A |
+| 2 | 155.51 | N/A | N/A | 137.76 | N/A | N/A |
+| 4 | 236.64 | N/A | N/A | 210.36 | N/A | N/A |
+| 6 | 260.36 | N/A | N/A | 226.63 | N/A | N/A |
+| 8 | 301.78 | N/A | N/A | 260.95 | N/A | N/A |
 <!-- /bench -->
 
 ![Multiple users, MTP](artifacts/charts/multi-drafter.svg)
@@ -96,7 +102,7 @@ C1, capacity 262144 tokens, MTP. Cold model files to HTTP readiness.
 <!-- bench:loading -->
 | NemoChonk-Nano-95B-A7B UD-Q4_K_XL<br>Target | Gufo ready (s) | llama.cpp ready (s) | Gain |
 | --- | ---: | ---: | ---: |
-| Q4 | 16.30 | TODO | TODO |
+| Q4 | 12.35 | TODO | TODO |
 <!-- /bench -->
 
 ![Loading time](artifacts/charts/loading.svg)
@@ -108,26 +114,99 @@ AR, context capacity 133121 tokens on both servers.
 <!-- bench:memory -->
 | NemoChonk-Nano-95B-A7B UD-Q4_K_XL AR<br>Workload | Gufo GiB | llama.cpp GiB | Gain |
 | --- | ---: | ---: | ---: |
-| pp2048 + tg128 | 60.63 | TODO | TODO |
-| 16K prefix, pp4096 + tg128 | 70.49 | TODO | TODO |
+| pp2048 + tg128 | 59.66 | TODO | TODO |
+| 16K prefix, pp4096 + tg128 | 69.53 | TODO | TODO |
 <!-- /bench -->
 
 ![Memory occupation](artifacts/charts/memory.svg)
 
+## Images
+
+As of December 26, 2026, Strix Halo, the BF16 projector. "Before" is Gufo
+`12fc67413`. Encoding times are means of two runs of three with both versions
+in turn; decoding and resizing ran in turn without GPU work, medians of 15:
+
+| Image | Tokens | Decode and resize before | Now | Encode before | Now | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 × 5 | 2 | 0 ms | 0 ms | 20 ms | 17 ms | 1.2x |
+| 224 × 224 | 72 | 1 ms | 1 ms | 55 ms | 22 ms | 2.5x |
+| 448 × 336 | 204 | 4 ms | 2 ms | 122 ms | 65 ms | 1.9x |
+| 640 × 480 | 432 | 8 ms | 3 ms | 249 ms | 137 ms | 1.8x |
+| 1,024 × 683 | 950 | 20 ms | 6 ms | 606 ms | 356 ms | 1.7x |
+| 1,024 × 1,024 | 1,406 | 32 ms | 10 ms | 965 ms | 577 ms | 1.7x |
+| 1,920 × 1,080 | 1,736 | 62 ms | 18 ms | 1,288 ms | 788 ms | 1.6x |
+| 4,032 × 3,024 | 2,352 | 330 ms | 112 ms | 1,899 ms | 1,193 ms | 1.6x |
+| 1,540 × 1,540 | 3,080 | 68 ms | 21 ms | 2,716 ms | 1,782 ms | 1.5x |
+
+The encoder runs at the chip's power limit: within a second the package falls
+from 158 to 140 W and the clock with it. In a loop that encodes without a
+break for minutes, it gets up to 6% slower; the encoder before did not.
+
+Time to the first token over HTTP, default settings with MTP, one request at a
+time, means of two servers each:
+
+| Request | Prompt tokens | Before | Now |
+| --- | ---: | ---: | ---: |
+| 400 × 600 | 376 | 0.49 s | 0.39 s |
+| 1,920 × 1,080 | 1,758 | 2.03 s | 1.49 s |
+| 3,200 × 2,400 | 2,374 | 2.86 s | 2.07 s |
+| 4,032 × 3,024 | 2,374 | 2.89 s | 2.09 s |
+| 4 images | 5,967 | 4.25 s | 3.22 s |
+| 8 images | 14,759 | 5.12 s | 4.34 s |
+| Text only | 29 | 0.13 s | 0.13 s |
+
+With two sessions, the longest pause of a text reply while another request's
+image is encoded:
+
+| Image | Before | Now |
+| --- | ---: | ---: |
+| 1,920 × 1,080 | 1.51 s | 0.29 s |
+| 1,900 × 1,200 | 1.73 s | 0.22 s |
+| 1,540 × 1,540 | 2.88 s | 0.19 s |
+
+One encode of the largest image allocates 328 instead of 735 MB beside the
+weights and the output. Over the requests above, the server's peak falls from
+70.6 to 70.1 GiB.
+
 ## Streamed experts
 
-As of December 20, 2026, Gufo streaming experts on `b65e95db`, Strix Halo, UD-Q4_K_XL with
-the MTP sidecar, one session. Chat rows are greedy 300-token answers over
-HTTP to a 37-token prompt, one sample each, in order from a cold cache.
-Prompt rows are the oracle's 3,200 teacher-forced tokens in 4,096-row passes.
-With 38 GB available, as on a 64 GB system, serving granted a 22.8 GiB cache.
+As of December 26, 2026, UD-Q4_K_XL with the MTP sidecar on the Gorgon Halo host
+below, from a DRAM-less NVMe drive that reads about 2 GB/s at random. Greedy,
+low reasoning effort, one session, over HTTP, against `ab0b71cf6`. Both builds
+give the same text. Runs alternated, with rests: the drive halves its rate for
+minutes after sustained reads, and runs caught by that are left out.
 
-| Workload | Expert cache | tok/s |
-| --- | ---: | ---: |
-| Chat decode with MTP, requests 1, 2 and 3 | 22.8 GiB | 22.0, 28.2, 31.9 |
-| Chat decode with MTP, request 2 | 14.9 GiB | 17.0 |
-| Prompt, warm cache | 18.6 GiB | 562 |
-| Prompt, all experts resident | none | 2,176 |
+On a 64 GB system the size of the cache follows from `--context`: the memory a
+session's context may take is kept free, 11.3 GiB for the default 1M tokens. These
+rows ran with 57 to 59 GiB of the host's memory available before loading, of
+44.7 GiB of experts. Chat is three requests of 200 tokens on a new server.
+
+| Context | Expert cache | Workload | `ab0b71cf6` (tok/s) | Now (tok/s) |
+| ---: | ---: | --- | ---: | ---: |
+| 1M | 34.1 GiB | Chat decode | 30.0 | 40.3 |
+| 1M | 34.1 GiB | Prompt, 4,674 tokens | 584 | 669 |
+| 1M | 34.1 GiB | Prompt, 8,359 tokens | 755 | 880 |
+| 128K | 42 GiB | Chat decode | 33.0 | 62.3 |
+| 128K | 42 GiB | Prompt, 4,674 tokens | 1,153 | 1,873 |
+| 128K | 42 GiB | Prompt, 8,359 tokens | 1,439 | 1,977 |
+| 128K | 43.9 GiB | Chat decode | 58.3 | 68.2 |
+| 128K | 43.9 GiB | Prompt, 4,674 tokens | 2,009 | 2,284 |
+| 128K | 43.9 GiB | Prompt, 8,359 tokens | 2,159 | 2,333 |
+
+With less memory:
+
+| Workload | Expert cache | `ab0b71cf6` (tok/s) | Now (tok/s) |
+| --- | ---: | ---: | ---: |
+| Chat decode, 4 requests of 256 tokens, 2 rounds | 22.8 GiB | 19.0, 19.0 | 23.2, 23.2 |
+| Chat decode, first 160 tokens, requests 1 and 2 | 7.5 GiB | 5.3, 5.4 | 6.0, 5.9 |
+| Prompt, 4,687 tokens | 22.8 GiB | 268 | 415 |
+| Prompt, 8,372 tokens | 22.8 GiB | 328 | 591 |
+| Prompt, 8,372 tokens, cache lends 3.3 GiB | 18 GiB | 269, 271 | 512, 509, 516 |
+| Decode after it, 400 tokens | 18 GiB | 15.5, 15.5 | 18.2, 18.1, 18.0 |
+
+The 18 GiB rows ran with all but 43 GiB of the host's memory held by another
+process. With two sessions and a 22.8 GiB cache, an 8,372-token prompt that
+arrives while a chat decodes answers after 22.1 s instead of 44.8 s.
 
 ## Gorgon Halo (`gfx1151`, Radeon 8065S)
 

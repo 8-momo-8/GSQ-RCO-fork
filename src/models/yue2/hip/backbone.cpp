@@ -7,7 +7,9 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <gufo/ext/experimental/buffer_sink.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
+#include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -16,6 +18,7 @@
 #include "src/families/qwen/eager/blas.hpp"
 #include "src/families/qwen/eager/eager_attention.hpp"
 #include "src/families/qwen/eager/eager_ops.hpp"
+#include "src/families/qwen/eager/packed_rows.hpp"
 #include "src/families/qwen/kernels/ops.hpp"
 #include "src/models/yue2/hip/kernels.hpp"
 #include "src/models/yue2/safetensors.hpp"
@@ -55,10 +58,16 @@ public:
   DeviceArray(const DeviceArray&) = delete;
   DeviceArray& operator=(const DeviceArray&) = delete;
 
-  /// Grows to at least `count` elements; contents are not kept.
-  void Reserve(std::size_t count) {
+  /// Grows to at least `count` elements; contents are not kept. With
+  /// `counting` the request is only added up and there is no memory.
+  void Reserve(std::size_t count, gufo::hip::BufferSink* counting = nullptr) {
     if (count <= count_)
       return;
+    if (counting != nullptr) {
+      (void)counting->Loose(&data_, count * sizeof(T), "buffer");
+      count_ = count;
+      return;
+    }
     Free();
     RequireHip(hipMalloc(reinterpret_cast<void**>(&data_), count * sizeof(T)),
                "hipMalloc");
@@ -94,9 +103,6 @@ struct Path {
 struct Layer {
   Path ar;
   Path nar;
-  // 12-bit copies of the AR projections for one-token decode; q, k and v
-  // are one matrix, as are gate and up.
-  PackedMatrix qkv, o, gate_up, down;
 };
 
 // Where a pass writes its keys and values and which rows it attends to.
@@ -120,7 +126,15 @@ KvCache::~KvCache() {
     (void)hipFree(values_);
 }
 
+/// Bytes of the keys, and of the values, of a cache.
+std::size_t CacheBytes(const BackboneConfig& c, std::size_t capacity) {
+  return c.layers * c.kv_heads * capacity * c.head_dim * sizeof(std::uint16_t);
+}
+
 struct Backbone::Impl {
+  /// Set in an object that only adds up what the load and a song would take:
+  /// it has no device and serves nothing else.
+  gufo::hip::BufferSink* counting{nullptr};
   BackboneConfig config;
   std::unique_ptr<SafetensorsFile> file;
   void* weights_allocation{nullptr};
@@ -139,9 +153,7 @@ struct Backbone::Impl {
   const void* time_weight2{nullptr};
   const void* time_bias2{nullptr};
   const void* positions{nullptr};
-  void* packed_allocation{nullptr};
-  void* packed_escapes{nullptr};
-  PackedMatrix packed_head;
+  eager::PackedWeights packed_weights;
 
   hipStream_t stream{nullptr};
   hipblasHandle_t blas{nullptr};
@@ -168,10 +180,6 @@ struct Backbone::Impl {
       (void)hipFree(norm);
     if (weights_allocation != nullptr)
       (void)hipFree(weights_allocation);
-    if (packed_allocation != nullptr)
-      (void)hipFree(packed_allocation);
-    if (packed_escapes != nullptr)
-      (void)hipFree(packed_escapes);
     if (blas != nullptr)
       (void)hipblasDestroy(blas);
     if (stream != nullptr)
@@ -189,9 +197,13 @@ struct Backbone::Impl {
   }
   float* Norm(std::string_view name, std::uint64_t size) {
     const std::array<std::uint64_t, 1> shape{size};
-    const std::vector<float> host =
-        file->ReadFloat(file->Require(name, "BF16", shape));
+    const TensorInfo& tensor = file->Require(name, "BF16", shape);
     float* device = nullptr;
+    if (counting != nullptr) {
+      (void)counting->Loose(&device, size * sizeof(float), "norm");
+      return nullptr;
+    }
+    const std::vector<float> host = file->ReadFloat(tensor);
     RequireHip(hipMalloc(reinterpret_cast<void**>(&device),
                          host.size() * sizeof(float)),
                "hipMalloc norm");
@@ -215,6 +227,13 @@ struct Backbone::Impl {
     const std::size_t common = static_cast<std::size_t>(
         std::ranges::max_element(residues) - residues.begin());
     const std::size_t shift = (256 - common) % 256;
+    if (counting != nullptr) {
+      (void)counting->Loose(&weights_allocation, file->payload_size() + shift,
+                            "weights");
+      // The addresses in the file tell the tensors apart.
+      weights = file->payload();
+      return;
+    }
     RequireHip(hipMalloc(&weights_allocation, file->payload_size() + shift),
                "hipMalloc weights");
     auto* device = static_cast<std::uint8_t*>(weights_allocation) + shift;
@@ -276,127 +295,61 @@ struct Backbone::Impl {
     positions = Matrix("latent_pos_embed.pe", c.max_latent_frames, c.hidden);
   }
 
-  /// Builds the 12-bit decode copies (`kernels.hpp`) of the AR projections
-  /// and of the head from the uploaded tensors, 2.5 GiB on the device:
-  /// one-token decode then reads three quarters of the weight bytes. Prefill
-  /// and the NAR path keep the BF16 tensors.
+  /// Builds the 12-bit decode copies (`packed_rows.hpp`) of the AR
+  /// projections and of the head from the uploaded tensors, 2.5 GiB on the
+  /// device: one-token decode then reads three quarters of the weight bytes.
+  /// Prefill and the NAR path keep the BF16 tensors.
   void PackDecode() {
     const auto& c = config;
     const std::size_t qd = c.heads * c.head_dim;
     const std::size_t kvd = c.kv_heads * c.head_dim;
-    struct Source {
-      const void* weights{nullptr};
-      std::size_t rows{0};
-    };
-    struct Job {
-      PackedMatrix* matrix{nullptr};
-      std::size_t columns{0};
-      std::vector<Source> sources;
-      std::size_t units_offset{0};
-      std::size_t rows_offset{0};
-    };
-    std::vector<Job> jobs;
-    for (Layer& layer : layers) {
+    std::vector<eager::PackedSource> sources;
+    for (const Layer& layer : layers) {
       const Path& w = layer.ar;
-      jobs.push_back(
-          {&layer.qkv, c.hidden, {{w.q, qd}, {w.k, kvd}, {w.v, kvd}}});
-      jobs.push_back({&layer.o, qd, {{w.o, c.hidden}}});
-      jobs.push_back({&layer.gate_up,
-                      c.hidden,
-                      {{w.gate, c.intermediate}, {w.up, c.intermediate}}});
-      jobs.push_back({&layer.down, c.intermediate, {{w.down, c.hidden}}});
+      sources.insert(sources.end(), {{w.q, qd, c.hidden},
+                                     {w.k, kvd, c.hidden},
+                                     {w.v, kvd, c.hidden},
+                                     {w.o, c.hidden, qd},
+                                     {w.gate, c.intermediate, c.hidden},
+                                     {w.up, c.intermediate, c.hidden},
+                                     {w.down, c.hidden, c.intermediate}});
     }
-    jobs.push_back({&packed_head, c.hidden, {{lm_head, c.vocabulary}}});
+    sources.push_back({lm_head, c.vocabulary, c.hidden});
+    if (!packed_weights.Pack(sources, stream, counting))
+      throw std::runtime_error("no memory for the YuE2 packed decode weights");
+  }
 
-    const auto aligned = [](std::size_t bytes) {
-      return (bytes + 255) & ~std::size_t{255};
-    };
-    // Three counters lead the allocation: the escape total, the cursor the
-    // write pass hands escape ranges out from, and the verify mismatches.
-    std::size_t total = aligned(3 * sizeof(std::uint32_t));
-    for (Job& job : jobs) {
-      std::size_t rows = 0;
-      for (const Source& source : job.sources)
-        rows += source.rows;
-      job.units_offset = total;
-      total +=
-          aligned(rows * PackedRowWords(job.columns) * sizeof(std::uint32_t));
-      job.rows_offset = total;
-      total += aligned(rows * sizeof(PackedRow));
-    }
-    RequireHip(hipMalloc(&packed_allocation, total), "hipMalloc packed");
-    auto* device = static_cast<std::uint8_t*>(packed_allocation);
-    auto* counters = static_cast<std::uint32_t*>(packed_allocation);
-    RequireHip(hipMemsetAsync(counters, 0, 3 * sizeof(std::uint32_t), stream),
-               "hipMemsetAsync packed counters");
-    for (const Job& job : jobs) {
-      job.matrix->units =
-          reinterpret_cast<std::uint32_t*>(device + job.units_offset);
-      job.matrix->rows = reinterpret_cast<PackedRow*>(device + job.rows_offset);
-    }
-    const auto each = [&](auto&& launch) {
-      for (const Job& job : jobs) {
-        std::size_t first = 0;
-        for (const Source& source : job.sources) {
-          launch(source.weights, source.rows, job.columns, *job.matrix, first);
-          first += source.rows;
-        }
-      }
-    };
-    each([&](const void* weights, std::size_t rows, std::size_t columns,
-             const PackedMatrix& matrix, std::size_t first) {
-      LaunchPackedRowsScan(weights, rows, columns, matrix, first, &counters[0],
-                           stream);
-    });
-    std::uint32_t escape_count = 0;
-    RequireHip(hipMemcpyAsync(&escape_count, &counters[0], sizeof(escape_count),
-                              hipMemcpyDeviceToHost, stream),
-               "hipMemcpyAsync packed escape count");
-    RequireHip(hipStreamSynchronize(stream), "packed scan");
-    // Never empty, so the kernels always hold a valid pointer.
-    RequireHip(hipMalloc(&packed_escapes, (std::size_t{escape_count} + 1) *
-                                              sizeof(PackedEscape)),
-               "hipMalloc packed escapes");
-    for (const Job& job : jobs)
-      job.matrix->escapes = static_cast<PackedEscape*>(packed_escapes);
-    each([&](const void* weights, std::size_t rows, std::size_t columns,
-             const PackedMatrix& matrix, std::size_t first) {
-      LaunchPackedRowsWrite(weights, rows, columns, matrix, first, &counters[1],
-                            stream);
-    });
-    // The copies must hold every weight exactly: decode them all once.
-    each([&](const void* weights, std::size_t rows, std::size_t columns,
-             const PackedMatrix& matrix, std::size_t first) {
-      LaunchPackedRowsVerify(weights, rows, columns, matrix, first,
-                             &counters[2], stream);
-    });
-    std::uint32_t mismatches = 0;
-    RequireHip(hipMemcpyAsync(&mismatches, &counters[2], sizeof(mismatches),
-                              hipMemcpyDeviceToHost, stream),
-               "hipMemcpyAsync packed mismatches");
-    RequireHip(hipStreamSynchronize(stream), "packed write");
-    RequireHip(hipGetLastError(), "packed launch");
-    if (mismatches != 0)
-      throw std::runtime_error("YuE2 packed decode weights differ from BF16");
+  /// GEMV of one input row over the packed copies of `groups`' matrices.
+  void PackedGemv(std::initializer_list<eager::Bfloat16GemvGroup> groups,
+                  const void* input, std::size_t columns,
+                  std::size_t first_row = 0) {
+    std::vector<eager::PackedGemvGroup> packed;
+    for (const auto& group : groups)
+      packed.push_back({packed_weights.Find(group.weights_bfloat16)
+                            ->FromRow(first_row, columns),
+                        group.output, group.rows});
+    if (!eager::LaunchPackedGemv(packed, input, 1, columns,
+                                 eager::PackedOrder::kEightWaves, stream))
+      throw std::invalid_argument("unsupported packed GEMV");
   }
 
   void ReserveRows(std::size_t rows) {
     if (rows <= rows_reserved)
       return;
     const auto& c = config;
-    hidden.Reserve(rows * c.hidden);
-    q.Reserve(rows * c.heads * c.head_dim);
-    k.Reserve(rows * c.kv_heads * c.head_dim);
-    v.Reserve(rows * c.kv_heads * c.head_dim);
-    o.Reserve(rows * c.hidden);
-    gate.Reserve(rows * c.intermediate);
-    up.Reserve(rows * c.intermediate);
-    ffn.Reserve(rows * c.hidden);
-    query_heads.Reserve(rows * c.heads * c.head_dim);
-    attention.Reserve(rows * c.heads * c.head_dim);
-    scratch.Reserve(rows * std::max(c.hidden, c.intermediate));
-    ids.Reserve(rows);
-    limits.Reserve(rows);
+    hidden.Reserve(rows * c.hidden, counting);
+    q.Reserve(rows * c.heads * c.head_dim, counting);
+    k.Reserve(rows * c.kv_heads * c.head_dim, counting);
+    v.Reserve(rows * c.kv_heads * c.head_dim, counting);
+    o.Reserve(rows * c.hidden, counting);
+    gate.Reserve(rows * c.intermediate, counting);
+    up.Reserve(rows * c.intermediate, counting);
+    ffn.Reserve(rows * c.hidden, counting);
+    query_heads.Reserve(rows * c.heads * c.head_dim, counting);
+    attention.Reserve(rows * c.heads * c.head_dim, counting);
+    scratch.Reserve(rows * std::max(c.hidden, c.intermediate), counting);
+    ids.Reserve(rows, counting);
+    limits.Reserve(rows, counting);
     rows_reserved = rows;
   }
 
@@ -465,7 +418,8 @@ struct Backbone::Impl {
   void EnsureDecodeScratch(std::size_t keys) {
     if (keys <= decode_scratch_capacity)
       return;
-    decode_scratch.Reserve(eager::DecodeAttentionScratch(keys, config.heads));
+    decode_scratch.Reserve(eager::DecodeAttentionScratch(keys, config.heads),
+                           counting);
     decode_scratch_capacity = keys;
   }
 
@@ -509,13 +463,9 @@ struct Backbone::Impl {
         GemmBfloat16(w.k, scratch.get(), bfloat16(k), rows, kvd, c.hidden);
         GemmBfloat16(w.v, scratch.get(), bfloat16(v), rows, kvd, c.hidden);
       } else if (single) {
-        const std::array<PackedOutput, 3> qkv{{
-            {q.get(), static_cast<std::uint32_t>(qd)},
-            {k.get(), static_cast<std::uint32_t>(kvd)},
-            {v.get(), static_cast<std::uint32_t>(kvd)},
-        }};
-        LaunchPackedGemv(layers[l].qkv, 0, qkv.data(), qkv.size(),
-                         scratch.get(), c.hidden, stream);
+        PackedGemv(
+            {{w.q, q.get(), qd}, {w.k, k.get(), kvd}, {w.v, v.get(), kvd}},
+            scratch.get(), c.hidden);
       } else {
         const std::array<eager::Bfloat16GemvGroup, 3> qkv{{
             {w.q, q.get(), qd},
@@ -608,23 +558,15 @@ struct Backbone::Impl {
         continue;
       }
       if (single) {
-        const auto hidden_rows = static_cast<std::uint32_t>(c.hidden);
-        const auto wide_rows = static_cast<std::uint32_t>(c.intermediate);
-        const PackedOutput attended{o.get(), hidden_rows};
-        LaunchPackedGemv(layers[l].o, 0, &attended, 1, attention.get(), qd,
-                         stream);
+        PackedGemv({{w.o, o.get(), c.hidden}}, attention.get(), qd);
         ResidualNorm(o.get(), w.post_norm, rows);
-        const std::array<PackedOutput, 2> gate_up{{
-            {gate.get(), wide_rows},
-            {up.get(), wide_rows},
-        }};
-        LaunchPackedGemv(layers[l].gate_up, 0, gate_up.data(), gate_up.size(),
-                         scratch.get(), c.hidden, stream);
+        PackedGemv({{w.gate, gate.get(), c.intermediate},
+                    {w.up, up.get(), c.intermediate}},
+                   scratch.get(), c.hidden);
         eager::LaunchBfloat16SwiGlu(gate.get(), up.get(), nullptr,
                                     scratch.get(), c.intermediate, stream);
-        const PackedOutput projected_down{ffn.get(), hidden_rows};
-        LaunchPackedGemv(layers[l].down, 0, &projected_down, 1, scratch.get(),
-                         c.intermediate, stream);
+        PackedGemv({{w.down, ffn.get(), c.hidden}}, scratch.get(),
+                   c.intermediate);
         ResidualNorm(ffn.get(), next_norm, rows);
         continue;
       }
@@ -662,10 +604,9 @@ struct Backbone::Impl {
     const std::size_t count = window.size();
     logits.Reserve(count);
     logits_rounded.Reserve(count);
-    const PackedOutput rows{logits.get(), static_cast<std::uint32_t>(count)};
-    LaunchPackedGemv(packed_head, window.begin, &rows, 1,
-                     scratch.get() + row * config.hidden, config.hidden,
-                     stream);
+    PackedGemv({{lm_head, logits.get(), count}},
+               scratch.get() + row * config.hidden, config.hidden,
+               window.begin);
     LaunchBfloat16Logits(logits.get(), count, logits_rounded.get(), stream);
     output->resize(count);
     RequireHip(
@@ -770,28 +711,42 @@ struct Backbone::Impl {
     LaunchVelocityOutput(projected.get(), llm2vae_bias, frames, out, stream);
   }
 
+  /// The buffers of an acoustic chunk after a prefix of `prefix_tokens`.
+  void ReserveAcoustic(std::size_t prefix_tokens, std::size_t frames) {
+    const auto& c = config;
+    const std::size_t rows = frames + 2;
+    ReserveRows(rows);
+    nar_keys.Reserve(c.kv_heads * rows * c.head_dim, counting);
+    nar_values.Reserve(c.kv_heads * rows * c.head_dim, counting);
+    const std::size_t elements = frames * c.latent_dim;
+    state.Reserve(elements, counting);
+    midpoint.Reserve(elements, counting);
+    first.Reserve(elements, counting);
+    second.Reserve(elements, counting);
+    projected.Reserve(rows * c.latent_dim, counting);
+    nar_values_t.Reserve(c.kv_heads * c.head_dim * NarValuePitch(rows),
+                         counting);
+    prefix_values_t.Reserve(c.layers * PrefixValuesLayer(prefix_tokens),
+                            counting);
+  }
+
+  /// Elements of one layer in `prefix_values_t`.
+  [[nodiscard]] std::size_t PrefixValuesLayer(std::size_t tokens) const {
+    return config.kv_heads * config.head_dim *
+           NarValuePitch(static_cast<std::uint32_t>(tokens));
+  }
+
   void PrepareAcoustic(const KvCache& prefix, std::size_t frames) {
     const auto& c = config;
     const std::size_t rows = frames + 2;
     if (frames == 0 || rows > c.max_latent_frames ||
         prefix.length_ + rows > c.context)
       throw std::length_error("YuE2 acoustic chunk exceeds the model context");
-    ReserveRows(rows);
-    nar_keys.Reserve(c.kv_heads * rows * c.head_dim);
-    nar_values.Reserve(c.kv_heads * rows * c.head_dim);
-    const std::size_t elements = frames * c.latent_dim;
-    state.Reserve(elements);
-    midpoint.Reserve(elements);
-    first.Reserve(elements);
-    second.Reserve(elements);
-    projected.Reserve(rows * c.latent_dim);
-    nar_values_t.Reserve(c.kv_heads * c.head_dim * NarValuePitch(rows));
+    ReserveAcoustic(prefix.length_, frames);
     // The prefix is frozen for every velocity evaluation: transpose its
     // values once.
     const auto count = static_cast<std::uint32_t>(prefix.length_);
-    const std::size_t pitch = NarValuePitch(count);
-    const std::size_t layer = c.kv_heads * c.head_dim * pitch;
-    prefix_values_t.Reserve(c.layers * layer);
+    const std::size_t layer = PrefixValuesLayer(prefix.length_);
     for (std::size_t l = 0; l < c.layers; ++l)
       LaunchTransposeValues(
           prefix.values_ + l * c.kv_heads * prefix.capacity_ * c.head_dim,
@@ -838,6 +793,41 @@ std::unique_ptr<Backbone> Backbone::Create(
   }
 }
 
+Backbone::SongBytes Backbone::Count(const std::filesystem::path& model_root,
+                                    const BackboneConfig& config,
+                                    const SongSize& song,
+                                    gufo::hip::LoadCount& count) {
+  std::string error;
+  Impl load;
+  load.config = config;
+  load.file = SafetensorsFile::Open(model_root / "model.safetensors", &error);
+  if (!load.file)
+    throw std::runtime_error(error);
+  load.counting = &count.weights;
+  load.Upload();
+  load.Resolve();
+  load.PackDecode();
+  load.counting = &count.buffers;
+  const std::size_t before = count.buffers.bytes();
+  load.ReserveRows(kPrefillRows);
+  const std::size_t rows = count.buffers.bytes() - before;
+  load.rotary.Reserve(config.context * config.head_dim, load.counting);
+
+  // The rows of an acoustic chunk replace the ones of the load.
+  const std::size_t tokens = song.score_tokens + song.frames;
+  gufo::hip::CountingSink cache;
+  void* none = nullptr;
+  for (int part = 0; part < 2; ++part)
+    (void)cache.Loose(&none, CacheBytes(config, tokens), "cache");
+  gufo::hip::CountingSink buffers;
+  Impl work;
+  work.config = config;
+  work.counting = &buffers;
+  work.EnsureDecodeScratch(tokens);
+  work.ReserveAcoustic(tokens, std::max(song.frames, kPrefillRows));
+  return {.cache = cache.bytes(), .kept = buffers.bytes() - rows};
+}
+
 const BackboneConfig& Backbone::config() const {
   return impl_->config;
 }
@@ -847,8 +837,7 @@ std::unique_ptr<KvCache> Backbone::NewCache(std::size_t capacity) {
   if (capacity == 0 || capacity > c.context)
     throw std::length_error("YuE2 KV cache capacity exceeds the model context");
   auto cache = std::unique_ptr<KvCache>(new KvCache());
-  const std::size_t bytes =
-      c.layers * c.kv_heads * capacity * c.head_dim * sizeof(std::uint16_t);
+  const std::size_t bytes = CacheBytes(c, capacity);
   RequireHip(hipMalloc(reinterpret_cast<void**>(&cache->keys_), bytes),
              "hipMalloc key cache");
   RequireHip(hipMalloc(reinterpret_cast<void**>(&cache->values_), bytes),

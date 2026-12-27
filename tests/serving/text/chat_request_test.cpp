@@ -1,20 +1,13 @@
 // Checks DecodeChatRequest, the C++ caller of the Rust chat request decoder
-// (src/protocol/chat_request), and the three fragment shims openai_chat_test
-// calls (ParseOpenAiResponseControls, ParseAnthropicToolControls,
-// ParseOpenAiResponseMessage). A fake environment serves fixed model names,
+// (src/protocol/chat_request). A fake environment serves fixed model names,
 // fails chosen image URLs, rejects chosen schemas and logs every model check,
-// image read, schema compile and compatibility check. Each case gives the
-// expected request (the fields that differ from their defaults) or rejection
-// (status, code and message) and the log, under three server settings. The
-// C++ caller fills the response format, stop sequences, sampling and
-// logprobs, runs the compatibility check where each API asks for it, answers
-// an image read that runs out of memory with 400 and rethrows a hook's other
+// image read and schema compile. Each case gives the expected request (the
+// fields that differ from their defaults) or rejection (status, code and
+// message) and the log, under three server settings. The C++ caller fills the
+// response format, stop sequences, sampling and logprobs, answers an image
+// read that runs out of memory with 400 and rethrows a hook's other
 // exceptions. The crate's Rust tests cover the decoder's own steps and its
 // C ABI; openai_chat_test and http_server_test the endpoints.
-//
-// One difference from the 0.35.0 C++ decoders is kept on purpose: a rejected
-// fragment leaves its request or message unchanged, where C++ could have
-// filled part of it (TestFragments).
 #include "src/serving/text/chat_request.hpp"
 
 #include <cstdint>
@@ -29,7 +22,6 @@
 #include <vector>
 
 #include "src/formats/json/cpp/json.hpp"
-#include "src/serving/api/openai_chat.hpp"
 
 namespace {
 
@@ -38,7 +30,7 @@ using gufo::server::ChatApi;
 using gufo::server::ChatDecodeEnvironment;
 using gufo::server::ChatRequest;
 using gufo::server::DecodedChatRequest;
-using gufo::server::HttpResponse;
+using gufo::server::RefusedRequest;
 namespace tokenization = gufo::tokenization;
 
 int failures = 0;
@@ -122,24 +114,6 @@ struct Fixture {
       log.push_back("schema:" + text);
       if (text.find("reject") != std::string::npos)
         throw std::invalid_argument("schema rejected");
-    };
-    // Stands in for ReadCompatibilityOptions (api_routes.cpp), which
-    // http_server_test checks: it gets the thinking mode, sets the limit and
-    // resolves the sampling defaults.
-    environment.compatibility = [this](ChatApi api, const Value& body,
-                                       std::optional<bool> thinking,
-                                       std::size_t* max_tokens,
-                                       gufo::sampling::SamplingConfig* sampling)
-        -> std::optional<HttpResponse> {
-      log.push_back(std::string("compatibility:") +
-                    (api == ChatApi::kResponses ? "responses" : "messages") +
-                    ":" + (thinking ? (*thinking ? "1" : "0") : "-"));
-      if (body.find("reject_compatibility") != nullptr)
-        return gufo::server::ChatRejection(400, "compatibility rejected",
-                                           "invalid_request");
-      *max_tokens = 33;
-      *sampling = environment.sampling_defaults.Resolve(thinking);
-      return std::nullopt;
     };
   }
   Fixture(const Fixture&) = delete;
@@ -269,9 +243,10 @@ std::string Describe(const gufo::sampling::SamplingConfig& s) {
   return out.str();
 }
 
-std::string Describe(const HttpResponse& response) {
-  return "rejected " + std::to_string(response.status) + " " + response.reason +
-         " " + response.body;
+std::string Describe(const RefusedRequest& refused) {
+  return "rejected " + std::to_string(refused.status) +
+         (refused.status == 404 ? " Not Found " : " Bad Request ") +
+         refused.body;
 }
 
 std::string Describe(const DecodedChatRequest& decoded) {
@@ -726,7 +701,7 @@ const std::vector<Case>& ChatCases() {
   return cases;
 }
 
-// Responses and Messages, with the compatibility check.
+// Responses and Messages.
 const std::vector<Case>& CompatibilityCases() {
   static const std::vector<Case> cases = {
       {"responses: every field",
@@ -745,7 +720,7 @@ const std::vector<Case>& CompatibilityCases() {
          "text":{"format":{"type":"json_schema","name":"n","description":"d","schema":{"type":"object"}}},
          "include":["message.output_text.logprobs"],"top_logprobs":3,
          "stream":true,"store":false})",
-       "accepted model=m max=33 stream\n"
+       "accepted model=m max=77 stream\n"
        "  system content=sys\n"
        "  assistant content=answer thought=t call(c1 f a=j:1.0)\n"
        "  developer content=d\n"
@@ -770,15 +745,15 @@ const std::vector<Case>& CompatibilityCases() {
        "  sampling logprobs=3\n"
        "log: "
        "schema:{\"type\":\"object\",\"properties\":{},\"required\":[],"
-       "\"additionalProperties\":false} compatibility:responses:1 image:u3 "
+       "\"additionalProperties\":false} model:m image:u3 "
        "image:u1"},
       {"responses: thinking defaults", ChatApi::kResponses, ThinkingServer(),
        R"({"input":"hello","reasoning":{"effort":"none"}})",
-       "accepted model=- max=33\n"
+       "accepted model=- max=77\n"
        "  user content=hello\n"
        "  reasoning enabled=0 effort=3 preserve=0 budget=100\n"
        "  sampling t=0.75\n"
-       "log: compatibility:responses:0"},
+       "log:"},
       {"responses: empty input",
        ChatApi::kResponses,
        {},
@@ -788,7 +763,7 @@ const std::vector<Case>& CompatibilityCases() {
        "function calls or function "
        "outputs\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
        "request\"}}\n"
-       "log: compatibility:responses:-"},
+       "log:"},
       {"responses: failed image",
        ChatApi::kResponses,
        {},
@@ -796,7 +771,7 @@ const std::vector<Case>& CompatibilityCases() {
        "rejected 400 Bad Request {\"error\":{\"message\":\"image fetch "
        "failed\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
        "request\"}}\n"
-       "log: compatibility:responses:- image:fail"},
+       "log: image:fail"},
       {"responses: historical call arguments",
        ChatApi::kResponses,
        {},
@@ -805,27 +780,27 @@ const std::vector<Case>& CompatibilityCases() {
        "not valid JSON: JSON parse error: bad "
        "literal\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
        "request\"}}\n"
-       "log: compatibility:responses:-"},
+       "log:"},
       {"responses: namespace name",
        ChatApi::kResponses,
        {},
        R"({"input":"x","tools":[{"type":"namespace","name":"","tools":[{"type":"function","name":"f"}]}]})",
-       "accepted model=- max=33\n"
+       "accepted model=- max=77\n"
        "  user content=x\n"
        "  tool f parameters={} "
        "definition={\"type\":\"function\",\"function\":{\"name\":\"f\","
        "\"parameters\":{}}}\n"
        "  constrained\n"
        "  sampling\n"
-       "log: compatibility:responses:-"},
-      {"responses: compatibility rejection",
+       "log:"},
+      {"responses: unsupported option",
        ChatApi::kResponses,
        {},
-       R"({"input":"x","reject_compatibility":1})",
-       "rejected 400 Bad Request {\"error\":{\"message\":\"compatibility "
-       "rejected\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
+       R"({"input":"x","echo":true})",
+       "rejected 400 Bad Request {\"error\":{\"message\":\"'echo' must be "
+       "false\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
        "request\"}}\n"
-       "log: compatibility:responses:-"},
+       "log:"},
       {"responses: logprobs",
        ChatApi::kResponses,
        {},
@@ -834,7 +809,7 @@ const std::vector<Case>& CompatibilityCases() {
        "an array of "
        "strings\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
        "include\"}}\n"
-       "log: compatibility:responses:-"},
+       "log:"},
       {"responses: text format",
        ChatApi::kResponses,
        {},
@@ -860,7 +835,7 @@ const std::vector<Case>& CompatibilityCases() {
            {"role":"user","content":[{"type":"text","text":"a"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AQID"}},{"type":"image","source":{"type":"url","url":"u1"}}]},
            {"role":"assistant","content":[{"type":"thinking","thinking":"t"},{"type":"tool_use","id":"c1","name":"f","input":{"a":1.0,"b":[1e2]}}]},
            {"role":"user","content":[{"type":"text","text":"before"},{"type":"tool_result","tool_use_id":"c1","is_error":true,"content":[{"type":"text","text":"x"},{"type":"image","source":{"type":"url","url":"u3"}}]},{"type":"text","text":"after"}]}]})",
-       "accepted model=m max=33\n"
+       "accepted model=m max=77\n"
        "  system content=ab\n"
        "  user content=a image@1=data:image/png;base64,AQID image@1=u1\n"
        "  assistant thought=t call(c1 f a=j:1 b=j:[100])\n"
@@ -878,15 +853,15 @@ const std::vector<Case>& CompatibilityCases() {
        "  reasoning enabled=1 effort=3 preserve=- budget=9\n"
        "  stop x\n"
        "  sampling\n"
-       "log: compatibility:messages:1 image:data:image/png;base64,AQID "
+       "log: model:m image:data:image/png;base64,AQID "
        "image:u1 image:u3"},
       {"messages: thinking defaults", ChatApi::kMessages, ThinkingServer(),
        R"({"model":"m","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"}})",
-       "accepted model=m max=33\n"
+       "accepted model=m max=77\n"
        "  user content=hi\n"
        "  reasoning enabled=1 effort=3 preserve=0 budget=100\n"
        "  sampling t=0.5\n"
-       "log: compatibility:messages:1"},
+       "log: model:m"},
       {"messages: thinking type",
        ChatApi::kMessages,
        {},
@@ -904,7 +879,7 @@ const std::vector<Case>& CompatibilityCases() {
        "name a declared "
        "function\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
        "tools\"}}\n"
-       "log: compatibility:messages:-"},
+       "log:"},
       {"messages: tool use without a name",
        ChatApi::kMessages,
        {},
@@ -913,7 +888,7 @@ const std::vector<Case>& CompatibilityCases() {
        "calls require a non-empty name and string "
        "arguments\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
        "request\"}}\n"
-       "log: compatibility:messages:-"},
+       "log:"},
       {"messages: stop sequences",
        ChatApi::kMessages,
        {},
@@ -922,25 +897,23 @@ const std::vector<Case>& CompatibilityCases() {
        "must be an array of "
        "strings\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
        "request\"}}\n"
-       "log: compatibility:messages:-"},
-      {"messages: compatibility rejection",
+       "log:"},
+      {"messages: unsupported option",
        ChatApi::kMessages,
        {},
-       R"({"messages":[{"role":"user","content":"hi"}],"reject_compatibility":1})",
-       "rejected 400 Bad Request {\"error\":{\"message\":\"compatibility "
-       "rejected\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
+       R"({"messages":[{"role":"user","content":"hi"}],"echo":true})",
+       "rejected 400 Bad Request {\"error\":{\"message\":\"'echo' must be "
+       "false\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
        "request\"}}\n"
-       "log: compatibility:messages:-"},
+       "log:"},
       {"responses: not an object",
        ChatApi::kResponses,
        {},
        "1",
-       "rejected 400 Bad Request {\"error\":{\"message\":\"'input' must "
-       "contain text, message items with text/images, reasoning items, "
-       "function calls or function "
-       "outputs\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
+       "rejected 400 Bad Request {\"error\":{\"message\":\"request body must "
+       "be an object\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
        "request\"}}\n"
-       "log: compatibility:responses:-"},
+       "log:"},
       {"messages: parse error",
        ChatApi::kMessages,
        {},
@@ -960,113 +933,11 @@ void TestDecoding() {
       Check(c.name, Decode(c.api, c.body, c.setting), c.expected);
 }
 
-// A request with tools and choices the fragments start from.
-ChatRequest Seed() {
-  ChatRequest chat;
-  tokenization::ChatTool tool;
-  tool.name = "f";
-  chat.tools.push_back(tool);
-  chat.tool_choice = ChatRequest::ToolChoice::kRequired;
-  chat.forced_tool_name = "f";
-  chat.reasoning.enabled = true;
-  chat.reasoning.effort = gufo::ReasoningEffort::kLow;
-  return chat;
-}
-
-std::string Fragment(bool anthropic, std::string_view text) {
-  ChatRequest chat = Seed();
-  const Value body = gufo::json::parse(text);
-  const auto rejection =
-      anthropic ? gufo::server::ParseAnthropicToolControls(body, &chat)
-                : gufo::server::ParseOpenAiResponseControls(body, &chat);
-  return (rejection ? Describe(*rejection) + "\n" : std::string("accepted\n")) +
-         Describe(chat);
-}
-
-std::string Item(std::string_view text) {
-  tokenization::ChatMessage message;
-  message.content = "unchanged";
-  gufo::core::ImageReadBudget budget;
-  std::string error;
-  const bool accepted = gufo::server::ParseOpenAiResponseMessage(
-      gufo::json::parse(text), &message, budget, &error);
-  return (accepted ? "accepted" : "rejected " + error) + "\n" +
-         Describe(message);
-}
-
-// The shims through the production image reader and schema compiler. A
-// rejected fragment leaves its request or message as it was.
-void TestFragments() {
-  Check(
-      "response controls",
-      Fragment(
-          false,
-          R"({"tool_choice":{"type":"function","name":"f"},"reasoning":{"effort":"high"},"parallel_tool_calls":false})"),
-      "accepted\n"
-      "  tool f parameters={}\n"
-      "  choice=2\n"
-      "  forced=f\n"
-      "  constrained\n"
-      "  serial\n"
-      "  reasoning enabled=1 effort=3 preserve=- budget=-\n");
-  Check(
-      "response controls: rejected",
-      Fragment(
-          false,
-          R"({"reasoning":{"effort":"high"},"tool_choice":{"type":"function","name":"missing"}})"),
-      "rejected 400 Bad Request {\"error\":{\"message\":\"'tool_choice' must "
-      "name a declared "
-      "function\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
-      "tools\"}}\n"
-      "  tool f parameters={}\n"
-      "  choice=2\n"
-      "  forced=f\n"
-      "  reasoning enabled=1 effort=1 preserve=- budget=-\n");
-  Check(
-      "anthropic tools",
-      Fragment(
-          true,
-          R"({"tools":[{"name":"g","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"g"}})"),
-      "accepted\n"
-      "  tool g parameters={\"type\":\"object\"} "
-      "definition={\"type\":\"function\",\"function\":{\"name\":\"g\","
-      "\"parameters\":{\"type\":\"object\"}}}\n"
-      "  choice=2\n"
-      "  forced=g\n"
-      "  constrained\n"
-      "  serial\n"
-      "  reasoning enabled=1 effort=1 preserve=- budget=-\n");
-  Check(
-      "anthropic tools: rejected",
-      Fragment(
-          true,
-          R"({"tools":[{"name":"g"},{"name":"bad name"}],"tool_choice":{"type":"auto"}})"),
-      "rejected 400 Bad Request {\"error\":{\"message\":\"only custom tools "
-      "with an input_schema are "
-      "supported\",\"type\":\"invalid_request_error\",\"code\":\"invalid_"
-      "tools\"}}\n"
-      "  tool f parameters={}\n"
-      "  choice=2\n"
-      "  forced=f\n"
-      "  reasoning enabled=1 effort=1 preserve=- budget=-\n");
-  Check(
-      "response item",
-      Item(
-          R"({"type":"function_call","call_id":"c","name":"f","arguments":"{\"b\":[1,{\"c\":2.50}]}"})"),
-      "accepted\n"
-      "  assistant call(c f b=j:[1, {\"c\": 2.50}])");
-  Check("response item: rejected",
-        Item(R"({"type":"function_call_output","call_id":"c1","output":5})"),
-        "rejected function output requires a string or content array\n"
-        "  user content=unchanged");
-}
-
 }  // namespace
 
 int main() {
   try {
     TestDecoding();
-    TestFragments();
   } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
     return 1;

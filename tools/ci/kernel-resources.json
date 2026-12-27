@@ -1,6 +1,6 @@
 {
  "schema": "gufo.kernel-resources.v1",
- "note": "GSQ-RCO fork baseline from the build/gpu-test/gufo RelWithDebInfo binary on gfx1151 (ROCm 10.2, AMD clang 23). Includes fork-added qwen4exp IQ/MMQ and NemoChonk NPU kernels; recheck after kernel changes.",
+ "note": "GSQ-RCO fork baseline from the build/gpu-test/gufo RelWithDebInfo binary on gfx1151 (ROCm 10.2, AMD clang 23), refreshed after the upstream/main merge (761e35580) for merged upstream kernels; includes fork-added qwen4exp IQ/MMQ and NemoChonk NPU kernels.",
  "default_max_scratch": 0,
  "allow": {
   "_Z22matmul_f32_regw_kernelILi8ELi1ELi16ELi8ELb1EEvPKfS1_iPfiiii": {
@@ -114,12 +114,6 @@
   "_ZN12_GLOBAL__N_117split_gemv_kernelILi8ELi8ELb0ELi8EEEvPKhS2_fPKfmPfjjjjS2_S5_jjS5_Pj": {
    "max_scratch": 36
   },
-  "_ZN12_GLOBAL__N_120attention_f16_kernelILb0EEEvPKvPKfS4_jj13ds41_fp4_rowsPKjjjS4_PfPDF16_jjfPK15HIP_vector_typeIfLj2EE": {
-   "max_scratch": 16
-  },
-  "_ZN12_GLOBAL__N_120attention_f16_kernelILb1EEEvPKvPKfS4_jj13ds41_fp4_rowsPKjjjS4_PfPDF16_jjfPK15HIP_vector_typeIfLj2EE": {
-   "max_scratch": 36
-  },
   "_ZN12_GLOBAL__N_124expert_group_lane_kernelILi16ELi9ELb0ELi6ELb0ELb0EEEvPKhS2_PKS2_S4_PKffS6_PfjjPKimjjii": {
    "max_scratch": 112
   },
@@ -135,20 +129,8 @@
   "_ZN12_GLOBAL__N_125mxfp4_experts_wmma_kernelILj4EEEvPKhS2_mmPKiS4_S4_PKjPKfjjPfjj": {
    "max_scratch": 256
   },
-  "_ZN12_GLOBAL__N_125router_bf16_logits_kernelILj4EEEvPKtPKfPfjjj": {
-   "max_scratch": 336
-  },
-  "_ZN12_GLOBAL__N_125router_bf16_logits_kernelILj8EEEvPKtPKfPfjjj": {
-   "max_scratch": 336
-  },
   "_ZN12qwen4exp_mmqL21group_moe_batch_splitEPKiPiii": {
    "max_scratch": 76
-  },
-  "_ZN12qwen4exp_mmqL25mul_mat_vec_moe_down_runsILNS_9ggml_typeE13ELi8ELi1ELi2ELb0ELb0EEEvPKvPKNS_10block_q8_1EPKiS8_S8_Pfiii": {
-   "max_scratch": 36
-  },
-  "_ZN12qwen4exp_mmqL25mul_mat_vec_moe_down_runsILNS_9ggml_typeE13ELi8ELi2ELi2ELb0ELb0EEEvPKvPKNS_10block_q8_1EPKiS8_S8_Pfiii": {
-   "max_scratch": 576
   },
   "_ZN12qwen4exp_mmqL25mul_mat_vec_moe_down_runsILNS_9ggml_typeE14ELi8ELi2ELi2ELb0ELb0EEEvPKvPKNS_10block_q8_1EPKiS8_S8_Pfiii": {
    "max_scratch": 44
@@ -909,9 +891,6 @@
   "_ZN12qwen4exp_mmqL9mul_mat_qILNS_9ggml_typeE8ELi8ELb1ELb1ELb0EEEvPKcPKiS5_S5_PfS6_15HIP_vector_typeIjLj3EEiiiiiS8_S8_iiiS8_S8_iiiS8_S3_lPKfSA_S6_P6__halff": {
    "max_scratch": 16
   },
-  "_ZN4gufo10minimax_h37dit_ops12_GLOBAL__N_114ShortAttentionEPKtS4_S4_Ptjj": {
-   "max_scratch": 12
-  },
   "_ZN4gufo3hip12_GLOBAL__N_121HalfPrefillGemmKernelILi256ELi256ELi8ELi4ELNS_4core8GgmlTypeE12ELNS1_12HalfEpilogueE2ELb0ELS4_23EEEvPKvPKsPfiiiPKfS7_": {
    "max_scratch": 16
   },
@@ -927,11 +906,8 @@
   "_ZN4gufo3hip35SmallBatchKQuantExactFp32GEMMKernelILj16ELm7ELm3ELNS_4core8GgmlTypeE12ELm1ELj12ELm1ELb1ELm7ELj64ELj32ELb0ELb0ELb0EEEvPKvPKfPfmmm": {
    "max_scratch": 16
   },
-  "_ZN4gufo6models16embedding_gemma23hip12_GLOBAL__N_119WmmaAttentionKernelILi256EEEvPKtS6_S6_PtPKjS9_jjjjj": {
-   "max_scratch": 16
-  },
-  "_ZN4gufo6models16embedding_gemma23hip12_GLOBAL__N_119WmmaAttentionKernelILi512EEEvPKtS6_S6_PtPKjS9_jjjjj": {
-   "max_scratch": 72
+  "_ZN4gufo6models16embedding_gemma23hip12_GLOBAL__N_19AttentionEPKtS5_S5_Ptj": {
+   "max_scratch": 68
   },
   "_ZN4gufo6models8inkling23hip12_GLOBAL__N_112conv_state_kEPKfPfii": {
    "max_scratch": 16
@@ -1011,35 +987,38 @@
   "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_113GdpMegaKernelILi4ELb1ELb0EEEvNS2_11GdpMegaArgsE": {
    "max_scratch": 12
   },
-  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_113MoeRegWKernelILi5ELb1ELi16ELi128ELb0ELb0ELb0ELb1ELb0ELb0EEEvNS3_8GemmArgsE": {
-   "max_scratch": 52
-  },
-  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_113MoeRegWKernelILi5ELb1ELi16ELi128ELb0ELb0ELb0ELb1ELb1ELb0EEEvNS3_8GemmArgsE": {
-   "max_scratch": 56
-  },
-  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_113MoeRegWKernelILi5ELb1ELi16ELi128ELb0ELb1ELb0ELb0ELb1ELb0EEEvNS3_8GemmArgsE": {
-   "max_scratch": 8
-  },
-  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_113MoeRegWKernelILi6ELb1ELi16ELi128ELb0ELb0ELb0ELb0ELb0ELb0EEEvNS3_8GemmArgsE": {
-   "max_scratch": 16
-  },
-  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_113MoeRegWKernelILi6ELb1ELi16ELi128ELb0ELb0ELb0ELb0ELb1ELb0EEEvNS3_8GemmArgsE": {
-   "max_scratch": 8
-  },
-  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_113MoeRegWKernelILi6ELb1ELi16ELi128ELb0ELb0ELb0ELb1ELb0ELb1EEEvNS3_8GemmArgsE": {
-   "max_scratch": 8
-  },
   "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_114MoeGroupKernelEPKiiibPiP15HIP_vector_typeIiLj4EES6_": {
    "max_scratch": 272
   },
-  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_120AttentionLanesKernelEPKfiNS2_9AttnLanesEPKiS8_iiPfS9_i": {
+  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_116GemmQ8RegWKernelILi8ELi8ELi7ELb0ELb0ELb0ELb1EEEvNS3_8GemmArgsE": {
+   "max_scratch": 20
+  },
+  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_116GemmQ8RegWKernelILi8ELi8ELi7ELb0ELb1ELb0ELb1EEEvNS3_8GemmArgsE": {
+   "max_scratch": 36
+  },
+  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_120AttentionLanesKernelEPKfiNS2_9AttnLanesEPKiS8_iiPfS9_iNS2_9WaitBoundE": {
    "max_scratch": 80
   },
-  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_127AttentionSplitCombineKernelEPKfiPK6__halfS8_iPKiSA_iiPfSB_ii": {
+  "_ZN4gufo6models9nemochonk4hipk12_GLOBAL__N_127AttentionSplitCombineKernelEPKfiPK6__halfS8_iPKiSA_iiPfSB_iiNS2_9WaitBoundE": {
    "max_scratch": 80
   },
-  "_ZN4gufo6models9qwen3_asr3hip12_GLOBAL__N_128SegmentedSelfAttentionKernelILb1EEEvPKfS6_S6_PfP12hip_bfloat16mmmm": {
-   "max_scratch": 272
+  "_ZN4gufo6models9qwen3_tts3hip12_GLOBAL__N_122PredictorProgramKernelILj1EEEvPKNS3_7ProgramEjNS_4qwen5eager11ProgramWaitE": {
+   "max_scratch": 16
+  },
+  "_ZN4gufo6models9qwen3_tts3hip12_GLOBAL__N_122PredictorProgramKernelILj2EEEvPKNS3_7ProgramEjNS_4qwen5eager11ProgramWaitE": {
+   "max_scratch": 16
+  },
+  "_ZN4gufo6models9qwen3_tts3hip12_GLOBAL__N_122PredictorProgramKernelILj3EEEvPKNS3_7ProgramEjNS_4qwen5eager11ProgramWaitE": {
+   "max_scratch": 16
+  },
+  "_ZN4gufo6models9qwen3_tts3hip12_GLOBAL__N_122PredictorProgramKernelILj4EEEvPKNS3_7ProgramEjNS_4qwen5eager11ProgramWaitE": {
+   "max_scratch": 16
+  },
+  "_ZN4gufo6models9qwen3_tts3hip12_GLOBAL__N_122PredictorProgramKernelILj6EEEvPKNS3_7ProgramEjNS_4qwen5eager11ProgramWaitE": {
+   "max_scratch": 16
+  },
+  "_ZN4gufo6models9qwen3_tts3hip12_GLOBAL__N_122PredictorProgramKernelILj8EEEvPKNS3_7ProgramEjNS_4qwen5eager11ProgramWaitE": {
+   "max_scratch": 16
   }
  }
 }

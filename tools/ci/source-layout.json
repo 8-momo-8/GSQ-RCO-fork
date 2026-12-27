@@ -9,20 +9,20 @@
         "src/runtime/lora/adapter.hpp"
       ],
       "aie_arch.h": [
-        "src/platform/npu/kernels/bfpgemm/vendor/aie_arch.h",
-        "src/families/qwen/npu/kernels/qwen3pre/vendor/aie_arch.h"
+        "src/families/qwen/npu/kernels/qwen3pre/vendor/aie_arch.h",
+        "src/platform/npu/kernels/bfpgemm/vendor/aie_arch.h"
       ],
       "aie_kernel_utils.h": [
-        "src/platform/npu/kernels/bfpgemm/vendor/aie_kernel_utils.h",
-        "src/families/qwen/npu/kernels/qwen3pre/vendor/aie_kernel_utils.h"
+        "src/families/qwen/npu/kernels/qwen3pre/vendor/aie_kernel_utils.h",
+        "src/platform/npu/kernels/bfpgemm/vendor/aie_kernel_utils.h"
       ],
       "bandwidth.cpp": [
         "src/runtime/diagnostics/bandwidth.cpp",
         "src/runtime/hip/bandwidth.cpp"
       ],
       "image.hpp": [
-        "src/formats/image/image.hpp",
-        "src/ext/image.hpp"
+        "src/ext/image.hpp",
+        "src/formats/image/image.hpp"
       ],
       "ledger.cpp": [
         "src/runtime/cache/ledger.cpp",
@@ -31,18 +31,6 @@
       "ledger.hpp": [
         "src/runtime/cache/ledger.hpp",
         "src/runtime/mem/ledger.hpp"
-      ],
-      "prompt.cpp": [
-        "src/cli/prompt/prompt.cpp",
-        "src/families/qwen/vision/prompt.cpp"
-      ],
-      "prompt.hpp": [
-        "src/cli/prompt/prompt.hpp",
-        "src/families/qwen/vision/prompt.hpp"
-      ],
-      "video.hpp": [
-        "src/cli/video/video.hpp",
-        "src/ext/video.hpp"
       ]
     }
   },
@@ -52,18 +40,16 @@
       "src/models/"
     ],
     "caps": {
-      "src/families/qwen/qwen4exp_mmq/mmq.hpp": 4326,
-      "src/runtime/constraint/json_constraint.cpp": 3081,
-      "src/serving/text/component_text_cache.cpp": 4545,
-      "src/serving/text/text_generation_scheduler.cpp": 3682,
-      "src/families/qwen/qwen4exp_engine/engine.cpp": 3267,
-      "src/families/qwen/qwen4exp_engine/rocm/executor_layers.cpp": 3687,
-      "src/families/qwen/qwen4exp_engine/rocm/executor_passes.cpp": 3856,
-      "src/families/qwen/qwen4exp_engine/rocm/kernels.hip.cpp": 3250,
+      "src/families/qwen/qwen4exp_engine/engine.cpp": 3257,
+      "src/families/qwen/qwen4exp_engine/rocm/executor_layers.cpp": 3666,
+      "src/families/qwen/qwen4exp_engine/rocm/executor_passes.cpp": 3728,
+      "src/families/qwen/qwen4exp_engine/rocm/kernels.hip.cpp": 3249,
       "src/families/qwen/qwen4exp_engine/rocm/kernels_attention.hip.cpp": 3175,
-      "src/families/qwen/qwen4exp_mmq/mmvq.hip.cpp": 3485,
-      "tests/families/qwen/qwen4exp/text_lora_test.cpp": 3340,
-      "src/models/nemochonk_nano/tests/bench/nemochonk_moe_wip.hip": 3161
+      "src/families/qwen/qwen4exp_mmq/mmq.hpp": 4326,
+      "src/families/qwen/qwen4exp_mmq/mmvq.hip.cpp": 3479,
+      "src/models/nemochonk_nano/tests/bench/nemochonk_moe_wip.hip": 3161,
+      "src/serving/text/component_text_cache.cpp": 4535,
+      "tests/families/qwen/qwen4exp/text_lora_test.cpp": 3340
     }
   }
 }

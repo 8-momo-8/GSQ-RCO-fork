@@ -4,9 +4,8 @@ use super::catalog::{self, Catalog, safe_relative_path};
 use super::store::{self, Installed};
 use super::*;
 use crate::error::{Error, parse};
-use crate::fs;
-use crate::host::env;
 use crate::host::test::{Script, blob};
+use gufo_testing::{TempDir, env};
 use std::path::{Path, PathBuf};
 
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -74,14 +73,14 @@ fn drafting(dflash: &str, mtp: &str) -> String {
 }
 
 struct Fixture {
-    root: PathBuf,
+    root: TempDir,
     _env: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Fixture {
     fn new(name: &str) -> Self {
         let lock = env::lock();
-        let root = fs::scratch(name);
+        let root = TempDir::new(name);
         env::set("GUFO_MODELS_DIR", Some(&root.join("models")));
         env::set("GUFO_EXTENSIONS_DIR", Some(&root.join("extensions")));
         Fixture { root, _env: lock }
@@ -96,7 +95,6 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         env::set("GUFO_MODELS_DIR", None);
         env::set("GUFO_EXTENSIONS_DIR", None);
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -611,6 +609,33 @@ fn the_default_draft_model_is_reported_first() {
         both.retain(|option| option != "--mmproj");
         assert_eq!(both, expected);
         assert_eq!(run_with(host, &config, &["remove", "d"]), 0);
+    }
+}
+
+#[test]
+fn the_model_is_found_in_every_spelling() {
+    let _fixture = Fixture::new("model-spellings");
+    let host = &mut Script::default();
+    let config = config(&format!("[{}]", drafting("default", "optional")));
+    assert_eq!(run_with(host, &config, &["install", "d"]), 0, "{}", host.err_text());
+    for (words, prefix) in [
+        (&[&b"--model"[..], b"d"][..], &b""[..]),
+        (&[b"--model=d"], b"--model="),
+        (&[b"-m", b"d"], b""),
+        (&[b"-m=d"], b"-m="),
+        (&[b"-md"], b"-m"),
+    ] {
+        let args = [&[&b"gufo"[..], b"serve"], words].concat();
+        let mut path = None;
+        resolve_arguments(host, &config, &args, false, &mut |event| {
+            if let Found::Replace(index, value) = event {
+                assert_eq!(index, args.len() - 1);
+                path = value.strip_prefix(prefix).map(<[u8]>::to_vec);
+            }
+        })
+        .unwrap();
+        let path = path.expect("the model is found");
+        assert!(std::fs::metadata(crate::fs::path(&path)).is_ok(), "{words:?}");
     }
 }
 

@@ -735,8 +735,7 @@ __launch_bounds__(kThreads) __global__
   FusedWait(&st->done, gemm_blocks);
   RouterTopKToken<MaxExperts>(logits, m, ids, weights, n_experts, top_k,
                               top_ref, blockIdx.x - gemm_blocks, scratch.probs,
-                              shared,
-                              chosen, chosen_p);
+                              shared, chosen, chosen_p);
   __syncthreads();
   if (counts != nullptr && threadIdx.x < top_k)
     atomicAdd(counts + chosen[threadIdx.x], 1u);
@@ -837,11 +836,11 @@ void RouterFusedForType(const void* w, const float* x, float* logits,
                         std::uint32_t top_ref, void* state, hipStream_t stream,
                         std::uint32_t* counts, std::int32_t* groups) {
   switch (tokens) {
-#define GUFO_ROUTER_FUSED(n)                                                   \
-  case n:                                                                      \
-    return LaunchRouterFused<type, n>(w, x, logits, m, k, ids, weights,        \
-                                      n_experts, top_k, top_ref, state, stream, \
-                                      counts, groups)
+#define GUFO_ROUTER_FUSED(n)                                            \
+  case n:                                                               \
+    return LaunchRouterFused<type, n>(w, x, logits, m, k, ids, weights, \
+                                      n_experts, top_k, top_ref, state, \
+                                      stream, counts, groups)
     GUFO_ROUTER_FUSED(1);
     GUFO_ROUTER_FUSED(2);
     GUFO_ROUTER_FUSED(3);
@@ -1053,7 +1052,8 @@ bool RouterBatch(const void* w, WeightType type, const float* x, float* logits,
 
 template<typename ExpertT>
 __global__ void ExpertReapNormKernel(const ExpertT* down, float* norms,
-                                     std::uint32_t slots, std::uint32_t hidden) {
+                                     std::uint32_t slots,
+                                     std::uint32_t hidden) {
   const std::uint32_t slot = blockIdx.x;
   if (slot >= slots)
     return;
@@ -1093,9 +1093,9 @@ __global__ void ExpertReapAggregateKernel(
 }
 
 template<typename ExpertT>
-__global__ void ExpertRazorKernel(const std::int32_t* ids,
-                                  const float* weights, const ExpertT* down,
-                                  std::uint32_t tokens, std::uint32_t hidden,
+__global__ void ExpertRazorKernel(const std::int32_t* ids, const float* weights,
+                                  const ExpertT* down, std::uint32_t tokens,
+                                  std::uint32_t hidden,
                                   std::uint32_t num_experts, double* rcs_sq) {
   constexpr int K = 8;
   const std::uint32_t token = blockIdx.x;
@@ -1143,10 +1143,11 @@ __global__ void ExpertRazorKernel(const std::int32_t* ids,
   }
 }
 
-__global__ void ExpertHopePairKernel(
-    const std::int32_t* ids, const float* weights, const float* norms,
-    std::uint32_t used, std::uint32_t num_experts, double* pair_sum,
-    double* pair_count) {
+__global__ void ExpertHopePairKernel(const std::int32_t* ids,
+                                     const float* weights, const float* norms,
+                                     std::uint32_t used,
+                                     std::uint32_t num_experts,
+                                     double* pair_sum, double* pair_count) {
   const std::uint32_t token = blockIdx.x;
   const std::uint32_t a = threadIdx.x;
   if (a >= used)
@@ -1155,14 +1156,14 @@ __global__ void ExpertHopePairKernel(
   const std::uint32_t ea = static_cast<std::uint32_t>(ids[base + a]);
   if (ea >= num_experts)
     return;
-  const double wa_na =
-      static_cast<double>(weights[base + a]) * static_cast<double>(norms[base + a]);
+  const double wa_na = static_cast<double>(weights[base + a]) *
+                       static_cast<double>(norms[base + a]);
   for (std::uint32_t b = a; b < used; ++b) {
     const std::uint32_t eb = static_cast<std::uint32_t>(ids[base + b]);
     if (eb >= num_experts)
       continue;
-    const double wb_nb =
-        static_cast<double>(weights[base + b]) * static_cast<double>(norms[base + b]);
+    const double wb_nb = static_cast<double>(weights[base + b]) *
+                         static_cast<double>(norms[base + b]);
     const std::size_t lo = std::min(ea, eb);
     const std::size_t hi = std::max(ea, eb);
     const std::size_t index = lo * num_experts + hi;
@@ -1186,7 +1187,8 @@ bool CollectExpertReapStats(const std::int32_t* ids, const float* weights,
     return false;
 
   const std::size_t tokens = slots / used;
-  const std::size_t matrix = static_cast<std::size_t>(num_experts) * num_experts;
+  const std::size_t matrix =
+      static_cast<std::size_t>(num_experts) * num_experts;
   float* d_norms = nullptr;
   double* d_counts = nullptr;
   double* d_reap = nullptr;
@@ -1197,20 +1199,29 @@ bool CollectExpertReapStats(const std::int32_t* ids, const float* weights,
   auto alloc = [](void** p, std::size_t bytes) {
     return hipMalloc(p, bytes) == hipSuccess;
   };
-  bool ok = alloc(reinterpret_cast<void**>(&d_norms), slots * sizeof(float)) &&
-            alloc(reinterpret_cast<void**>(&d_counts), num_experts * sizeof(double)) &&
-            alloc(reinterpret_cast<void**>(&d_reap), num_experts * sizeof(double)) &&
-            alloc(reinterpret_cast<void**>(&d_reap_sq), num_experts * sizeof(double)) &&
-            alloc(reinterpret_cast<void**>(&d_pair_sum), matrix * sizeof(double)) &&
-            alloc(reinterpret_cast<void**>(&d_pair_count), matrix * sizeof(double)) &&
-            alloc(reinterpret_cast<void**>(&d_rcs_sq), num_experts * sizeof(double));
+  bool ok =
+      alloc(reinterpret_cast<void**>(&d_norms), slots * sizeof(float)) &&
+      alloc(reinterpret_cast<void**>(&d_counts),
+            num_experts * sizeof(double)) &&
+      alloc(reinterpret_cast<void**>(&d_reap), num_experts * sizeof(double)) &&
+      alloc(reinterpret_cast<void**>(&d_reap_sq),
+            num_experts * sizeof(double)) &&
+      alloc(reinterpret_cast<void**>(&d_pair_sum), matrix * sizeof(double)) &&
+      alloc(reinterpret_cast<void**>(&d_pair_count), matrix * sizeof(double)) &&
+      alloc(reinterpret_cast<void**>(&d_rcs_sq), num_experts * sizeof(double));
   if (ok) {
-    ok = hipMemsetAsync(d_counts, 0, num_experts * sizeof(double), stream) == hipSuccess &&
-         hipMemsetAsync(d_reap, 0, num_experts * sizeof(double), stream) == hipSuccess &&
-         hipMemsetAsync(d_reap_sq, 0, num_experts * sizeof(double), stream) == hipSuccess &&
-         hipMemsetAsync(d_pair_sum, 0, matrix * sizeof(double), stream) == hipSuccess &&
-         hipMemsetAsync(d_pair_count, 0, matrix * sizeof(double), stream) == hipSuccess &&
-         hipMemsetAsync(d_rcs_sq, 0, num_experts * sizeof(double), stream) == hipSuccess;
+    ok = hipMemsetAsync(d_counts, 0, num_experts * sizeof(double), stream) ==
+             hipSuccess &&
+         hipMemsetAsync(d_reap, 0, num_experts * sizeof(double), stream) ==
+             hipSuccess &&
+         hipMemsetAsync(d_reap_sq, 0, num_experts * sizeof(double), stream) ==
+             hipSuccess &&
+         hipMemsetAsync(d_pair_sum, 0, matrix * sizeof(double), stream) ==
+             hipSuccess &&
+         hipMemsetAsync(d_pair_count, 0, matrix * sizeof(double), stream) ==
+             hipSuccess &&
+         hipMemsetAsync(d_rcs_sq, 0, num_experts * sizeof(double), stream) ==
+             hipSuccess;
   }
   if (ok) {
     if (half_rows) {
@@ -1218,8 +1229,8 @@ bool CollectExpertReapStats(const std::int32_t* ids, const float* weights,
                          0, stream, static_cast<const __half*>(down), d_norms,
                          slots, hidden);
     } else {
-      hipLaunchKernelGGL(ExpertReapNormKernel<float>, dim3(slots), dim3(256),
-                         0, stream, static_cast<const float*>(down), d_norms,
+      hipLaunchKernelGGL(ExpertReapNormKernel<float>, dim3(slots), dim3(256), 0,
+                         stream, static_cast<const float*>(down), d_norms,
                          slots, hidden);
     }
     hipLaunchKernelGGL(ExpertReapAggregateKernel, dim3(Blocks(slots)),
@@ -1231,13 +1242,13 @@ bool CollectExpertReapStats(const std::int32_t* ids, const float* weights,
                          d_pair_sum, d_pair_count);
       if (used == 8) {
         if (half_rows) {
-          hipLaunchKernelGGL(ExpertRazorKernel<__half>, dim3(tokens),
-                             dim3(256), 0, stream, ids, weights,
+          hipLaunchKernelGGL(ExpertRazorKernel<__half>, dim3(tokens), dim3(256),
+                             0, stream, ids, weights,
                              static_cast<const __half*>(down), tokens, hidden,
                              num_experts, d_rcs_sq);
         } else {
-          hipLaunchKernelGGL(ExpertRazorKernel<float>, dim3(tokens),
-                             dim3(256), 0, stream, ids, weights,
+          hipLaunchKernelGGL(ExpertRazorKernel<float>, dim3(tokens), dim3(256),
+                             0, stream, ids, weights,
                              static_cast<const float*>(down), tokens, hidden,
                              num_experts, d_rcs_sq);
         }
@@ -1263,13 +1274,20 @@ bool CollectExpertReapStats(const std::int32_t* ids, const float* weights,
          hipMemcpy(h_rcs_sq.data(), d_rcs_sq, num_experts * sizeof(double),
                    hipMemcpyDeviceToHost) == hipSuccess;
   }
-  if (d_norms) hipFree(d_norms);
-  if (d_counts) hipFree(d_counts);
-  if (d_reap) hipFree(d_reap);
-  if (d_reap_sq) hipFree(d_reap_sq);
-  if (d_pair_sum) hipFree(d_pair_sum);
-  if (d_pair_count) hipFree(d_pair_count);
-  if (d_rcs_sq) hipFree(d_rcs_sq);
+  if (d_norms)
+    hipFree(d_norms);
+  if (d_counts)
+    hipFree(d_counts);
+  if (d_reap)
+    hipFree(d_reap);
+  if (d_reap_sq)
+    hipFree(d_reap_sq);
+  if (d_pair_sum)
+    hipFree(d_pair_sum);
+  if (d_pair_count)
+    hipFree(d_pair_count);
+  if (d_rcs_sq)
+    hipFree(d_rcs_sq);
   if (!ok)
     return false;
 

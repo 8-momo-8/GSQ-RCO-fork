@@ -1,10 +1,17 @@
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
+#include <gufo/ext/device_probe.hpp>
+#if defined(ENGINE_ENABLE_HIP)
+#include <gufo/ext/experimental/device_error.hpp>
+#endif
 #include <gufo/ext/generated/minimax_h3_constants.hpp>
 #include <gufo/ext/registry.hpp>
 #include <gufo/ext/video.hpp>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -19,7 +26,11 @@ namespace gufo::models::minimax_h3 {
 class MinimaxH3RunnerImpl : public gufo::ext::VideoRunner {
 public:
   explicit MinimaxH3RunnerImpl(std::filesystem::path model_root)
-      : model_root_(std::move(model_root)) {}
+      : model_root_(std::move(model_root)) {
+#if defined(ENGINE_ENABLE_HIP)
+    PrepareProbe();
+#endif
+  }
 
   bool Generate(const gufo::ext::VideoRequest& request,
                 const gufo::ext::CancellationCheck& is_cancelled,
@@ -56,6 +67,17 @@ public:
         .first_frame_path = request.first_frame_path,
         .last_frame_path = request.last_frame_path,
     };
+    if (lost_) {
+      if (error != nullptr)
+        *error = "MiniMax H3 GPU context lost; restart the server";
+      return false;
+    }
+    if (PrepareProbe()) {
+      lost_ = true;
+      if (error != nullptr)
+        *error = "MiniMax H3 GPU context lost; restart the server";
+      return false;
+    }
     gufo::minimax_h3::CancellationToken token;
     std::jthread watcher;
     if (is_cancelled) {
@@ -71,16 +93,21 @@ public:
           });
     }
     gufo::minimax_h3::GenerationTelemetry internal_telem;
+    // A concurrent call runs without the cache.
+    const std::unique_lock cache_lock(cache_mutex_, std::try_to_lock);
     const bool ok = gufo::minimax_h3::GenerateTextVideo(
         req, &token,
         reinterpret_cast<gufo::minimax_h3::GenerationProgress>(progress),
-        progress_opaque, &internal_telem, error);
+        progress_opaque, &internal_telem, error,
+        cache_lock.owns_lock() ? &cache_ : nullptr);
     if (is_cancelled) {
       watcher.request_stop();
       if (watcher.joinable()) {
         watcher.join();
       }
     }
+    if (!ok)
+      CheckDevice();
     if (telemetry != nullptr) {
       telemetry->inventory_ms = internal_telem.inventory_ms;
       telemetry->tokenizer_ms = internal_telem.tokenizer_ms;
@@ -109,13 +136,50 @@ public:
 #endif
   }
 
+#if defined(ENGINE_ENABLE_HIP)
+  bool DeviceLost() const override { return lost_; }
+#endif
+
 private:
+#if defined(ENGINE_ENABLE_HIP)
+  /// With the runner, as a lost device takes no allocation. Without room for
+  /// the probe the next generation tries again. Returns whether the device
+  /// itself refused the probe.
+  bool PrepareProbe() {
+    const std::scoped_lock lock(probe_mutex_);
+    if (probe_)
+      return false;
+    try {
+      probe_ = std::make_unique<gufo::ext::DeviceProbe>();
+    } catch (const gufo::hip::DeviceError& error) {
+      return error.lost;
+    } catch (const std::exception&) {
+    }
+    return false;
+  }
+
+  /// Any failure may come from a lost device; its message does not say.
+  void CheckDevice() {
+    const std::scoped_lock lock(probe_mutex_);
+    if (probe_ && !probe_->WaitUsable(std::chrono::seconds(5), "video"))
+      lost_ = true;
+  }
+#endif
+
   std::filesystem::path model_root_;
+#if defined(ENGINE_ENABLE_HIP)
+  std::mutex probe_mutex_;
+  std::unique_ptr<gufo::ext::DeviceProbe> probe_;
+  std::atomic<bool> lost_{false};
+  std::mutex cache_mutex_;
+  gufo::minimax_h3::GenerationCache cache_;
+#endif
 };
 
 #if defined(ENGINE_ENABLE_HIP)
 std::unique_ptr<ext::VideoRunner> CreateMinimaxH3Runner(
     const std::string& model_root, std::string*) {
+  gufo::minimax_h3::AnnounceNeed();
   return std::make_unique<MinimaxH3RunnerImpl>(model_root);
 }
 #endif

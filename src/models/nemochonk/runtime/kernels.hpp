@@ -37,9 +37,8 @@ int nemo_relu_quantize_q8_stream(const float* x, void* y, uint64_t tokens,
                                  uint32_t cols, float limit, void* stream);
 int nemo_w8a8_gemm(const void* w, const void* x_tiled, float* out,
                    uint64_t tokens, uint32_t rows, uint32_t cols);
-int nemo_q8_quantize_activation_stream(const float* x, void* y,
-                                       uint64_t tokens, uint32_t cols,
-                                       void* stream);
+int nemo_q8_quantize_activation_stream(const float* x, void* y, uint64_t tokens,
+                                       uint32_t cols, void* stream);
 int nemo_w8a8_gemm_stream(const void* w, const void* x_tiled, float* out,
                           uint64_t tokens, uint32_t rows, uint32_t cols,
                           void* stream);
@@ -55,10 +54,11 @@ int nemo_matmul_q8_0_gguf_packed_stream(const uint8_t* qs, const uint16_t* d,
                                         uint32_t ldq, const float* x,
                                         float* out, uint32_t rows, uint32_t k,
                                         uint32_t n, void* stream);
-int nemo_matmul_q8_0_gguf_packed_f16_stream(
-    const uint8_t* qs, const uint16_t* d, uint32_t ldq,
-    const uint16_t* x_half, float* out, uint32_t rows, uint32_t k, uint32_t n,
-    void* stream);
+int nemo_matmul_q8_0_gguf_packed_f16_stream(const uint8_t* qs,
+                                            const uint16_t* d, uint32_t ldq,
+                                            const uint16_t* x_half, float* out,
+                                            uint32_t rows, uint32_t k,
+                                            uint32_t n, void* stream);
 int nemo_matmul_q8_attn_fused_tokens(
     const uint8_t* qs0, const uint16_t* d0, float* out0, uint32_t rows0,
     const uint8_t* qs1, const uint16_t* d1, float* out1, uint32_t rows1,
@@ -66,10 +66,11 @@ int nemo_matmul_q8_attn_fused_tokens(
     const uint8_t* qs3, const uint16_t* d3, float* out3, uint32_t rows3,
     const uint8_t* qs4, const uint16_t* d4, float* out4, uint32_t rows4,
     uint32_t ldq, const float* x, uint32_t n);
-int nemo_matmul_q8_gdp_fused_tokens(
-    const uint8_t* qs, const uint16_t* d, uint32_t ldq, const float* x,
-    uint32_t n, float* out_q, float* out_k, float* out_v, float* out_gate,
-    float* out_alpha, float* out_beta);
+int nemo_matmul_q8_gdp_fused_tokens(const uint8_t* qs, const uint16_t* d,
+                                    uint32_t ldq, const float* x, uint32_t n,
+                                    float* out_q, float* out_k, float* out_v,
+                                    float* out_gate, float* out_alpha,
+                                    float* out_beta);
 int nemo_relu_sqr_clamp_stream(float* x, uint64_t count, float limit,
                                void* stream);
 /* Build a 4-bit draft copy of a Q6_K head (packed nibbles + F16 scales). */
@@ -83,11 +84,10 @@ int nemo_head_greedy_argmax(const uint8_t* hi4, const uint8_t* lo4,
                             const float* x, uint32_t n, float* screen,
                             float* stats, uint64_t* best);
 int nemo_q8_packed_to_q4(const uint8_t* qs, const uint16_t* d, uint32_t ldq,
-                         uint8_t* qs4, uint16_t* d4, uint32_t rows,
-                         uint32_t k);
+                         uint8_t* qs4, uint16_t* d4, uint32_t rows, uint32_t k);
 /* Draft-head GEMV over the 4-bit copy. */
-int nemo_q4_gemv(const uint8_t* qs, const uint16_t* d, const float* x,
-                 float* y, uint32_t rows, uint32_t k);
+int nemo_q4_gemv(const uint8_t* qs, const uint16_t* d, const float* x, float* y,
+                 uint32_t rows, uint32_t k);
 int nemo_q4_gemv_tokens(const uint8_t* qs, const uint16_t* d, const float* x,
                         float* y, uint32_t rows, uint32_t k, uint32_t n);
 int nemo_q5s_gemv_tokens_stream(const uint8_t* qs, const uint16_t* d,
@@ -121,18 +121,16 @@ int nemo_hc_read_norm(const float* s0, const float* s1, const float* s2,
                       uint32_t n, uint32_t dim, float eps);
 
 /* stream_s[t] = mix_diag[s] * stream_s[t] + write_w[s] * update[t]. */
-int nemo_hc_read_norm2(
-    const float* s0, const float* s1, const float* s2,
-    const float* read_w1, const float* norm_w1, float* out1,
-    const float* read_w2, const float* norm_w2, float* out2, uint32_t n,
-    uint32_t dim, float eps);
+int nemo_hc_read_norm2(const float* s0, const float* s1, const float* s2,
+                       const float* read_w1, const float* norm_w1, float* out1,
+                       const float* read_w2, const float* norm_w2, float* out2,
+                       uint32_t n, uint32_t dim, float eps);
 int nemo_hc_write(float* s0, float* s1, float* s2, const float* mix_diag,
                   const float* write_w, const float* update, uint32_t n,
                   uint32_t dim);
-int nemo_hc_write_add(float* s0, float* s1, float* s2,
-                      const float* mix_diag, const float* write_w,
-                      const float* u, const float* v, uint32_t n,
-                      uint32_t dim);
+int nemo_hc_write_add(float* s0, float* s1, float* s2, const float* mix_diag,
+                      const float* write_w, const float* u, const float* v,
+                      uint32_t n, uint32_t dim);
 int nemo_hc_write_read_norm(float* s0, float* s1, float* s2,
                             const float* mix_diag, const float* write_w,
                             const float* update, const float* update2,
@@ -183,14 +181,13 @@ int nemo_gdp_prep_fused(const float* q_raw, const float* k_raw,
                         float* conv_state, const float* alpha,
                         const float* beta_logits, const float* dt_bias,
                         const float* ssm_a, float* q_buf, float* k_buf,
-                        float* v_buf, float* g_buf, float* beta_buf,
-                        uint32_t n, float decay_min, int has_decay_min,
-                        float* snapshots, uint64_t snapshot_stride,
-                        uint32_t capture_tokens);
+                        float* v_buf, float* g_buf, float* beta_buf, uint32_t n,
+                        float decay_min, int has_decay_min, float* snapshots,
+                        uint64_t snapshot_stride, uint32_t capture_tokens);
 int nemo_gdp_conv_direct(const float* q, const float* k, const float* v,
                          const float* weight, float* state, float* out,
-                         uint32_t n, float* snapshots,
-                         uint64_t snapshot_stride, uint32_t capture_tokens);
+                         uint32_t n, float* snapshots, uint64_t snapshot_stride,
+                         uint32_t capture_tokens);
 
 /* Split convolved q/k/v into normalized prep buffers. */
 int nemo_gdp_prep(const float* mixed, const float* alpha,
@@ -267,8 +264,8 @@ int nemo_iq_gemv_experts(int type, const uint8_t* w, uint64_t expert_bytes,
                          uint32_t m, uint32_t k);
 /* Grouped GGUF expert GEMV over prep_routes output: reuses each expert's
  * weights across up to four routes per pass. type is 39 (MXFP4) or 16/17/18. */
-int nemo_gguf_experts_grouped(int type, const uint8_t* w,
-                              uint64_t expert_bytes, const int32_t* offsets,
+int nemo_gguf_experts_grouped(int type, const uint8_t* w, uint64_t expert_bytes,
+                              const int32_t* offsets,
                               const int32_t* sorted_slots,
                               const int32_t* active_experts,
                               const uint32_t* active_count, uint32_t slots,
@@ -278,15 +275,14 @@ int nemo_gguf_experts_grouped(int type, const uint8_t* w,
  * reuses each expert's weights across up to 64 routed tokens per pass.
  * type is 39 (MXFP4) or 16/17/18 (IQ2_XXS/IQ2_XS/IQ3_XXS). */
 int nemo_gguf_experts_wmma(int type, const uint8_t* w, uint64_t expert_bytes,
-                           const int32_t* offsets,
-                           const int32_t* sorted_slots,
+                           const int32_t* offsets, const int32_t* sorted_slots,
                            const int32_t* active_experts,
                            const uint32_t* active_count, uint32_t slots,
                            const float* x, uint32_t x_slot, uint32_t x_div,
                            float* y, uint32_t m, uint32_t k);
 int nemo_f32_to_f16_rows(const float* in, uint16_t* out, uint64_t count);
-int nemo_f32_to_f16_rows_strided(const float* in, uint16_t* out,
-                                 uint64_t rows, uint32_t cols, uint32_t ld);
+int nemo_f32_to_f16_rows_strided(const float* in, uint16_t* out, uint64_t rows,
+                                 uint32_t cols, uint32_t ld);
 int nemo_f16_to_f32_rows(const uint16_t* in, float* out, uint64_t count);
 int nemo_relu_sqr_clamp_f16(uint16_t* x, uint64_t count, float limit);
 int nemo_iq_build_tiles(const int32_t* offsets, const int32_t* active,

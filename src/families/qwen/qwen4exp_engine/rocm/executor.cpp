@@ -591,7 +591,9 @@ void Session::Reset(bool reuse_scratch) {
   }
 }
 
-const float* Executor::DeviceLogits() const noexcept { return s_.logits; }
+const float* Executor::DeviceLogits() const noexcept {
+  return s_.logits;
+}
 
 Executor::~Executor() {
   // Readers write pinned staging memory; drain them before freeing it,
@@ -1482,8 +1484,7 @@ bool Executor::EnsureNpuBuffers() const {
       npu_a_lo_.clear();
       npu_c_.clear();
       npu_c_lo_.clear();
-      std::fprintf(stderr, "NPU buffers unavailable: %s\n",
-                   npu_error.c_str());
+      std::fprintf(stderr, "NPU buffers unavailable: %s\n", npu_error.c_str());
       break;
     }
     npu_a_.push_back(a);

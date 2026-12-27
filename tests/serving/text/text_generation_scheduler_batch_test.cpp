@@ -124,8 +124,20 @@ TEST_CASE("TestGenerationTraceRecordsPromptAndOutput") {
       failed = true;
     }
   }
+  control->throw_advance_label = std::nullopt;
+  control->eos_after = 0;
+  {
+    const Trace::RequestScope scope("r44");
+    (void)scheduler->Submit({5}, 2, sampling).Wait();
+  }
+  control->throw_held_text_label = 6;
+  try {
+    (void)scheduler->Submit({6}, 2, sampling).Wait();
+    failed = false;
+  } catch (const std::runtime_error&) {
+  }
   Trace::Close();
-  Expect(failed, "the injected runner failure reaches the consumer");
+  Expect(failed, "the injected runner failures reach the consumer");
 
   std::vector<gufo::json::Value> records;
   {
@@ -135,7 +147,7 @@ TEST_CASE("TestGenerationTraceRecordsPromptAndOutput") {
     }
   }
   fs::remove(path);
-  Expect(records.size() == 2, "one generation record per request");
+  Expect(records.size() == 4, "one generation record per request");
   const auto& record = records.front();
   Expect(record.member_str("event") == "generation" &&
              record.member_str("request") == "r42",
@@ -159,7 +171,15 @@ TEST_CASE("TestGenerationTraceRecordsPromptAndOutput") {
              record.member_str("finish") == "length" &&
              record.find("error") == nullptr,
          "the record carries the cache outcome and finish");
-  const auto& failure = records.back();
+  Expect(record.find("stop_token") == nullptr,
+         "a response cut by its limit has no stop token");
+  Expect(records[2].member_str("finish") == "stop" &&
+             records[2].member_size("stop_token") == 77,
+         "a stopped one records which token ended it");
+  Expect(records[3].member_str("error") == "injected held text failure" &&
+             records[3].find("stop_token") == nullptr,
+         "one that fails after its stop token records the failure alone");
+  const auto& failure = records[1];
   Expect(failure.member_str("request") == "r43" &&
              failure.member_str("prompt") == "9" &&
              failure.member_str("error") == "injected scheduler runner failure",
@@ -305,8 +325,9 @@ TEST_CASE("TestPreviewedStopsJoinPlainBatch") {
   const auto rb = b.Wait();
   Expect(ra.tokens.empty() && rb.tokens.empty() &&
              ra.finish_reason == Finish::kStop &&
-             rb.finish_reason == Finish::kStop,
-         "previewed stops end their requests");
+             rb.finish_reason == Finish::kStop && ra.stop_token == 77u &&
+             rb.stop_token == 77u,
+         "previewed stops end their requests and are named");
   Expect(ra.logprobs.size() == 1 && rb.logprobs.size() == 1,
          "each previewed stop publishes its terminal logprobs once");
 }
@@ -414,6 +435,67 @@ TEST_CASE("TestBatchFailureIsolation") {
   }
 }
 
+// The client leaves during the batch step in which its row fails: it asked to
+// stop, so the request ends as cancelled, not with the model's error.
+TEST_CASE("TestClientLeavesDuringAFailingStep") {
+  for (const bool speculative : {false, true}) {
+    auto control = std::make_shared<FakeControl>();
+    control->multi_token_decode = speculative;
+    control->batched_multi_token_decode = speculative;
+    control->supports_batched_advance = true;
+    control->block_prefill_label = 1;
+    control->block_advance_label = 1;
+    control->throw_advance_label = 1;
+    auto scheduler = MakeScheduler(control, 2);
+    auto leaving = scheduler->Submit({1}, 12, 0.0F);
+    control->WaitForPrefill(1);
+    auto peer = scheduler->Submit({2}, 12, 0.0F);
+    control->ReleasePrefill();
+    control->WaitForAdvance(1);
+    leaving.Cancel();
+    control->ReleaseAdvance();
+    Expect(leaving.Wait().cancelled, "the request ends as cancelled");
+    Expect(peer.Wait().tokens == ExpectedTokens(2, 12),
+           "its peer keeps its trajectory");
+  }
+}
+
+// The client already has the previewed token. If the model then decodes
+// another one, the reply would not fit what was sent, so the request fails.
+TEST_CASE("TestTokenThatDiffersFromItsPreviewFailsTheRequest") {
+  class WrongPreview final : public FakeRunner {
+  public:
+    using FakeRunner::FakeRunner;
+    std::optional<TextDecodeSelection> PreviewFirstToken(
+        TextRunnerState& state,
+        gufo::sampling::SamplerState& sampler) const override {
+      auto preview = FakeRunner::PreviewFirstToken(state, sampler);
+      if (preview && RequireFakeState(state).label == 1)
+        ++preview->token;
+      return preview;
+    }
+  };
+  auto control = std::make_shared<FakeControl>();
+  control->preview_first_token = true;
+  control->snapshots = true;
+  control->multi_token_decode = true;
+  TextGenerationScheduler scheduler(
+      std::make_shared<TextRunnerPool>(std::make_shared<WrongPreview>(control),
+                                       2),
+      {});
+  bool failed = false;
+  try {
+    (void)scheduler.Submit({1, 10}, 3, 0.0F).Wait();
+  } catch (const std::exception&) {
+    failed = true;
+  }
+  Expect(control->previews.load() == 1, "the first token is previewed");
+  Expect(failed, "the request fails");
+  Expect(
+      scheduler.Submit({2, 20}, 3, 0.0F).Wait().tokens == ExpectedTokens(2, 3),
+      "a request whose preview holds is served");
+}
+
 TEST_CASE("TestBatchCompletionFailureIsolation") {
   auto control = std::make_shared<FakeControl>();
   control->supports_batched_advance = true;
@@ -435,6 +517,46 @@ TEST_CASE("TestBatchCompletionFailureIsolation") {
   Expect(result.tokens == ExpectedTokens(2, 4) &&
              result.execution_plan == "batched-w2",
          "a batch peer finishes after another lane's completion error");
+}
+
+// Publishing a decoded token can throw, here from the text of its logprobs.
+// Only the request it belongs to may fail.
+TEST_CASE("TestBatchPublicationFailureIsolation") {
+  class ThrowingRunner final : public FakeRunner {
+  public:
+    using FakeRunner::FakeRunner;
+    std::string Decode(std::span<const TextRunnerToken> tokens) const override {
+      if (tokens.size() == 1 && tokens.front() == ExpectedTokens(1, 1).front())
+        throw std::runtime_error("injected decode failure");
+      return FakeRunner::Decode(tokens);
+    }
+  };
+  auto control = std::make_shared<FakeControl>();
+  control->multi_token_decode = true;
+  control->batched_multi_token_decode = true;
+  control->supports_batched_advance = true;
+  control->block_prefill_label = 1;
+  auto scheduler = std::make_unique<TextGenerationScheduler>(
+      std::make_shared<TextRunnerPool>(
+          std::make_shared<ThrowingRunner>(control), 2),
+      TextSchedulerPolicy{});
+  gufo::sampling::SamplingConfig sampling;
+  sampling.logprobs = 1;
+  auto failed = scheduler->Submit({1}, 12, sampling);
+  control->WaitForPrefill(1);
+  auto healthy = scheduler->Submit({2}, 12, 0.0F);
+  control->ReleasePrefill();
+  bool reported = false;
+  try {
+    (void)failed.Wait();
+  } catch (const std::runtime_error& error) {
+    reported = std::string_view(error.what()) == "injected decode failure";
+  }
+  Expect(reported, "a batch member reports its own publication error");
+  const auto result = healthy.Wait();
+  Expect(result.tokens == ExpectedTokens(2, 12) &&
+             result.execution_plan == "batched-w2",
+         "a batch peer finishes after another member's publication error");
 }
 
 TEST_CASE("TestBatchDeviceLossFailsSuccessfulPeers") {
@@ -549,6 +671,31 @@ TEST_CASE("TestModelOwnedBatchMetrics") {
   // Two requests, four multi-token steps each, for both runner widths.
   Expect(gufo::server::testing::HistogramSum(rows) - before == 16,
          "multi-token decode counts one row per request per step");
+}
+
+// Decode steps of several tokens, alone and in one batch, carry the stop token
+// to the result; a failure while the response ends leaves none.
+TEST_CASE("TestMultiTokenStepsNameTheStop") {
+  using Finish = gufo::server::TextGenerationBackend::FinishReason;
+  for (const bool batched : {false, true}) {
+    auto control = std::make_shared<FakeControl>();
+    control->multi_token_decode = true;
+    control->batched_multi_token_decode = batched;
+    control->supports_batched_advance = batched;
+    control->actual_batch_width = 2;
+    control->eos_after = 4;
+    control->block_prefill_label = 1;
+    auto scheduler = MakeScheduler(control, 2);
+    auto first = scheduler->Submit({1}, 12, 0.0F);
+    control->WaitForPrefill(1);
+    auto second = scheduler->Submit({2}, 12, 0.0F);
+    control->ReleasePrefill();
+    for (const auto& result : {first.Wait(), second.Wait()})
+      Expect(result.finish_reason == Finish::kStop &&
+                 result.tokens.size() == 4 && result.stop_token == 77u &&
+                 result.physical_execution_width == (batched ? 2U : 1U),
+             "the step's stop token reaches the result");
+  }
 }
 
 TEST_CASE("TestSessionMetrics") {
@@ -699,6 +846,27 @@ TEST_CASE("TestSessionSecondsLiveAndOnFailure") {
            "a failed request keeps its session seconds and tokens, while "
            "the aggregate seconds omit it");
   }
+}
+
+// Times count from the client's request, not from its arrival here.
+TEST_CASE("TestLatencyIncludesTheTimeBeforeTheScheduler") {
+  namespace metrics = gufo::server::testing;
+  constexpr std::array kTimes = {"gufo_request_queue_seconds",
+                                 "gufo_time_to_first_token_seconds",
+                                 "gufo_e2e_request_latency_seconds"};
+  std::array<double, kTimes.size()> before{};
+  std::ranges::transform(kTimes, before.begin(), metrics::HistogramSum);
+  auto scheduler = MakeScheduler(std::make_shared<FakeControl>(), 1);
+  TextGenerationScheduler::RequestMetadata metadata;
+  metadata.request_start =
+      TextGenerationScheduler::Clock::now() - std::chrono::seconds(100);
+  const auto result =
+      scheduler->Submit({1}, 2, 0.0F, {}, false, metadata).Wait();
+  Expect(result.queue_ms >= 1e5 && result.ttft_ms >= 1e5,
+         "the result counts the time before the scheduler");
+  for (std::size_t index = 0; index < kTimes.size(); ++index)
+    Expect(metrics::HistogramSum(kTimes[index]) - before[index] >= 100.0,
+           "the metrics count the time before the scheduler");
 }
 
 TEST_CASE("TestRequestLatencyMetrics") {

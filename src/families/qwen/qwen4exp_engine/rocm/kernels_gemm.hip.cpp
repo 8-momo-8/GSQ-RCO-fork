@@ -685,16 +685,18 @@ __global__ void RoutedF16GroupedGateUpKernel(
       const bool live = r_block + c < static_cast<int>(m);
       const __half* src_g =
           w_gate + expert_off +
-          static_cast<std::size_t>(live ? r_block + c : m - 1) * k +
-          kb * BK + kq * 8;
+          static_cast<std::size_t>(live ? r_block + c : m - 1) * k + kb * BK +
+          kq * 8;
       const __half* src_u =
           w_up + expert_off +
-          static_cast<std::size_t>(live ? r_block + c : m - 1) * k +
-          kb * BK + kq * 8;
+          static_cast<std::size_t>(live ? r_block + c : m - 1) * k + kb * BK +
+          kq * 8;
       *reinterpret_cast<uint4*>(&s_wg[c][kq * 8]) =
-          live ? *reinterpret_cast<const uint4*>(src_g) : make_uint4(0u, 0u, 0u, 0u);
+          live ? *reinterpret_cast<const uint4*>(src_g)
+               : make_uint4(0u, 0u, 0u, 0u);
       *reinterpret_cast<uint4*>(&s_wu[c][kq * 8]) =
-          live ? *reinterpret_cast<const uint4*>(src_u) : make_uint4(0u, 0u, 0u, 0u);
+          live ? *reinterpret_cast<const uint4*>(src_u)
+               : make_uint4(0u, 0u, 0u, 0u);
     }
     // Activation tile: [BN][BK] halves in uint4 chunks.
 #pragma unroll
@@ -706,10 +708,10 @@ __global__ void RoutedF16GroupedGateUpKernel(
       const std::int32_t src =
           c_row < bucket_rows ? rows_in[bucket_begin + c_row] : -1;
       *reinterpret_cast<uint4*>(&s_x[tok][kq * 8]) =
-          src >= 0 ? *reinterpret_cast<const uint4*>(
-                         x + static_cast<std::size_t>(src) * k + kb * BK +
-                             kq * 8)
-                   : make_uint4(0u, 0u, 0u, 0u);
+          src >= 0
+              ? *reinterpret_cast<const uint4*>(
+                    x + static_cast<std::size_t>(src) * k + kb * BK + kq * 8)
+              : make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
 #pragma unroll
@@ -791,7 +793,8 @@ __global__ void RoutedF16GroupedDownKernel(
           static_cast<std::size_t>(live ? r_block + c : m - 1) * k + kb * BK +
           kq * 8;
       *reinterpret_cast<uint4*>(&s_w[c][kq * 8]) =
-          live ? *reinterpret_cast<const uint4*>(src_w) : make_uint4(0u, 0u, 0u, 0u);
+          live ? *reinterpret_cast<const uint4*>(src_w)
+               : make_uint4(0u, 0u, 0u, 0u);
     }
 #pragma unroll
     for (int i = 0; i < BN * BK / 8 / 256; ++i) {
@@ -802,10 +805,10 @@ __global__ void RoutedF16GroupedDownKernel(
       const std::int32_t src =
           c_row < bucket_rows ? rows_in[bucket_begin + c_row] : -1;
       *reinterpret_cast<uint4*>(&s_x[tok][kq * 8]) =
-          src >= 0 ? *reinterpret_cast<const uint4*>(
-                         x + static_cast<std::size_t>(src) * k + kb * BK +
-                             kq * 8)
-                   : make_uint4(0u, 0u, 0u, 0u);
+          src >= 0
+              ? *reinterpret_cast<const uint4*>(
+                    x + static_cast<std::size_t>(src) * k + kb * BK + kq * 8)
+              : make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
 #pragma unroll
@@ -840,9 +843,8 @@ __global__ void RoutedF16GroupedDownKernel(
   }
 }
 
-bool RoutedF16GroupedGateUp(const void* gate, const void* up,
-                            const __half* x, const std::int32_t* tiles,
-                            std::uint32_t n_tiles,
+bool RoutedF16GroupedGateUp(const void* gate, const void* up, const __half* x,
+                            const std::int32_t* tiles, std::uint32_t n_tiles,
                             const std::int32_t* pad_bounds,
                             const std::int32_t* rows_in,
                             const std::int32_t* rows_out, __half* out,
@@ -933,13 +935,12 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   constexpr int kWeightBlockBytes =
       kRawWeights ? 64 : (kC12 ? static_cast<int>(kC12BlockBytes) : 34);
   constexpr bool kRegisterWeights =
-      (kSsmConv && !kF16Weights && !kC12) ||
-      (kHcMix && !kRawWeights && !kC12);
+      (kSsmConv && !kF16Weights && !kC12) || (kHcMix && !kRawWeights && !kC12);
   // Register-held rows are decoded Q8_0 codes only.
   static_assert(!(kRegisterWeights && kRawWeights));
-  static_assert(!kRegisterWeights ||
-                (BM == 256 && (BK == 2 || (kHcMix && BK == 1)) &&
-                 WM == 8 && WN == 1));
+  static_assert(
+      !kRegisterWeights ||
+      (BM == 256 && (BK == 2 || (kHcMix && BK == 1)) && WM == 8 && WN == 1));
   constexpr int kRowTiles = BM / 16;
   constexpr int kTokTiles = BN / 16;
   constexpr int kWaveRowTiles = kRowTiles / WM;
@@ -966,8 +967,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   constexpr int kGateChunks =
       kHcMix ? (2 * 4 * 16 * ((BM / 4) + 1) * sizeof(float) / sizeof(uint4))
              : 0;
-  constexpr int kLdsGemm = kLdsChunks < kTransposeChunks ? kTransposeChunks
-                                                          : kLdsChunks;
+  constexpr int kLdsGemm =
+      kLdsChunks < kTransposeChunks ? kTransposeChunks : kLdsChunks;
   constexpr int kLdsStorage = kLdsGemm < kGateChunks ? kGateChunks : kLdsGemm;
   __shared__ __attribute__((aligned(16))) uint4 s_lds[kLdsStorage];
   auto* s_a = reinterpret_cast<uint4(*)[BM][4]>(s_lds);
@@ -1075,11 +1076,11 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         const std::uint8_t* blk;
         if constexpr (kHcMix && kRegisterWeights) {
           const int kb_src = live ? kb : (num_kb - 1);
-          blk = w_bytes +
-                ((static_cast<std::size_t>(r_block / BM) * num_kb + kb_src) *
-                     BM +
-                 static_cast<std::size_t>(tid)) *
-                    34;
+          blk =
+              w_bytes +
+              ((static_cast<std::size_t>(r_block / BM) * num_kb + kb_src) * BM +
+               static_cast<std::size_t>(tid)) *
+                  34;
         } else {
           blk = a_ptr[p] +
                 (static_cast<std::size_t>(live ? kb : (num_kb - 1)) * 34);
@@ -1307,14 +1308,14 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
             }
           }
         }
-      if constexpr (kPipeline) {
-        if (kb0 + BK < num_kb) {
-          commit_stage(stage_buf ^ 1);
+        if constexpr (kPipeline) {
+          if (kb0 + BK < num_kb) {
+            commit_stage(stage_buf ^ 1);
+          }
+          stage_buf ^= 1;
+          __syncthreads();
         }
-        stage_buf ^= 1;
-        __syncthreads();
       }
-    }
     } else {
       fetch_stage(0);
       for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
@@ -1349,7 +1350,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           } else {
 #pragma unroll
             for (int i = 0; i < kWaveRowTiles; ++i) {
-              const int row = (((wave_row * kWaveRowTiles) + i) * 16) + sub_lane;
+              const int row =
+                  (((wave_row * kWaveRowTiles) + i) * 16) + sub_lane;
               uint4 c[4];
 #pragma unroll
               for (int q = 0; q < 4; ++q) {
@@ -1890,10 +1892,11 @@ bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
 // tile] layout read by the register-weight kernel, so adjacent lanes fetch
 // adjacent rows. Each row's scale and codes stay together.
 __global__ void HcFragUpQ8Kernel(const std::uint8_t* __restrict__ src,
-                                std::uint8_t* __restrict__ dst,
-                                std::uint32_t m, std::uint32_t num_kb) {
+                                 std::uint8_t* __restrict__ dst,
+                                 std::uint32_t m, std::uint32_t num_kb) {
   const std::uint32_t p = blockIdx.x * blockDim.x + threadIdx.x;
-  if (p >= m) return;
+  if (p >= m)
+    return;
   const std::uint32_t quarter = m / 4U;
   const std::uint32_t stream = p / quarter;
   const std::uint32_t h = p - stream * quarter;
@@ -1903,8 +1906,7 @@ __global__ void HcFragUpQ8Kernel(const std::uint8_t* __restrict__ src,
   const std::uint8_t* s = src + static_cast<std::size_t>(p) * num_kb * 34U;
 #pragma unroll
   for (std::uint32_t kb = 0; kb < num_kb; ++kb) {
-    const std::uint32_t di =
-        ((tile * num_kb + kb) * 256U + row_in) * 34U;
+    const std::uint32_t di = ((tile * num_kb + kb) * 256U + row_in) * 34U;
     std::uint8_t* d = dst + di;
     const std::uint8_t* sb = s + kb * 34U;
     const auto* sd = reinterpret_cast<const std::uint16_t*>(sb);
@@ -1933,21 +1935,21 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
   const dim3 grid((n_tokens + 127) / 128, 4 * hidden / 256);
   const std::uint32_t m = 4 * hidden;
   const std::uint32_t num_kb = rank / 32;
-  const std::size_t ordered_bytes =
-      static_cast<std::size_t>(m) * num_kb * 34U;
+  const std::size_t ordered_bytes = static_cast<std::size_t>(m) * num_kb * 34U;
   // Per-thread scratch for this call's fragment-order weight copy; grown
   // shapes release the previous block before reallocating.
   static thread_local void* ordered = nullptr;
   static thread_local std::size_t ordered_cap = 0;
   if (ordered_cap < ordered_bytes) {
-    if (ordered != nullptr) (void)hipFree(ordered);
+    if (ordered != nullptr)
+      (void)hipFree(ordered);
     ordered = nullptr;
-    if (hipMalloc(&ordered, ordered_bytes) != hipSuccess) return false;
+    if (hipMalloc(&ordered, ordered_bytes) != hipSuccess)
+      return false;
     ordered_cap = ordered_bytes;
   }
-  hipLaunchKernelGGL(HcFragUpQ8Kernel, dim3((m + 255) / 256),
-                     dim3(kThreads), 0, stream,
-                     static_cast<const std::uint8_t*>(up),
+  hipLaunchKernelGGL(HcFragUpQ8Kernel, dim3((m + 255) / 256), dim3(kThreads), 0,
+                     stream, static_cast<const std::uint8_t*>(up),
                      static_cast<std::uint8_t*>(ordered), m, num_kb);
   if (grid.y == 32) {
     // Qwen4-35B-A3B's 8192 rows: all 32 row tiles of a token tile in launch

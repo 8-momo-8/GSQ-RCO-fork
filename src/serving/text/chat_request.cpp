@@ -11,11 +11,9 @@
 
 #include "src/platform/ffi/cpp/rust_callback.hpp"
 #include "src/runtime/constraint/json_constraint.hpp"
-#include "src/serving/api/responses_logprobs.hpp"
-#include "src/serving/text/logprobs.hpp"
+#include "src/serving/text/reasoning_abi.hpp"
 #include "src/serving/text/response_format.hpp"
 #include "src/serving/text/sampling_request.hpp"
-#include "src/serving/text/stop_sequences.hpp"
 
 namespace gufo::server {
 namespace {
@@ -60,38 +58,6 @@ static_assert(static_cast<int>(ChatRequest::ToolChoice::kNone) ==
               GUFO_CHAT_TOOL_CHOICE_NONE);
 static_assert(static_cast<int>(ChatRequest::ToolChoice::kRequired) ==
               GUFO_CHAT_TOOL_CHOICE_REQUIRED);
-
-// Each enum value as the C ABI names it; -Wswitch flags a value added to the
-// C++ enum without one.
-GufoChatEffort ToC(ReasoningEffort effort) {
-  switch (effort) {
-    case ReasoningEffort::kMinimal:
-      return GUFO_CHAT_EFFORT_MINIMAL;
-    case ReasoningEffort::kLow:
-      return GUFO_CHAT_EFFORT_LOW;
-    case ReasoningEffort::kMedium:
-      return GUFO_CHAT_EFFORT_MEDIUM;
-    case ReasoningEffort::kHigh:
-      return GUFO_CHAT_EFFORT_HIGH;
-    case ReasoningEffort::kXHigh:
-      return GUFO_CHAT_EFFORT_XHIGH;
-    case ReasoningEffort::kMax:
-      return GUFO_CHAT_EFFORT_MAX;
-  }
-  throw std::logic_error("unknown reasoning effort");
-}
-
-GufoChatToolChoice ToC(ChatRequest::ToolChoice choice) {
-  switch (choice) {
-    case ChatRequest::ToolChoice::kAuto:
-      return GUFO_CHAT_TOOL_CHOICE_AUTO;
-    case ChatRequest::ToolChoice::kNone:
-      return GUFO_CHAT_TOOL_CHOICE_NONE;
-    case ChatRequest::ToolChoice::kRequired:
-      return GUFO_CHAT_TOOL_CHOICE_REQUIRED;
-  }
-  throw std::logic_error("unknown tool choice");
-}
 
 ReasoningEffort EffortFrom(std::int64_t value) {
   switch (value) {
@@ -148,20 +114,6 @@ std::optional<bool> Thinking(std::int32_t argument) {
   return argument != 0;
 }
 
-GufoChatReasoning ToC(const ReasoningOptions& options) {
-  const auto flag = [](const std::optional<bool>& value) -> std::int32_t {
-    return value ? static_cast<std::int32_t>(*value) : GUFO_CHAT_UNSET;
-  };
-  return {
-      .enabled = flag(options.enabled),
-      .effort = options.effort ? static_cast<std::int32_t>(ToC(*options.effort))
-                               : GUFO_CHAT_UNSET,
-      .preserve_thinking = flag(options.preserve_thinking),
-      .has_budget = static_cast<std::uint8_t>(options.budget_tokens ? 1 : 0),
-      .budget_tokens = options.budget_tokens.value_or(0),
-  };
-}
-
 // One decode: the hooks, the request the helpers and the emitted steps
 // build, and why it stopped.
 struct Decoder {
@@ -173,7 +125,7 @@ struct Decoder {
   core::ImageReadBudget& budget;
   DecodedChatRequest pending;
   std::vector<std::shared_ptr<const std::vector<std::uint8_t>>> images;
-  std::optional<HttpResponse> rejection;
+  std::optional<RefusedRequest> rejection;
   std::string rejection_message;
   std::string namespace_key;
   core::ffi::CallbackFailure failure;
@@ -208,29 +160,15 @@ struct Decoder {
     return 0;
   }
 
-  int Reject(HttpResponse response) {
+  int Reject(RefusedRequest response) {
     rejection = std::move(response);
     return GUFO_CHAT_HOST_REJECTED;
   }
 
-  // The last value a helper got; Chat's sampling and logprobs helpers read
-  // the same body view.
-  std::string parsed_text;
-  json::Value parsed_value;
-
-  const json::Value* Parse(std::string_view text) {
-    if (text.empty())
-      return nullptr;
-    if (text != parsed_text) {
-      parsed_value = json::parse(text);
-      parsed_text = text;
-    }
-    return &parsed_value;
-  }
-
   int Field(GufoChatHostField field, std::int32_t argument,
             std::string_view text) {
-    const json::Value* found = Parse(text);
+    const json::Value parsed = text.empty() ? json::Value() : json::parse(text);
+    const json::Value* found = text.empty() ? nullptr : &parsed;
     auto& chat = pending.chat;
     switch (field) {
       case GUFO_CHAT_FIELD_RESPONSE_FORMAT:
@@ -249,48 +187,6 @@ struct Decoder {
               ChatRejection(400, error.what(), "invalid_response_format"));
         }
         return GUFO_CHAT_HOST_OK;
-      case GUFO_CHAT_FIELD_STOP:
-        if (const auto error = ParseStopSequences(
-                found, StopSequenceFormat::kOpenAi, &chat.stop_sequences))
-          return Reject(ChatRejection(400, *error, "invalid_stop"));
-        return GUFO_CHAT_HOST_OK;
-      case GUFO_CHAT_FIELD_SAMPLING: {
-        sampling::SamplingConfig parsed;
-        if (const auto error = ParseSamplingConfig(
-                *found,
-                environment.sampling_defaults.Resolve(Thinking(argument)),
-                &parsed))
-          return Reject(
-              ChatRejection(400, error->message, error->code.c_str()));
-        pending.sampling = parsed;
-        return GUFO_CHAT_HOST_OK;
-      }
-      case GUFO_CHAT_FIELD_LOGPROBS:
-        if (const auto error = ParseLogprobs(*found, true, &pending.sampling))
-          return Reject(
-              ChatRejection(400, error->message, error->code.c_str()));
-        return GUFO_CHAT_HOST_OK;
-      case GUFO_CHAT_FIELD_RESPONSES_OPTIONS:
-      case GUFO_CHAT_FIELD_MESSAGES_OPTIONS: {
-        if (!environment.compatibility)
-          throw std::logic_error("chat decode needs a compatibility check");
-        std::size_t max_tokens = 0;
-        const auto api = field == GUFO_CHAT_FIELD_RESPONSES_OPTIONS
-                             ? ChatApi::kResponses
-                             : ChatApi::kMessages;
-        if (auto error =
-                environment.compatibility(api, *found, Thinking(argument),
-                                          &max_tokens, &pending.sampling))
-          return Reject(std::move(*error));
-        pending.max_tokens = max_tokens;
-        if (api == ChatApi::kResponses) {
-          if (const auto error =
-                  ParseResponsesLogprobs(*found, &pending.sampling))
-            return Reject(ChatRejection(400, UpToNul(error->message),
-                                        error->code.c_str()));
-        }
-        return GUFO_CHAT_HOST_OK;
-      }
       case GUFO_CHAT_FIELD_TEXT_FORMAT:
         try {
           chat.response_format = ParseResponseFormat(found, true);
@@ -306,13 +202,16 @@ struct Decoder {
               ChatRejection(400, error.what(), "invalid_response_format"));
         }
         return GUFO_CHAT_HOST_OK;
-      case GUFO_CHAT_FIELD_STOP_SEQUENCES:
-        if (const auto error = ParseStopSequences(
-                found, StopSequenceFormat::kAnthropic, &chat.stop_sequences))
-          return Reject(ChatRejection(400, UpToNul(*error), "invalid_request"));
-        return GUFO_CHAT_HOST_OK;
     }
     throw std::logic_error("unknown chat host field");
+  }
+
+  int Sampling(std::int32_t thinking, const GufoChatSampling& options) {
+    auto config = environment.sampling_defaults.Resolve(Thinking(thinking));
+    if (const auto error = ApplySampling(options, &config))
+      return Reject(ChatRejection(400, error->message, error->code));
+    pending.sampling = std::move(config);
+    return GUFO_CHAT_HOST_OK;
   }
 
   tokenization::ChatMessage& Message() {
@@ -358,6 +257,15 @@ struct Decoder {
         return;
       case GUFO_CHAT_OP_INCLUDE_USAGE:
         pending.include_usage = on;
+        return;
+      case GUFO_CHAT_OP_STOP:
+        chat.stop_sequences.push_back(std::move(text));
+        return;
+      case GUFO_CHAT_OP_LOGPROBS:
+        pending.sampling.logprobs =
+            event.integer < 0
+                ? std::nullopt
+                : std::optional(static_cast<std::uint32_t>(event.integer));
         return;
       case GUFO_CHAT_OP_CACHE_PROMPT:
         chat.cache_prompt = on;
@@ -513,6 +421,12 @@ constexpr GufoChatHost kHost{
         return decoder.Field(field, argument, Text(text, len));
       });
     },
+    .sampling = [](void* context, std::int32_t thinking,
+                   const GufoChatSampling* options) noexcept -> int {
+      return core::ffi::Call<Decoder>(context, -1, [&](Decoder& decoder) {
+        return decoder.Sampling(thinking, *options);
+      });
+    },
     .emit = [](void* context, const GufoChatEvent* event) noexcept -> int {
       return core::ffi::Call<Decoder>(context, 1, [&](Decoder& decoder) {
         decoder.Emit(*event);
@@ -559,88 +473,46 @@ bool Run(GufoChatApi api, std::string_view body,
   throw std::logic_error("chat decoder failed");
 }
 
-// The hooks the fragments use: the image reader and schema compiler.
-const ChatDecodeEnvironment& FragmentEnvironment() {
-  static const ChatDecodeEnvironment environment = [] {
-    ChatDecodeEnvironment hooks;
-    hooks.read_image = [](std::string_view url, core::ImageReadBudget& budget) {
-      return core::ReadImageUrl(url, budget);
-    };
-    hooks.compile_schema = [](const json::Value& schema) {
-      (void)sampling::JsonConstraint::Compile(schema, true);
-    };
-    return hooks;
-  }();
-  return environment;
-}
-
-// Decodes a fragment of the request `chat` holds.
-std::optional<HttpResponse> DecodeFragment(GufoChatApi api,
-                                           const json::Value& body,
-                                           ChatRequest* chat) {
-  core::ImageReadBudget budget;
-  Decoder decoder(FragmentEnvironment(), budget);
-  decoder.pending.chat = *chat;
-  std::vector<GufoChatBytes> names;
-  names.reserve(chat->tools.size());
-  for (const auto& tool : chat->tools)
-    names.push_back({Bytes(tool.name), tool.name.size()});
-  const GufoChatDefaults defaults{
-      .model_id = {},
-      .reasoning = ToC(chat->reasoning),
-      .tool_names = names.data(),
-      .tool_name_count = names.size(),
-      .tool_choice = ToC(chat->tool_choice),
-      .lora_count = 0,
-  };
-  if (!Run(api, body.dump(json::Value::Numbers::kAsParsed), defaults, decoder))
-    return std::move(decoder.rejection);
-  *chat = std::move(decoder.pending.chat);
-  return std::nullopt;
-}
-
 }  // namespace
 
-HttpResponse ChatRejection(int status, std::string message,
-                           std::string_view code) {
+RefusedRequest ChatRejection(int status, std::string message,
+                             std::string_view code) {
   json::Value response = json::Value::object();
   json::Value error = json::Value::object();
   error["message"] = std::move(message);
   error["type"] = "invalid_request_error";
   error["code"] = std::string(code);
   response["error"] = std::move(error);
-  HttpResponse rejection;
+  RefusedRequest rejection;
   rejection.status = status;
-  rejection.reason = status == 404 ? "Not Found" : "Bad Request";
   rejection.body = response.dump();
   return rejection;
 }
 
-ChatDecodeEnvironment ChatEnvironment(const TextGenerationBackend& backend) {
-  const auto capabilities = backend.request_capabilities();
+ChatDecodeEnvironment ChatEnvironment(const ModelRecord& served,
+                                      const ReasoningOptions& reasoning,
+                                      const SamplingDefaults& sampling) {
   return {
-      .model_id = backend.model_id(),
-      .accepts_images = capabilities.images,
-      .lora_count = capabilities.lora_count,
-      .reasoning_defaults = backend.reasoning_defaults(),
-      .sampling_defaults = backend.sampling_defaults(),
+      .model_id = std::string(served.name()),
+      .accepts_images = served.settings().images,
+      .lora_count = served.settings().lora_count,
+      .reasoning_defaults = reasoning,
+      .sampling_defaults = sampling,
       .serves_model =
-          [&backend](std::string_view name) {
-            return backend.serves_model(name);
-          },
+          [served](std::string_view name) { return served.Serves(name); },
       .read_image =
           [](std::string_view url, core::ImageReadBudget& budget) {
             return core::ReadImageUrl(url, budget);
           },
       .compile_schema =
-          [](const json::Value& schema) {
-            (void)sampling::JsonConstraint::Compile(schema, true);
+          [work = sampling::JsonConstraint::RequestWork()](
+              const json::Value& schema) mutable {
+            (void)sampling::JsonConstraint::Compile(schema, true, false, &work);
           },
-      .compatibility = {},
   };
 }
 
-std::optional<HttpResponse> DecodeChatRequest(
+std::optional<RefusedRequest> DecodeChatRequest(
     ChatApi api, std::string_view body,
     const ChatDecodeEnvironment& environment, DecodedChatRequest* output) {
   core::ImageReadBudget budget;
@@ -650,10 +522,8 @@ std::optional<HttpResponse> DecodeChatRequest(
   const GufoChatDefaults defaults{
       .model_id = {Bytes(environment.model_id), environment.model_id.size()},
       .reasoning = ToC(environment.reasoning_defaults),
-      .tool_names = nullptr,
-      .tool_name_count = 0,
-      .tool_choice = GUFO_CHAT_TOOL_CHOICE_AUTO,
       .lora_count = environment.lora_count,
+      .max_tokens = environment.sampling_defaults.max_tokens,
   };
   const GufoChatApi raw = api == ChatApi::kChat        ? GUFO_CHAT_API_CHAT
                           : api == ChatApi::kResponses ? GUFO_CHAT_API_RESPONSES
@@ -662,53 +532,6 @@ std::optional<HttpResponse> DecodeChatRequest(
     return std::move(decoder.rejection);
   *output = std::move(decoder.pending);
   return std::nullopt;
-}
-
-std::optional<HttpResponse> DecodeLora(
-    std::string_view body, std::size_t count,
-    std::vector<ext::TextLoraScale>* output) {
-  core::ImageReadBudget budget;
-  Decoder decoder(FragmentEnvironment(), budget);
-  GufoChatDefaults defaults{};
-  defaults.reasoning = ToC(ReasoningOptions{});
-  defaults.lora_count = count;
-  if (!Run(GUFO_CHAT_FRAGMENT_LORA, body, defaults, decoder))
-    return std::move(decoder.rejection);
-  *output = std::move(decoder.pending.chat.lora);
-  return std::nullopt;
-}
-
-std::optional<HttpResponse> DecodeResponseControls(const json::Value& body,
-                                                   ChatRequest* chat) {
-  return DecodeFragment(GUFO_CHAT_FRAGMENT_RESPONSE_CONTROLS, body, chat);
-}
-
-std::optional<HttpResponse> DecodeAnthropicToolControls(const json::Value& body,
-                                                        ChatRequest* chat) {
-  return DecodeFragment(GUFO_CHAT_FRAGMENT_ANTHROPIC_TOOLS, body, chat);
-}
-
-bool DecodeResponseItem(const json::Value& item,
-                        tokenization::ChatMessage* message,
-                        core::ImageReadBudget& budget, std::string* error) {
-  Decoder decoder(FragmentEnvironment(), budget);
-  const GufoChatDefaults defaults{
-      .model_id = {},
-      .reasoning = ToC(ReasoningOptions{}),
-      .tool_names = nullptr,
-      .tool_name_count = 0,
-      .tool_choice = GUFO_CHAT_TOOL_CHOICE_AUTO,
-      .lora_count = 0,
-  };
-  if (!Run(GUFO_CHAT_FRAGMENT_RESPONSE_ITEM,
-           item.dump(json::Value::Numbers::kAsParsed), defaults, decoder)) {
-    *error = std::move(decoder.rejection_message);
-    return false;
-  }
-  if (decoder.pending.chat.messages.size() != 1)
-    throw std::logic_error("chat decoder gave no Responses message");
-  *message = std::move(decoder.pending.chat.messages.front());
-  return true;
 }
 
 }  // namespace gufo::server

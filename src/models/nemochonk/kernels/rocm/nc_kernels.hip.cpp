@@ -1,13 +1,13 @@
 // NemoChonk device kernels (see nemochonk_kernels.hpp). Compiled without
 // -ffast-math: every sum below has one fixed order, which is what makes a
 // row's result independent of the rows that share its launch.
+#include "src/models/nemochonk/kernels/rocm/nc_kernels.hpp"
+
 #include <hip/hip_runtime.h>
 
 #include <cfloat>
 #include <cmath>
 #include <stdexcept>
-
-#include "src/models/nemochonk/kernels/rocm/nc_kernels.hpp"
 
 namespace gufo::models::nemochonk::nc {
 
@@ -211,8 +211,7 @@ __global__ __launch_bounds__(256) void CopyRegionsKernel(CopyList list) {
   const float4* src = reinterpret_cast<const float4*>(list.src[r]);
   float4* dst = reinterpret_cast<float4*>(list.dst[r]);
   const unsigned n = list.floats[r] / 4;
-  for (unsigned i = blockIdx.x * 256 + threadIdx.x; i < n;
-       i += gridDim.x * 256)
+  for (unsigned i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256)
     dst[i] = src[i];
 }
 
@@ -221,8 +220,8 @@ __global__ void RequantQ4Kernel(const std::int8_t* __restrict__ q8,
                                 const __half* __restrict__ d8, int k, int ldq,
                                 std::uint8_t* __restrict__ qs,
                                 __half* __restrict__ d, std::size_t blocks) {
-  const std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) +
-                        threadIdx.x;
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
   if (i >= blocks)
     return;
   const int kb = k / 32;
@@ -1741,11 +1740,11 @@ void CopyRegions(hipStream_t s, const CopyList& list) {
 
 void GemvQ4(hipStream_t s, const Q4Matrix& w, const float* x, float* y) {
   GemvQ4Kernel<<<Blocks(w.n, kGemvWaves * 2), 256, 0, s>>>(w.qs, w.d, w.n, w.k,
-                                                          x, y);
+                                                           x, y);
 }
 
-void RequantQ4(hipStream_t s, const Q8Matrix& src, std::uint8_t* qs,
-               __half* d, int n) {
+void RequantQ4(hipStream_t s, const Q8Matrix& src, std::uint8_t* qs, __half* d,
+               int n) {
   const std::size_t blocks = static_cast<std::size_t>(n) * (src.k / 32);
   RequantQ4Kernel<<<Blocks(blocks, 256), 256, 0, s>>>(src.qs, src.d, src.k,
                                                       src.ldq, qs, d, blocks);
@@ -2003,8 +2002,7 @@ void MoeUp(hipStream_t s, const Mxfp4Experts& up, const float* latent,
            const std::int32_t* ids, float* h, int rows) {
   if (rows > 0)
     MoeUpKernel<<<dim3(kExpertFf / kWave, kUsed, rows), kMoeUpWaves * kWave, 0,
-                  s>>>(
-        up.qs, up.e, latent, ids, h);
+                  s>>>(up.qs, up.e, latent, ids, h);
 }
 
 void MoeDown(hipStream_t s, const Mxfp4Experts& down, const float* h,
@@ -2012,11 +2010,10 @@ void MoeDown(hipStream_t s, const Mxfp4Experts& down, const float* h,
              const float* norm_w, float* latn, int ldo, float eps, int rows) {
   if (rows <= 0)
     return;
-  MoeDownKernel<<<dim3(kLatent / kWave, kUsed, rows),
-                  kMoeDownWaves * kWave, 0, s>>>(down.qs, down.e,
-                                                               h, ids, yslot);
+  MoeDownKernel<<<dim3(kLatent / kWave, kUsed, rows), kMoeDownWaves * kWave, 0,
+                  s>>>(down.qs, down.e, h, ids, yslot);
   MoeCombineNormKernel<<<rows, 256, 0, s>>>(yslot, weights, norm_w, latn, ldo,
-                                             eps);
+                                            eps);
 }
 
 void ArgmaxRows(hipStream_t s, const float* x, int ld, int n, int rows,

@@ -55,8 +55,17 @@ curl -s http://127.0.0.1:8080/lora-adapters \
 
 ### Speed and cache
 
-- Requests with different selections decode in separate passes. While an
-  adapted request decodes, a stock request on the same server waits for its
+- With one eligible adapter, text-only requests at different scales, including
+  stock, decode together. This needs Strix Halo, Qwen4-35B-A3B UD-Q4_K_XL with
+  the Q8_0 MTP head and native context, and a rank-2 adapter with half-precision
+  factors that changes only `attn_output`, `ssm_out`, `ffn_down_shexp` and
+  `ffn_down_exps`.
+- You can leave the `mmproj` vision sidecar beside the model; Gufo loads it
+  automatically. A request with images, including images in cached conversation
+  history, never shares a pass with a different scale.
+- In every other configuration, including steering vectors and several
+  registered adapters, different selections decode in separate passes. While
+  an adapted request decodes, a stock request on the same server waits for its
   pass, so its decode rate roughly halves.
 - Each selection has its own [cache](cache.md): a prompt cached with one
   selection is never reused by another. Keep a conversation on one selection.
@@ -119,6 +128,27 @@ gufo serve image --model "$MODEL" \
 - `--lora NAME=PATH` registers a file; names use `A-Z a-z 0-9 . _ -`, up to
   64 characters. An unsupported file stops the server and names the tensor.
 - `--lora-default NAME:SCALE` adds an adapter to requests that don't choose.
+
+Few-step LoRAs are trained for a specific **noise schedule**: one noise level
+per step. On the default schedule they can lose detail, so register the schedule
+their publisher gives, then send requests with that LoRA and no `steps`:
+
+```sh
+gufo serve image --model "$MODEL" \
+  --lora lightning=/models/loras/Qwen-Image-2.1-Lightning.safetensors \
+  --lora-sigmas lightning:shift:1,0.75,0.5,0.25
+```
+
+| LoRA | Steps | `--lora-sigmas` value after `NAME:` |
+| --- | --- | --- |
+| `lightx2v/Qwen-Image-2.1-Lightning` | 4 | `shift:1,0.75,0.5,0.25` |
+| `Viggle/Qwen-Image-2.1-viggle-turbo`, v0.3 6-step | 6 | `shift:1,0.9375,0.875,0.75,0.5,0.25` |
+| `linoyts/Qwen-Image-2.1-DMD2-2steps` | 2 | `1,0.5` |
+
+`shift:` adapts the values to the image size, as Diffusers does with
+`use_dynamic_shifting`; leave it out when the publisher turns that off. The
+values start at 1 and decrease. Other values of `steps` return HTTP 400, also
+from `--steps-default`, and so do two LoRAs with different schedules.
 
 Generation and edit requests accept `loras`, applied in order:
 

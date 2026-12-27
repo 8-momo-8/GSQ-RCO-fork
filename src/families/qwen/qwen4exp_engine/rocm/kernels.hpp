@@ -801,25 +801,22 @@ bool GdnCommitTree(float* state, const float* updates, float* conv_state,
 /// speculative snapshots.
 /// With `tail.weights` the last GdnZTail::kRows are absent from each `z`
 /// row. This requires fused decode with 2..8 tokens and F16 alpha/beta.
-bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
-                   std::uint32_t z_stride, const float* alpha_beta,
-                   const float* conv_w, const float* a, const float* dt,
-                   const float* norm_w, float* conv_state, float* conv_scratch,
-                   float* qn, float* kn, float* raw, float* state, float* out,
-                   void* out_q8, RollbackRows state_snapshots,
-                   RollbackRows conv_snapshots, std::uint32_t n_tokens,
-                   std::uint32_t k_heads, std::uint32_t v_heads,
-                   std::uint32_t d, std::uint32_t kernel, bool row_split,
-                   bool convolved, float eps, hipStream_t stream,
-                   __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
-                   std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
-                   hipEvent_t z_ready = nullptr, void* fused_state = nullptr,
-                   GdnAlphaBeta projection = {}, GdnPending pending = {},
-                   GdnZTail tail = {},
-                   const std::uint8_t* const* z_streams = nullptr,
-                   std::uint32_t z_stream_stride = 0,
-                   std::uint32_t z_stream_tokens = 0,
-                   std::uint32_t z_stream_col0 = 0);
+bool GatedDeltaNet(
+    const float* qkv, std::uint32_t qkv_stride, const float* z,
+    std::uint32_t z_stride, const float* alpha_beta, const float* conv_w,
+    const float* a, const float* dt, const float* norm_w, float* conv_state,
+    float* conv_scratch, float* qn, float* kn, float* raw, float* state,
+    float* out, void* out_q8, RollbackRows state_snapshots,
+    RollbackRows conv_snapshots, std::uint32_t n_tokens, std::uint32_t k_heads,
+    std::uint32_t v_heads, std::uint32_t d, std::uint32_t kernel,
+    bool row_split, bool convolved, float eps, hipStream_t stream,
+    __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
+    std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
+    hipEvent_t z_ready = nullptr, void* fused_state = nullptr,
+    GdnAlphaBeta projection = {}, GdnPending pending = {}, GdnZTail tail = {},
+    const std::uint8_t* const* z_streams = nullptr,
+    std::uint32_t z_stream_stride = 0, std::uint32_t z_stream_tokens = 0,
+    std::uint32_t z_stream_col0 = 0);
 
 /// Bytes of the zeroed device state GatedDeltaNet's `fused_state` points to.
 /// With it, a pass of one to eight rows that keeps its convolution history
@@ -1385,7 +1382,7 @@ void MoeEpilogue(const float* expert_out, const float* weights,
 ///   pair_sum[i,j]  += sum over co-selected tokens of
 ///                     (weight_i * ||f_i||) * (weight_j * ||f_j||)
 ///   pair_count[i,j]+= co-selection count
-///   rcs_sq[e]      += sum((w_e/(1-w_e))^2 * ||f_e - consensus||^2)  (RAZOR-LOO)
+///   rcs_sq[e]      += sum((w_e/(1-w_e))^2 * ||f_e - consensus||^2) (RAZOR-LOO)
 /// At most kExpertReapMaxExperts experts.
 inline constexpr std::uint32_t kExpertReapMaxExperts = 512;
 bool CollectExpertReapStats(const std::int32_t* ids, const float* weights,

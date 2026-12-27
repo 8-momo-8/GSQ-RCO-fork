@@ -2284,8 +2284,7 @@ __global__ void GdnTreeKernel(const float* conv_out, const float* qn,
       const float beta =
           alpha_beta[static_cast<std::size_t>(node) * 2 * v_heads + v_heads +
                      h];
-      s_decode_gates[node & 1][0] =
-          __expf(a_h * SoftplusF(alpha + dt_h));
+      s_decode_gates[node & 1][0] = __expf(a_h * SoftplusF(alpha + dt_h));
       s_decode_gates[node & 1][1] = SigmoidF(beta);
     }
     __syncthreads();

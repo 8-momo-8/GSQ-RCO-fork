@@ -15,11 +15,11 @@
 #include <thread>
 #include <vector>
 
+#include "src/models/nemochonk/kernels/rocm/nc_kernels.hpp"
+#include "src/models/nemochonk/kernels/rocm/nc_prefill.hpp"
 #include "src/models/nemochonk/runtime/dense_npu.hpp"
 #include "src/models/nemochonk/runtime/engine.hpp"
 #include "src/models/nemochonk/runtime/workspace.hpp"
-#include "src/models/nemochonk/kernels/rocm/nc_kernels.hpp"
-#include "src/models/nemochonk/kernels/rocm/nc_prefill.hpp"
 
 namespace gufo::models::nemochonk {
 
@@ -70,10 +70,10 @@ bool HipMatmulDense(const DenseWeight& w, const float* x, float* out,
                     void* stream = nullptr) {
   if (w.format == DenseFormat::kF32) {
     if (w.f32_bf16_exact && n >= 32) {
-      return CheckKernel(nemo_matmul_f32_exact(
-                             reinterpret_cast<const float*>(w.data), x, out,
-                             w.rows, w.cols, n),
-                         what, error);
+      return CheckKernel(
+          nemo_matmul_f32_exact(reinterpret_cast<const float*>(w.data), x, out,
+                                w.rows, w.cols, n),
+          what, error);
     }
     return CheckKernel(nemo_matmul_f32(reinterpret_cast<const float*>(w.data),
                                        x, out, w.rows, w.cols, n),
@@ -89,35 +89,33 @@ bool HipMatmulDense(const DenseWeight& w, const float* x, float* out,
     if ((stream == nullptr || n == 1) && w.q4_qs != nullptr && n <= 8) {
       if (w.lowbit_bits == 5)
         return CheckKernel(
-            nemo_q5s_gemv_tokens_stream(w.q4_qs, w.q4_d, x, out, w.rows,
-                                        w.cols, n, stream),
+            nemo_q5s_gemv_tokens_stream(w.q4_qs, w.q4_d, x, out, w.rows, w.cols,
+                                        n, stream),
             what, error);
       if (w.lowbit_bits == 6)
         return CheckKernel(
-            nemo_q6s_gemv_tokens_stream(w.q4_qs, w.q4_d, x, out, w.rows,
-                                        w.cols, n, stream),
+            nemo_q6s_gemv_tokens_stream(w.q4_qs, w.q4_d, x, out, w.rows, w.cols,
+                                        n, stream),
             what, error);
-      return CheckKernel(
-          nemo_q4_gemv_tokens_stream(w.q4_qs, w.q4_d, x, out, w.rows, w.cols,
-                                     n, stream),
-          what, error);
+      return CheckKernel(nemo_q4_gemv_tokens_stream(w.q4_qs, w.q4_d, x, out,
+                                                    w.rows, w.cols, n, stream),
+                         what, error);
     }
     if (stream != nullptr) {
       return CheckKernel(
-          nemo_matmul_q8_0_gguf_packed_stream(w.q8_qs, w.q8_d, w.q8_ldq, x,
-                                              out, w.rows, w.cols, n, stream),
+          nemo_matmul_q8_0_gguf_packed_stream(w.q8_qs, w.q8_d, w.q8_ldq, x, out,
+                                              w.rows, w.cols, n, stream),
           what, error);
     }
-    return CheckKernel(
-        nemo_matmul_q8_0_gguf_packed(w.q8_qs, w.q8_d, w.q8_ldq, x, out,
-                                     w.rows, w.cols, n),
-        what, error);
+    return CheckKernel(nemo_matmul_q8_0_gguf_packed(w.q8_qs, w.q8_d, w.q8_ldq,
+                                                    x, out, w.rows, w.cols, n),
+                       what, error);
   }
   if (w.format == DenseFormat::kQ6_K) {
-    return CheckKernel(nemo_matmul_q6_k(
-                           reinterpret_cast<const uint8_t*>(w.data), x, out,
-                           w.rows, w.cols, n),
-                       what, error);
+    return CheckKernel(
+        nemo_matmul_q6_k(reinterpret_cast<const uint8_t*>(w.data), x, out,
+                         w.rows, w.cols, n),
+        what, error);
   }
   if (w.format == DenseFormat::kQ5_K)
     return false;
@@ -132,18 +130,18 @@ bool LaunchGgufExperts(uint16_t type, const uint8_t* w, uint64_t expert_bytes,
                        std::string* error, bool f16_pair = false) {
   if (type == 39u) {
     if (f16_pair)
-      return CheckKernel(nemo_mxfp4_gemv_experts_f16(w, expert_bytes, ids,
-                                                     slots, x, x_slot,
-                                                     slots_per_x, y, m, k),
-                         what, error);
+      return CheckKernel(
+          nemo_mxfp4_gemv_experts_f16(w, expert_bytes, ids, slots, x, x_slot,
+                                      slots_per_x, y, m, k),
+          what, error);
     return CheckKernel(nemo_mxfp4_gemv_experts(w, expert_bytes, ids, slots, x,
                                                x_slot, slots_per_x, y, m, k),
                        what, error);
   }
-  return CheckKernel(nemo_iq_gemv_experts(static_cast<int>(type), w,
-                                          expert_bytes, ids, slots, x, x_slot,
-                                          slots_per_x, y, m, k),
-                     what, error);
+  return CheckKernel(
+      nemo_iq_gemv_experts(static_cast<int>(type), w, expert_bytes, ids, slots,
+                           x, x_slot, slots_per_x, y, m, k),
+      what, error);
 }
 
 // BfpGemm's fixed dispatch overhead only pays off on prefill-sized batches;
@@ -153,15 +151,15 @@ constexpr uint32_t kNpuDenseMinTokens = 256;
 }  // namespace
 
 bool NemoSession::MatmulDense(const DenseWeight& w, const float* x, float* out,
-                              uint32_t n, const char* what,
-                              std::string* error, void* stream) {
+                              uint32_t n, const char* what, std::string* error,
+                              void* stream) {
   if (stream == nullptr && model_->options_.lowbit_dense && n <= 8 &&
       &w == &model_->output_ && model_->draft_head_qs_ != nullptr &&
       model_->draft_head_rows_ == w.rows) {
-    return CheckKernel(nemo_q4_gemv_tokens(model_->draft_head_qs_,
-                                           model_->draft_head_d_, x, out,
-                                           w.rows, w.cols, n),
-                       what, error);
+    return CheckKernel(
+        nemo_q4_gemv_tokens(model_->draft_head_qs_, model_->draft_head_d_, x,
+                            out, w.rows, w.cols, n),
+        what, error);
   }
   DenseNpu* npu = model_->npu_.get();
   if (npu != nullptr && w.npu_id >= 0 && n >= kNpuDenseMinTokens &&
@@ -188,19 +186,18 @@ bool NemoSession::MatmulDensePrepared(const DenseWeight& w, const float* x,
     const std::size_t bytes =
         ((std::size_t{n} + 15) / 16) * (w.cols / 32) * 576;
     if (bytes <= std::size_t{model_->workspace_->moe_slots} * kExpertFF * 2) {
-      if (!(prepared_q8_valid_ && prepared_q8_x_ == x &&
-            prepared_q8_n_ == n && prepared_q8_cols_ == w.cols)) {
-        if (!CheckKernel(nemo_q8_quantize_activation(
-                             x, xt, n, w.cols),
-                         what, error))
+      if (!(prepared_q8_valid_ && prepared_q8_x_ == x && prepared_q8_n_ == n &&
+            prepared_q8_cols_ == w.cols)) {
+        if (!CheckKernel(nemo_q8_quantize_activation(x, xt, n, w.cols), what,
+                         error))
           return false;
         prepared_q8_x_ = x;
         prepared_q8_n_ = n;
         prepared_q8_cols_ = w.cols;
         prepared_q8_valid_ = true;
       }
-      return CheckKernel(
-          nemo_w8a8_gemm(w.q8_raw, xt, out, n, w.rows, w.cols), what, error);
+      return CheckKernel(nemo_w8a8_gemm(w.q8_raw, xt, out, n, w.rows, w.cols),
+                         what, error);
     }
   }
   if (stream == nullptr && n >= 32 && w.format == DenseFormat::kQ8_0Gguf &&
@@ -222,14 +219,13 @@ bool NemoSession::MatmulDensePrepared(const DenseWeight& w, const float* x,
       prepared_half_valid_ = true;
     }
     if (w.rows % 64 == 0 && w.cols % 256 == 0) {
-      return CheckKernel(
-          nemo_dense_f16(8, w.q8_qs, w.q8_d, w.q8_ldq, xh, 1, out, w.rows, n,
-                         w.cols, nullptr),
-          what, error);
+      return CheckKernel(nemo_dense_f16(8, w.q8_qs, w.q8_d, w.q8_ldq, xh, 1,
+                                        out, w.rows, n, w.cols, nullptr),
+                         what, error);
     }
     return CheckKernel(
-        nemo_matmul_q8_0_gguf_packed_f16_stream(w.q8_qs, w.q8_d, w.q8_ldq, xh,
-                                                out, w.rows, w.cols, n, nullptr),
+        nemo_matmul_q8_0_gguf_packed_f16_stream(
+            w.q8_qs, w.q8_d, w.q8_ldq, xh, out, w.rows, w.cols, n, nullptr),
         what, error);
   }
   return MatmulDense(w, x, out, n, what, error, stream);
@@ -654,12 +650,12 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
     if (hc_prefetched) {
       hc_prefetched = false;
     } else if (l.is_moe) {
-      if (!CheckKernel(nemo_hc_read_norm2(
-                           ws.s0, ws.s1, ws.s2, l.hc_attn_read.data,
-                           l.attn_norm.data, ws.normed, l.hc_moe_read.data,
-                           l.moe_pre_exp_norm.data, ws.shortcut, n, kNEmbd,
-                           m.rms_eps_),
-                       "hc attn/moe read", error))
+      if (!CheckKernel(
+              nemo_hc_read_norm2(ws.s0, ws.s1, ws.s2, l.hc_attn_read.data,
+                                 l.attn_norm.data, ws.normed,
+                                 l.hc_moe_read.data, l.moe_pre_exp_norm.data,
+                                 ws.shortcut, n, kNEmbd, m.rms_eps_),
+              "hc attn/moe read", error))
         return false;
     } else if (!CheckKernel(
                    nemo_hc_read_norm(ws.s0, ws.s1, ws.s2, l.hc_attn_read.data,
@@ -672,8 +668,8 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
     prof_end(0, t_hc);
     auto t_mix = prof_begin();
     if (l.is_gdp) {
-      const bool fused_gdp = l.gdp_fused_qs != nullptr && n >= 32 &&
-                             !capture_snapshots_;
+      const bool fused_gdp =
+          l.gdp_fused_qs != nullptr && n >= 32 && !capture_snapshots_;
       if (fused_gdp) {
         const uint32_t gdp_idx = m.gdp_layer_index_[il];
         float* layer_state =
@@ -681,170 +677,171 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
             (std::size_t)gdp_idx * (kNGdpStateFloats + kNConvStateFloats);
         float* rec_state = layer_state;
         float* conv_state = layer_state + kNGdpStateFloats;
-        nc::Q8Matrix fw{
-            reinterpret_cast<const std::int8_t*>(l.gdp_fused_qs),
-            reinterpret_cast<const __half*>(l.gdp_fused_d),
-            static_cast<int>(kFusedGdpRows), static_cast<int>(kNEmbd),
-            static_cast<int>(l.gdp_wq.q8_ldq)};
+        nc::Q8Matrix fw{reinterpret_cast<const std::int8_t*>(l.gdp_fused_qs),
+                        reinterpret_cast<const __half*>(l.gdp_fused_d),
+                        static_cast<int>(kFusedGdpRows),
+                        static_cast<int>(kNEmbd),
+                        static_cast<int>(l.gdp_wq.q8_ldq)};
         float* proj = ws.gdp_conv;
         float* conv = ws.qkv;
         constexpr uint32_t kLdGdpE = kNEmbd + 64;  // ActStride(3072)
         auto* xh = ws.moe_up16;
         auto t_fg = prof_begin();
-        if (!CheckKernel(nemo_f32_to_f16_rows_strided(
-                             ws.normed, xh, n, kNEmbd, kLdGdpE),
-                         "gdp f16 input", error))
+        if (!CheckKernel(
+                nemo_f32_to_f16_rows_strided(ws.normed, xh, n, kNEmbd, kLdGdpE),
+                "gdp f16 input", error))
           return false;
-        nc::GemmQ8GdpConv(nullptr, fw,
-                            reinterpret_cast<const _Float16*>(xh), kLdGdpE,
-                            proj, kFusedGdpRows, l.ssm_conv1d.data,
-                            conv_state, conv, kNGdpChannels,
-                            kNGdpChannels - 4608, n, nullptr);
+        nc::GemmQ8GdpConv(nullptr, fw, reinterpret_cast<const _Float16*>(xh),
+                          kLdGdpE, proj, kFusedGdpRows, l.ssm_conv1d.data,
+                          conv_state, conv, kNGdpChannels, kNGdpChannels - 4608,
+                          n, nullptr);
         prof_end(17, t_fg);
         auto t_fp = prof_begin();
-        nc::GdpPrep(nullptr, proj, kFusedGdpRows, kFusedGdpAlpha,
-                      kFusedGdpBeta, l.ssm_a.data, l.ssm_dt_b.data,
-                      ws.gdp_beta, ws.gdp_g, n);
+        nc::GdpPrep(nullptr, proj, kFusedGdpRows, kFusedGdpAlpha, kFusedGdpBeta,
+                    l.ssm_a.data, l.ssm_dt_b.data, ws.gdp_beta, ws.gdp_g, n);
         prof_end(18, t_fp);
         auto t_fr = prof_begin();
         nc::GdpRecur(nullptr, rec_state, conv, ws.gdp_beta, ws.gdp_g,
-                       ws.gdp_raw, n, nullptr, kNGdpHeads * kNGdpV, nullptr);
+                     ws.gdp_raw, n, nullptr, kNGdpHeads * kNGdpV, nullptr);
         prof_end(14, t_fr);
         auto t_fo = prof_begin();
-        nc::GdpGateNorm(nullptr, ws.gdp_raw,
-                          proj + kFusedGdpGate, kFusedGdpRows,
-                          l.ssm_norm.data, n, m.rms_eps_,
-                          kNGdpHeads * kNGdpV, nullptr);
+        nc::GdpGateNorm(nullptr, ws.gdp_raw, proj + kFusedGdpGate,
+                        kFusedGdpRows, l.ssm_norm.data, n, m.rms_eps_,
+                        kNGdpHeads * kNGdpV, nullptr);
         if (!MatmulDensePrepared(l.gdp_wo, ws.gdp_raw, ws.cur, n, "gdp wo",
                                  error))
           return false;
         prof_end(22, t_fo);
 
       } else {
-      const bool fused_decode_gdp =
-          l.gdp_fused_qs != nullptr && l.gdp_fused_d != nullptr && n < 32;
-      if (fused_decode_gdp) {
-        auto t_fgd = prof_begin();
-        if (!CheckKernel(
-                nemo_matmul_q8_gdp_fused_tokens(
-                    l.gdp_fused_qs, l.gdp_fused_d, l.gdp_wq.q8_ldq,
-                    ws.normed, n, ws.gdp_q, ws.gdp_k, ws.gdp_v, ws.gdp_gate,
-                    ws.gdp_alpha, ws.gdp_beta_logits),
-                "gdp fused decode", error))
-          return false;
-        prof_end(15, t_fgd);
-      }
-      bool npu_qkv = false;
-      if (!fused_decode_gdp && m.npu_ && l.gdp_wq.npu_id >= 0 &&
-          l.gdp_wk.npu_id >= 0 && l.gdp_wv.npu_id >= 0 &&
-          n >= kNpuDenseMinTokens && !m.npu_->failed()) {
-        const int ids[3] = {l.gdp_wq.npu_id, l.gdp_wk.npu_id, l.gdp_wv.npu_id};
-        float* outs[3] = {ws.gdp_q, ws.gdp_k, ws.gdp_v};
-        const uint32_t rows[3] = {l.gdp_wq.rows, l.gdp_wk.rows, l.gdp_wv.rows};
-        std::string npu_error;
-        if (m.npu_->RunBatch(ids, outs, rows, 3, ws.normed, n, kNEmbd,
-                             &npu_error)) {
-          npu_qkv = true;
-        } else {
-          std::fprintf(stderr,
-                       "nemochonk npu: gdp qkv failed (%s); falling back to "
-                       "the GPU\n",
-                       npu_error.c_str());
+        const bool fused_decode_gdp =
+            l.gdp_fused_qs != nullptr && l.gdp_fused_d != nullptr && n < 32;
+        if (fused_decode_gdp) {
+          auto t_fgd = prof_begin();
+          if (!CheckKernel(nemo_matmul_q8_gdp_fused_tokens(
+                               l.gdp_fused_qs, l.gdp_fused_d, l.gdp_wq.q8_ldq,
+                               ws.normed, n, ws.gdp_q, ws.gdp_k, ws.gdp_v,
+                               ws.gdp_gate, ws.gdp_alpha, ws.gdp_beta_logits),
+                           "gdp fused decode", error))
+            return false;
+          prof_end(15, t_fgd);
         }
-      }
-      auto t_qkv = prof_begin();
-      if (!npu_qkv && !fused_decode_gdp) {
-        if (!MatmulDensePrepared(l.gdp_wq, ws.normed, ws.gdp_q, n, "gdp wq", error))
+        bool npu_qkv = false;
+        if (!fused_decode_gdp && m.npu_ && l.gdp_wq.npu_id >= 0 &&
+            l.gdp_wk.npu_id >= 0 && l.gdp_wv.npu_id >= 0 &&
+            n >= kNpuDenseMinTokens && !m.npu_->failed()) {
+          const int ids[3] = {l.gdp_wq.npu_id, l.gdp_wk.npu_id,
+                              l.gdp_wv.npu_id};
+          float* outs[3] = {ws.gdp_q, ws.gdp_k, ws.gdp_v};
+          const uint32_t rows[3] = {l.gdp_wq.rows, l.gdp_wk.rows,
+                                    l.gdp_wv.rows};
+          std::string npu_error;
+          if (m.npu_->RunBatch(ids, outs, rows, 3, ws.normed, n, kNEmbd,
+                               &npu_error)) {
+            npu_qkv = true;
+          } else {
+            std::fprintf(stderr,
+                         "nemochonk npu: gdp qkv failed (%s); falling back to "
+                         "the GPU\n",
+                         npu_error.c_str());
+          }
+        }
+        auto t_qkv = prof_begin();
+        if (!npu_qkv && !fused_decode_gdp) {
+          if (!MatmulDensePrepared(l.gdp_wq, ws.normed, ws.gdp_q, n, "gdp wq",
+                                   error))
+            return false;
+          if (!MatmulDensePrepared(l.gdp_wk, ws.normed, ws.gdp_k, n, "gdp wk",
+                                   error))
+            return false;
+          if (!MatmulDensePrepared(l.gdp_wv, ws.normed, ws.gdp_v, n, "gdp wv",
+                                   error))
+            return false;
+        }
+        prof_end(15, t_qkv);
+        const uint32_t gdp_idx = m.gdp_layer_index_[il];
+        float* layer_state =
+            gdp_state_ +
+            (std::size_t)gdp_idx * (kNGdpStateFloats + kNConvStateFloats);
+        float* rec_state = layer_state;
+        float* conv_state = layer_state + kNGdpStateFloats;
+        const std::uint32_t layer_snapshot_offset =
+            gdp_idx * (kNGdpStateFloats + kNConvStateFloats);
+        const std::uint32_t snapshot_capture =
+            capture_snapshots_ ? std::min(capture_tokens_, n > 0 ? n - 1 : 0)
+                               : 0;
+        float* snap_state = snapshot_capture == 0
+                                ? nullptr
+                                : gdp_snapshots_ + layer_snapshot_offset;
+        float* snap_conv =
+            snapshot_capture == 0
+                ? nullptr
+                : gdp_snapshots_ + layer_snapshot_offset + kNGdpStateFloats;
+        auto t_ab = prof_begin();
+        if (!fused_decode_gdp) {
+          if (!MatmulDensePrepared(l.ssm_alpha, ws.normed, ws.gdp_alpha, n,
+                                   "gdp alpha", error))
+            return false;
+          if (!MatmulDensePrepared(l.ssm_beta, ws.normed, ws.gdp_beta_logits, n,
+                                   "gdp beta", error))
+            return false;
+        }
+        prof_end(18, t_ab);
+        auto t_prep = prof_begin();
+        if (!CheckKernel(
+                nemo_gdp_prep_fused(
+                    ws.gdp_q, ws.gdp_k, ws.gdp_v, l.ssm_conv1d.data, conv_state,
+                    ws.gdp_alpha, ws.gdp_beta_logits, l.ssm_dt_b.data,
+                    l.ssm_a.data, ws.gdp_q_norm, ws.gdp_k_norm, ws.gdp_v_norm,
+                    ws.gdp_g, ws.gdp_beta, n, m.decay_min_,
+                    m.has_decay_min_ ? 1 : 0, snap_conv, gdp_snapshot_stride_,
+                    snapshot_capture),
+                "gdp prep fused", error))
           return false;
-        if (!MatmulDensePrepared(l.gdp_wk, ws.normed, ws.gdp_k, n, "gdp wk", error))
-          return false;
-        if (!MatmulDensePrepared(l.gdp_wv, ws.normed, ws.gdp_v, n, "gdp wv", error))
-          return false;
-      }
-      prof_end(15, t_qkv);
-      const uint32_t gdp_idx = m.gdp_layer_index_[il];
-      float* layer_state =
-          gdp_state_ +
-          (std::size_t)gdp_idx * (kNGdpStateFloats + kNConvStateFloats);
-      float* rec_state = layer_state;
-      float* conv_state = layer_state + kNGdpStateFloats;
-      const std::uint32_t layer_snapshot_offset =
-          gdp_idx * (kNGdpStateFloats + kNConvStateFloats);
-      const std::uint32_t snapshot_capture =
-          capture_snapshots_ ? std::min(capture_tokens_, n > 0 ? n - 1 : 0) : 0;
-      float* snap_state = snapshot_capture == 0
-                              ? nullptr
-                              : gdp_snapshots_ + layer_snapshot_offset;
-      float* snap_conv =
-          snapshot_capture == 0
-              ? nullptr
-              : gdp_snapshots_ + layer_snapshot_offset + kNGdpStateFloats;
-      auto t_ab = prof_begin();
-      if (!fused_decode_gdp) {
-        if (!MatmulDensePrepared(l.ssm_alpha, ws.normed, ws.gdp_alpha, n,
-                             "gdp alpha", error))
-          return false;
-        if (!MatmulDensePrepared(l.ssm_beta, ws.normed, ws.gdp_beta_logits, n,
-                             "gdp beta", error))
-          return false;
-      }
-      prof_end(18, t_ab);
-      auto t_prep = prof_begin();
-      if (!CheckKernel(
-              nemo_gdp_prep_fused(
-                  ws.gdp_q, ws.gdp_k, ws.gdp_v, l.ssm_conv1d.data, conv_state,
-                  ws.gdp_alpha, ws.gdp_beta_logits, l.ssm_dt_b.data,
-                  l.ssm_a.data, ws.gdp_q_norm, ws.gdp_k_norm, ws.gdp_v_norm,
-                  ws.gdp_g, ws.gdp_beta, n, m.decay_min_,
-                  m.has_decay_min_ ? 1 : 0, snap_conv, gdp_snapshot_stride_,
-                  snapshot_capture),
-              "gdp prep fused", error))
-        return false;
-      prof_end(17, t_prep);
+        prof_end(17, t_prep);
 
-      auto t_rec = prof_begin();
-      if (!CheckKernel(nemo_gdp_recurrence(
-                           ws.gdp_q_norm, ws.gdp_k_norm, ws.gdp_v_norm,
-                           ws.gdp_g, ws.gdp_beta, rec_state, ws.gdp_raw, n,
-                           snap_state, gdp_snapshot_stride_, snapshot_capture),
-                       "gdp recurrence", error))
-        return false;
-      prof_end(14, t_rec);
+        auto t_rec = prof_begin();
+        if (!CheckKernel(
+                nemo_gdp_recurrence(ws.gdp_q_norm, ws.gdp_k_norm, ws.gdp_v_norm,
+                                    ws.gdp_g, ws.gdp_beta, rec_state,
+                                    ws.gdp_raw, n, snap_state,
+                                    gdp_snapshot_stride_, snapshot_capture),
+                "gdp recurrence", error))
+          return false;
+        prof_end(14, t_rec);
 
-      auto t_wg = prof_begin();
-      if (!fused_decode_gdp &&
-          !MatmulDensePrepared(l.gdp_wg, ws.normed, ws.gdp_gate, n, "gdp wg",
-                               error))
-        return false;
-      prof_end(20, t_wg);
-      auto t_epi = prof_begin();
-      if (!CheckKernel(
-              nemo_gdp_gate_epilogue(ws.gdp_raw, ws.gdp_gate, l.ssm_norm.data,
-                                     ws.update, n, m.rms_eps_),
-              "gdp epilogue", error))
-        return false;
-      prof_end(21, t_epi);
-      auto t_wo = prof_begin();
-      if (!MatmulDensePrepared(l.gdp_wo, ws.update, ws.cur, n, "gdp wo", error))
-        return false;
-      prof_end(22, t_wo);
-
+        auto t_wg = prof_begin();
+        if (!fused_decode_gdp &&
+            !MatmulDensePrepared(l.gdp_wg, ws.normed, ws.gdp_gate, n, "gdp wg",
+                                 error))
+          return false;
+        prof_end(20, t_wg);
+        auto t_epi = prof_begin();
+        if (!CheckKernel(
+                nemo_gdp_gate_epilogue(ws.gdp_raw, ws.gdp_gate, l.ssm_norm.data,
+                                       ws.update, n, m.rms_eps_),
+                "gdp epilogue", error))
+          return false;
+        prof_end(21, t_epi);
+        auto t_wo = prof_begin();
+        if (!MatmulDensePrepared(l.gdp_wo, ws.update, ws.cur, n, "gdp wo",
+                                 error))
+          return false;
+        prof_end(22, t_wo);
       }
     } else {
       // Dense DSA attention layer.
       const bool fused_decode_attn =
-          n < 32 &&
-          l.attn_wq.format == DenseFormat::kQ8_0Gguf &&
+          n < 32 && l.attn_wq.format == DenseFormat::kQ8_0Gguf &&
           l.attn_wk.format == DenseFormat::kQ8_0Gguf &&
           l.attn_wv.format == DenseFormat::kQ8_0Gguf &&
           l.indexer_k.format == DenseFormat::kQ8_0Gguf &&
           l.indexer_proj.format == DenseFormat::kQ8_0Gguf &&
           l.attn_wq.q8_qs != nullptr && l.attn_wk.q8_qs != nullptr &&
           l.attn_wv.q8_qs != nullptr && l.indexer_k.q8_qs != nullptr &&
-          l.indexer_proj.q8_qs != nullptr &&
-          l.attn_wq.cols == kNEmbd && l.attn_wk.cols == kNEmbd &&
-          l.attn_wv.cols == kNEmbd && l.indexer_k.cols == kNEmbd &&
-          l.indexer_proj.cols == kNEmbd &&
+          l.indexer_proj.q8_qs != nullptr && l.attn_wq.cols == kNEmbd &&
+          l.attn_wk.cols == kNEmbd && l.attn_wv.cols == kNEmbd &&
+          l.indexer_k.cols == kNEmbd && l.indexer_proj.cols == kNEmbd &&
           l.attn_wk.q8_ldq == l.attn_wq.q8_ldq &&
           l.attn_wv.q8_ldq == l.attn_wq.q8_ldq &&
           l.indexer_k.q8_ldq == l.attn_wq.q8_ldq &&
@@ -856,17 +853,20 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                     l.attn_wk.q8_qs, l.attn_wk.q8_d, ws.attn_k, l.attn_wk.rows,
                     l.attn_wv.q8_qs, l.attn_wv.q8_d, ws.attn_v, l.attn_wv.rows,
                     l.indexer_k.q8_qs, l.indexer_k.q8_d, ws.temp,
-                    l.indexer_k.rows, l.indexer_proj.q8_qs,
-                    l.indexer_proj.q8_d, ws.indexer_w, l.indexer_proj.rows,
-                    l.attn_wq.q8_ldq, ws.normed, n),
+                    l.indexer_k.rows, l.indexer_proj.q8_qs, l.indexer_proj.q8_d,
+                    ws.indexer_w, l.indexer_proj.rows, l.attn_wq.q8_ldq,
+                    ws.normed, n),
                 "attn fused decode", error))
           return false;
       } else {
-        if (!MatmulDensePrepared(l.attn_wq, ws.normed, ws.attn_q, n, "attn wq", error))
+        if (!MatmulDensePrepared(l.attn_wq, ws.normed, ws.attn_q, n, "attn wq",
+                                 error))
           return false;
-        if (!MatmulDensePrepared(l.attn_wk, ws.normed, ws.attn_k, n, "attn wk", error))
+        if (!MatmulDensePrepared(l.attn_wk, ws.normed, ws.attn_k, n, "attn wk",
+                                 error))
           return false;
-        if (!MatmulDensePrepared(l.attn_wv, ws.normed, ws.attn_v, n, "attn wv", error))
+        if (!MatmulDensePrepared(l.attn_wv, ws.normed, ws.attn_v, n, "attn wv",
+                                 error))
           return false;
       }
       const uint32_t attn_idx = m.attn_layer_index_[il];
@@ -887,11 +887,11 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                        "indexer q norm", error))
         return false;
       if (!MatmulDensePrepared(l.indexer_q_b, ws.indexer_norm, ws.indexer_q, n,
-                       "indexer q", error))
+                               "indexer q", error))
         return false;
       if (!fused_decode_attn &&
-          !MatmulDensePrepared(l.indexer_k, ws.normed, ws.temp, n,
-                               "indexer k", error))
+          !MatmulDensePrepared(l.indexer_k, ws.normed, ws.temp, n, "indexer k",
+                               error))
         return false;
       if (!CheckKernel(nemo_layer_norm(ws.temp, l.indexer_k_norm_w.data,
                                        l.indexer_k_norm_b.data, ws.indexer_k, n,
@@ -927,11 +927,11 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                      pos0, n, nullptr, nullptr, 0),
               "attention", error);
         } else {
-          ok_attn = CheckKernel(
-              nemo_attention_dense(ws.attn_q, k_cache, v_cache, ws.attn_out,
-                                   pos0, n, kNAttnHeads, kNAttnHeadDim,
-                                   attn_scale),
-              "attention", error);
+          ok_attn =
+              CheckKernel(nemo_attention_dense(
+                              ws.attn_q, k_cache, v_cache, ws.attn_out, pos0, n,
+                              kNAttnHeads, kNAttnHeadDim, attn_scale),
+                          "attention", error);
         }
         if (!ok_attn)
           return false;
@@ -956,24 +956,25 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                 static_cast<int>(pos0 + t0), static_cast<int>(rows),
                 ws.indexer_scores, static_cast<int>(stride));
             nc::TopK(nullptr, ws.indexer_scores, static_cast<int>(stride),
-                       static_cast<int>(pos0 + t0), static_cast<int>(rows),
-                       static_cast<int>(kNIndexTopK),
-                       ws.indexer_topk + (std::size_t)t0 * kNIndexTopK,
-                       reinterpret_cast<int32_t*>(ws.indexer_topk_count + t0),
-                       nullptr);
-          } else if (
-              !CheckKernel(
-                  nemo_indexer_scores(
-                      ws.indexer_q +
-                          (std::size_t)t0 * kNIndexHeads * kNIndexDim,
-                      ik_cache, ws.indexer_w + (std::size_t)t0 * kNIndexHeads,
-                      ws.indexer_scores, pos0 + t0, rows, stride),
-                  "indexer scores", error) ||
-              !CheckKernel(nemo_indexer_topk(
-                               ws.indexer_scores, pos0 + t0, rows, stride,
-                               ws.indexer_topk + (std::size_t)t0 * kNIndexTopK,
-                               ws.indexer_topk_count + t0, kNIndexTopK),
-                           "indexer topk", error)) {
+                     static_cast<int>(pos0 + t0), static_cast<int>(rows),
+                     static_cast<int>(kNIndexTopK),
+                     ws.indexer_topk + (std::size_t)t0 * kNIndexTopK,
+                     reinterpret_cast<int32_t*>(ws.indexer_topk_count + t0),
+                     nullptr);
+          } else if (!CheckKernel(
+                         nemo_indexer_scores(
+                             ws.indexer_q +
+                                 (std::size_t)t0 * kNIndexHeads * kNIndexDim,
+                             ik_cache,
+                             ws.indexer_w + (std::size_t)t0 * kNIndexHeads,
+                             ws.indexer_scores, pos0 + t0, rows, stride),
+                         "indexer scores", error) ||
+                     !CheckKernel(
+                         nemo_indexer_topk(
+                             ws.indexer_scores, pos0 + t0, rows, stride,
+                             ws.indexer_topk + (std::size_t)t0 * kNIndexTopK,
+                             ws.indexer_topk_count + t0, kNIndexTopK),
+                         "indexer topk", error)) {
             return false;
           }
         }
@@ -1074,16 +1075,16 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                        debug_pos, row);
         }
       }
-      if (!MatmulDensePrepared(l.attn_wo, ws.attn_out, ws.cur, n, "attn wo", error))
+      if (!MatmulDensePrepared(l.attn_wo, ws.attn_out, ws.cur, n, "attn wo",
+                               error))
         return false;
     }
     if (n >= 32 && l.has_ffn) {
       if (!CheckKernel(
               nemo_hc_write_read_norm(
-                  ws.s0, ws.s1, ws.s2, l.hc_attn_mix.data,
-                  l.hc_attn_write.data, ws.cur, nullptr, l.hc_ffn_read.data,
-                  l.ffn_norm.data, ws.normed, nullptr, nullptr, nullptr, n,
-                  kNEmbd, m.rms_eps_),
+                  ws.s0, ws.s1, ws.s2, l.hc_attn_mix.data, l.hc_attn_write.data,
+                  ws.cur, nullptr, l.hc_ffn_read.data, l.ffn_norm.data,
+                  ws.normed, nullptr, nullptr, nullptr, n, kNEmbd, m.rms_eps_),
               "hc attn write/ffn read", error))
         return false;
       ffn_norm_ready = true;
@@ -1104,9 +1105,9 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
     prepared_half_valid_ = false;
     prepared_q8_valid_ = false;
     if (!ffn_norm_ready &&
-        !CheckKernel(nemo_hc_read_norm(ws.s0, ws.s1, ws.s2,
-                                       l.hc_ffn_read.data, l.ffn_norm.data,
-                                       ws.normed, n, kNEmbd, m.rms_eps_),
+        !CheckKernel(nemo_hc_read_norm(ws.s0, ws.s1, ws.s2, l.hc_ffn_read.data,
+                                       l.ffn_norm.data, ws.normed, n, kNEmbd,
+                                       m.rms_eps_),
                      "hc ffn read", error))
       return false;
 
@@ -1173,32 +1174,32 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
             hipStreamWaitEvent(aux, ev_start, 0) != hipSuccess)
           return false;
         if (w8_shared) {
-          if (!CheckKernel(nemo_w8a8_gemm_stream(
-                               l.moe_shared_up.q8_raw, ws.moe_q8_up,
-                               ws.shared_up, n, kExpertFF, kNEmbd,
-                               m.aux_stream_),
-                           "moe shared up w8", error) ||
-              !CheckKernel(nemo_relu_quantize_q8_stream(
-                               ws.shared_up, ws.moe_q8_down, n, kExpertFF,
-                               16.0f, m.aux_stream_),
-                           "moe shared relu quant", error) ||
-              !CheckKernel(nemo_w8a8_gemm_stream(
-                               l.moe_shared_down.q8_raw, ws.moe_q8_down,
-                               ws.shared_down, n, kNEmbd, kExpertFF,
-                               m.aux_stream_),
-                           "moe shared down w8", error))
+          if (!CheckKernel(
+                  nemo_w8a8_gemm_stream(l.moe_shared_up.q8_raw, ws.moe_q8_up,
+                                        ws.shared_up, n, kExpertFF, kNEmbd,
+                                        m.aux_stream_),
+                  "moe shared up w8", error) ||
+              !CheckKernel(
+                  nemo_relu_quantize_q8_stream(ws.shared_up, ws.moe_q8_down, n,
+                                               kExpertFF, 16.0f, m.aux_stream_),
+                  "moe shared relu quant", error) ||
+              !CheckKernel(
+                  nemo_w8a8_gemm_stream(l.moe_shared_down.q8_raw,
+                                        ws.moe_q8_down, ws.shared_down, n,
+                                        kNEmbd, kExpertFF, m.aux_stream_),
+                  "moe shared down w8", error))
             return false;
         } else if (dense_shared_overlap) {
           if (!CheckKernel(nemo_f32_to_f16_rows_stream(
                                ws.normed, ws.shared_x0,
                                std::uint64_t{n} * kNEmbd, m.aux_stream_),
                            "moe shared up f16", error) ||
-              !CheckKernel(nemo_dense_f16(8, l.moe_shared_up.q8_qs,
-                                          l.moe_shared_up.q8_d,
-                                          l.moe_shared_up.q8_ldq, ws.shared_x0,
-                                          1, ws.shared_up, kExpertFF, n, kNEmbd,
-                                          m.aux_stream_),
-                           "moe shared up dense f16", error) ||
+              !CheckKernel(
+                  nemo_dense_f16(8, l.moe_shared_up.q8_qs, l.moe_shared_up.q8_d,
+                                 l.moe_shared_up.q8_ldq, ws.shared_x0, 1,
+                                 ws.shared_up, kExpertFF, n, kNEmbd,
+                                 m.aux_stream_),
+                  "moe shared up dense f16", error) ||
               !CheckKernel(nemo_relu_sqr_clamp_stream(
                                ws.shared_up, (std::uint64_t)n * kExpertFF,
                                16.0f, m.aux_stream_),
@@ -1211,19 +1212,17 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                           l.moe_shared_down.q8_d,
                                           l.moe_shared_down.q8_ldq,
                                           ws.shared_x1, 1, ws.shared_down,
-                                          kNEmbd, n, kExpertFF,
-                                          m.aux_stream_),
+                                          kNEmbd, n, kExpertFF, m.aux_stream_),
                            "moe shared down dense f16", error))
             return false;
-        } else if (
-            !MatmulDense(l.moe_shared_up, ws.normed, ws.shared_up, n,
-                         "moe shared up", error, m.aux_stream_) ||
-            !CheckKernel(nemo_relu_sqr_clamp_stream(
-                             ws.shared_up, (std::uint64_t)n * kExpertFF, 16.0f,
-                             m.aux_stream_),
-                         "moe shared act", error) ||
-            !MatmulDense(l.moe_shared_down, ws.shared_up, ws.shared_down, n,
-                         "moe shared down", error, m.aux_stream_))
+        } else if (!MatmulDense(l.moe_shared_up, ws.normed, ws.shared_up, n,
+                                "moe shared up", error, m.aux_stream_) ||
+                   !CheckKernel(nemo_relu_sqr_clamp_stream(
+                                    ws.shared_up, (std::uint64_t)n * kExpertFF,
+                                    16.0f, m.aux_stream_),
+                                "moe shared act", error) ||
+                   !MatmulDense(l.moe_shared_down, ws.shared_up, ws.shared_down,
+                                n, "moe shared down", error, m.aux_stream_))
           return false;
         if (hipEventRecord(ev_done, aux) != hipSuccess)
           return false;
@@ -1269,8 +1268,8 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
           if (cn <= 16) {
             if (!CheckKernel(
                     nemo_mxfp4_gemv_experts_native(
-                        l.experts_up, l.experts_up_scale,
-                        kNExpertPackedUpBytes, kNExpertScaleUpBytes,
+                        l.experts_up, l.experts_up_scale, kNExpertPackedUpBytes,
+                        kNExpertScaleUpBytes,
                         ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
                         ws.latent + (std::size_t)t0 * kNLatent, kNLatent,
                         kNTopExperts, ws.moe_up, kExpertFF, kNLatent),
@@ -1293,8 +1292,8 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                   l.experts_up_type, l.experts_up, l.experts_up_bytes,
                   ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
                   ws.latent + (std::size_t)t0 * kNLatent, kNLatent,
-                  kNTopExperts, ws.moe_up, kExpertFF, kNLatent, "moe up",
-                  error, m.experts_custom_mx4i_))
+                  kNTopExperts, ws.moe_up, kExpertFF, kNLatent, "moe up", error,
+                  m.experts_custom_mx4i_))
             return false;
         } else {
           auto t_prep = prof_begin();
@@ -1303,38 +1302,36 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                slots, kNExperts, ws.moe_offsets, ws.moe_sorted,
                                ws.moe_active, ws.moe_active_count),
                            "moe prep routes", error) ||
-              (up_iq
-                   ? !CheckKernel(nemo_iq_build_tiles(
-                                      ws.moe_offsets, ws.moe_active,
-                                      ws.moe_active_count, ws.iq_ntiles,
-                                      ws.iq_tiles, iq_tile_slots),
-                                  "iq build tiles", error)
-                   : false))
+              (up_iq ? !CheckKernel(nemo_iq_build_tiles(
+                                        ws.moe_offsets, ws.moe_active,
+                                        ws.moe_active_count, ws.iq_ntiles,
+                                        ws.iq_tiles, iq_tile_slots),
+                                    "iq build tiles", error)
+                     : false))
             return false;
           prof_end(8, t_prep);
           auto t_up = prof_begin();
           if (up_iq) {
-            if (!CheckKernel(nemo_f32_to_f16_rows(
-                                 ws.latent + (std::size_t)t0 * kNLatent,
-                                 ws.latent16, (uint64_t)cn * kNLatent),
-                             "latent to f16", error) ||
-                !CheckKernel(nemo_iq_experts_gemm(
-                                 l.experts_up_type, l.experts_up,
-                                 l.experts_up_bytes, ws.moe_offsets,
-                                 ws.moe_sorted, ws.iq_tiles, ws.iq_ntiles,
-                                 slots, ws.latent16, kNTopExperts, ws.moe_up16,
-                                 kExpertFF, kNLatent, 1, iq_tile_slots),
-                             "moe iq up", error))
+            if (!CheckKernel(
+                    nemo_f32_to_f16_rows(ws.latent + (std::size_t)t0 * kNLatent,
+                                         ws.latent16, (uint64_t)cn * kNLatent),
+                    "latent to f16", error) ||
+                !CheckKernel(
+                    nemo_iq_experts_gemm(
+                        l.experts_up_type, l.experts_up, l.experts_up_bytes,
+                        ws.moe_offsets, ws.moe_sorted, ws.iq_tiles,
+                        ws.iq_ntiles, slots, ws.latent16, kNTopExperts,
+                        ws.moe_up16, kExpertFF, kNLatent, 1, iq_tile_slots),
+                    "moe iq up", error))
               return false;
-          } else if (!CheckKernel(nemo_gguf_experts_wmma(
-                                      l.experts_up_type, l.experts_up,
-                                      l.experts_up_bytes, ws.moe_offsets,
-                                      ws.moe_sorted, ws.moe_active,
-                                      ws.moe_active_count, slots,
-                                      ws.latent + (std::size_t)t0 * kNLatent,
-                                      kNLatent, kNTopExperts, ws.moe_up,
-                                      kExpertFF, kNLatent),
-                                  "moe up wmma", error)) {
+          } else if (!CheckKernel(
+                         nemo_gguf_experts_wmma(
+                             l.experts_up_type, l.experts_up,
+                             l.experts_up_bytes, ws.moe_offsets, ws.moe_sorted,
+                             ws.moe_active, ws.moe_active_count, slots,
+                             ws.latent + (std::size_t)t0 * kNLatent, kNLatent,
+                             kNTopExperts, ws.moe_up, kExpertFF, kNLatent),
+                         "moe up wmma", error)) {
             return false;
           }
           prof_end(9, t_up);
@@ -1374,8 +1371,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
           prof_end(11, t_down);
         } else if (cn <= 16) {
           if (!LaunchGgufExperts(
-                  l.experts_down_type, l.experts_down,
-                  l.experts_down_bytes,
+                  l.experts_down_type, l.experts_down, l.experts_down_bytes,
                   ws.route_ids + (std::size_t)t0 * kNTopExperts, slots,
                   ws.moe_up, kExpertFF, 1, ws.moe_down, kNLatent, kExpertFF,
                   "moe down", error, m.experts_custom_mx4i_))
@@ -1384,39 +1380,36 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
           auto t_down = prof_begin();
           if (down_iq) {
             if (!up_iq &&
-                !CheckKernel(nemo_f32_to_f16_rows(
-                                 ws.moe_up, ws.moe_up16,
-                                 (uint64_t)slots * kExpertFF),
+                !CheckKernel(nemo_f32_to_f16_rows(ws.moe_up, ws.moe_up16,
+                                                  (uint64_t)slots * kExpertFF),
                              "moe up to f16", error))
               return false;
-            if (!CheckKernel(nemo_iq_build_tiles(
-                                 ws.moe_offsets, ws.moe_active,
-                                 ws.moe_active_count, ws.iq_ntiles,
-                                 ws.iq_tiles, iq_tile_slots),
-                             "iq build tiles down", error) ||
-                !CheckKernel(nemo_iq_experts_gemm(
-                                 l.experts_down_type, l.experts_down,
-                                 l.experts_down_bytes, ws.moe_offsets,
-                                 ws.moe_sorted, ws.iq_tiles, ws.iq_ntiles,
-                                 slots, ws.moe_up16, 1, ws.moe_down16, kNLatent,
-                                 kExpertFF, 0, iq_tile_slots),
-                             "moe iq down", error))
+            if (!CheckKernel(
+                    nemo_iq_build_tiles(ws.moe_offsets, ws.moe_active,
+                                        ws.moe_active_count, ws.iq_ntiles,
+                                        ws.iq_tiles, iq_tile_slots),
+                    "iq build tiles down", error) ||
+                !CheckKernel(
+                    nemo_iq_experts_gemm(
+                        l.experts_down_type, l.experts_down,
+                        l.experts_down_bytes, ws.moe_offsets, ws.moe_sorted,
+                        ws.iq_tiles, ws.iq_ntiles, slots, ws.moe_up16, 1,
+                        ws.moe_down16, kNLatent, kExpertFF, 0, iq_tile_slots),
+                    "moe iq down", error))
               return false;
           } else {
             if (up_iq &&
-                !CheckKernel(nemo_f16_to_f32_rows(
-                                 ws.moe_up16, ws.moe_up,
-                                 (uint64_t)slots * kExpertFF),
+                !CheckKernel(nemo_f16_to_f32_rows(ws.moe_up16, ws.moe_up,
+                                                  (uint64_t)slots * kExpertFF),
                              "moe up to f32", error))
               return false;
-            if (!CheckKernel(nemo_gguf_experts_wmma(
-                                 l.experts_down_type, l.experts_down,
-                                 l.experts_down_bytes, ws.moe_offsets,
-                                 ws.moe_sorted, ws.moe_active,
-                                 ws.moe_active_count, slots, ws.moe_up,
-                                 kExpertFF, 1, ws.moe_down, kNLatent,
-                                 kExpertFF),
-                             "moe down wmma", error))
+            if (!CheckKernel(
+                    nemo_gguf_experts_wmma(
+                        l.experts_down_type, l.experts_down,
+                        l.experts_down_bytes, ws.moe_offsets, ws.moe_sorted,
+                        ws.moe_active, ws.moe_active_count, slots, ws.moe_up,
+                        kExpertFF, 1, ws.moe_down, kNLatent, kExpertFF),
+                    "moe down wmma", error))
               return false;
           }
           prof_end(11, t_down);
@@ -1427,20 +1420,21 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
             (l.experts_down_type == 16u || l.experts_down_type == 17u ||
              l.experts_down_type == 18u || l.experts_down_type == 39u);
         if (down_was_iq) {
-          if (!CheckKernel(nemo_moe_reduce_f16(
-                               ws.moe_down16,
-                               ws.route_weights + (std::size_t)t0 * kNTopExperts,
-                               ws.latent + (std::size_t)t0 * kNLatent, cn,
-                               kNTopExperts, kNLatent),
-                           "moe reduce f16", error))
+          if (!CheckKernel(
+                  nemo_moe_reduce_f16(
+                      ws.moe_down16,
+                      ws.route_weights + (std::size_t)t0 * kNTopExperts,
+                      ws.latent + (std::size_t)t0 * kNLatent, cn, kNTopExperts,
+                      kNLatent),
+                  "moe reduce f16", error))
             return false;
-        } else if (!CheckKernel(nemo_moe_reduce(
-                                    ws.moe_down,
-                                    ws.route_weights +
-                                        (std::size_t)t0 * kNTopExperts,
-                                    ws.latent + (std::size_t)t0 * kNLatent, cn,
-                                    kNTopExperts, kNLatent),
-                                "moe reduce", error)) {
+        } else if (!CheckKernel(
+                       nemo_moe_reduce(
+                           ws.moe_down,
+                           ws.route_weights + (std::size_t)t0 * kNTopExperts,
+                           ws.latent + (std::size_t)t0 * kNLatent, cn,
+                           kNTopExperts, kNLatent),
+                       "moe reduce", error)) {
           return false;
         }
         prof_end(12, t_reduce);
@@ -1449,11 +1443,9 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       if (npu_shared_thread.joinable()) {
         npu_shared_thread.join();
         if (npu_shared_ok) {
-          if (!CheckKernel(
-                  nemo_bf16_to_f32_rows(
-                      npu_shared_out, ws.shared_down,
-                      std::uint64_t{n} * kNEmbd),
-                  "npu shared down decode", error))
+          if (!CheckKernel(nemo_bf16_to_f32_rows(npu_shared_out, ws.shared_down,
+                                                 std::uint64_t{n} * kNEmbd),
+                           "npu shared down decode", error))
             return false;
         } else {
           std::fprintf(stderr,
@@ -1471,8 +1463,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
                                  "moe shared up", error))
           return false;
         if (!CheckKernel(nemo_relu_sqr_clamp(
-                             ws.shared_up,
-                             (std::uint64_t)n * kExpertFF, 16.0f),
+                             ws.shared_up, (std::uint64_t)n * kExpertFF, 16.0f),
                          "moe shared act", error))
           return false;
         if (!MatmulDensePrepared(l.moe_shared_down, ws.shared_up,
@@ -1480,7 +1471,7 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
           return false;
       }
       if (!MatmulDensePrepared(l.moe_latent_up, ws.latent_norm, ws.latent_up, n,
-                           "moe latent up", error))
+                               "moe latent up", error))
         return false;
       if (overlap_shared) {
         auto* ev_done = reinterpret_cast<hipEvent_t>(m.aux_done_event_);
@@ -1493,15 +1484,14 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       prof_end(13, t_shared);
       if (n >= 32 && il + 1 < kNLayer) {
         const auto& nl = m.layers_[il + 1];
-        if (!CheckKernel(
-                nemo_hc_write_read_norm(
-                    ws.s0, ws.s1, ws.s2, l.hc_ffn_mix.data,
-                    l.hc_ffn_write.data, ws.shared_down, ws.latent_up,
-                    nl.hc_attn_read.data, nl.attn_norm.data, ws.normed,
-                    nl.is_moe ? nl.hc_moe_read.data : nullptr,
-                    nl.is_moe ? nl.moe_pre_exp_norm.data : nullptr,
-                    ws.shortcut, n, kNEmbd, m.rms_eps_),
-                "hc ffn write add/next read", error))
+        if (!CheckKernel(nemo_hc_write_read_norm(
+                             ws.s0, ws.s1, ws.s2, l.hc_ffn_mix.data,
+                             l.hc_ffn_write.data, ws.shared_down, ws.latent_up,
+                             nl.hc_attn_read.data, nl.attn_norm.data, ws.normed,
+                             nl.is_moe ? nl.hc_moe_read.data : nullptr,
+                             nl.is_moe ? nl.moe_pre_exp_norm.data : nullptr,
+                             ws.shortcut, n, kNEmbd, m.rms_eps_),
+                         "hc ffn write add/next read", error))
           return false;
         hc_prefetched = true;
       } else if (!CheckKernel(
@@ -1513,32 +1503,31 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
       }
       prof_end(3, t_ffn);
     } else {
-      if (!MatmulDensePrepared(l.ffn_up, ws.normed, ws.ffn_up, n, "ffn up", error))
+      if (!MatmulDensePrepared(l.ffn_up, ws.normed, ws.ffn_up, n, "ffn up",
+                               error))
         return false;
       if (!CheckKernel(
               nemo_relu_sqr_clamp(ws.ffn_up, (std::uint64_t)n * 12288, 16.0f),
               "ffn act", error))
         return false;
       if (!MatmulDensePrepared(l.ffn_down, ws.ffn_up, ws.ffn_down, n,
-                           "ffn down", error))
+                               "ffn down", error))
         return false;
       if (n >= 32 && il + 1 < kNLayer) {
         const auto& nl = m.layers_[il + 1];
-        if (!CheckKernel(
-                nemo_hc_write_read_norm(
-                    ws.s0, ws.s1, ws.s2, l.hc_ffn_mix.data,
-                    l.hc_ffn_write.data, ws.ffn_down, nullptr,
-                    nl.hc_attn_read.data, nl.attn_norm.data, ws.normed,
-                    nl.is_moe ? nl.hc_moe_read.data : nullptr,
-                    nl.is_moe ? nl.moe_pre_exp_norm.data : nullptr,
-                    ws.shortcut, n, kNEmbd, m.rms_eps_),
-                "hc ffn write/next read", error))
+        if (!CheckKernel(nemo_hc_write_read_norm(
+                             ws.s0, ws.s1, ws.s2, l.hc_ffn_mix.data,
+                             l.hc_ffn_write.data, ws.ffn_down, nullptr,
+                             nl.hc_attn_read.data, nl.attn_norm.data, ws.normed,
+                             nl.is_moe ? nl.hc_moe_read.data : nullptr,
+                             nl.is_moe ? nl.moe_pre_exp_norm.data : nullptr,
+                             ws.shortcut, n, kNEmbd, m.rms_eps_),
+                         "hc ffn write/next read", error))
           return false;
         hc_prefetched = true;
       } else if (!CheckKernel(
                      nemo_hc_write(ws.s0, ws.s1, ws.s2, l.hc_ffn_mix.data,
-                                   l.hc_ffn_write.data, ws.ffn_down, n,
-                                   kNEmbd),
+                                   l.hc_ffn_write.data, ws.ffn_down, n, kNEmbd),
                      "hc ffn write", error)) {
         return false;
       }
@@ -1665,15 +1654,17 @@ bool NemoSession::EvaluateImpl(const int* tokens, uint32_t n, uint32_t pos0,
   }
   prof_end(5, t_out);
   if (prof) {
-    std::fprintf(stderr,
-                 "nemo profile n=%u embed=%.1f hc=%.1f gdp=%.1f attn=%.1f "
-                 "moe=%.1f dense=%.1f out=%.1f | gate=%.1f prep=%.1f up=%.1f "
-                 "act=%.1f down=%.1f red=%.1f shared=%.1f rec=%.1f | qkv=%.1f pack=%.1f conv=%.1f ab=%.1f prep=%.1f wg=%.1f epi=%.1f wo=%.1f hcw=%.1f ms\n",
-                 n, prof_ms[6], prof_ms[0], prof_ms[1], prof_ms[2], prof_ms[3],
-                 prof_ms[4], prof_ms[5], prof_ms[7], prof_ms[8], prof_ms[9],
-                 prof_ms[10], prof_ms[11], prof_ms[12], prof_ms[13], prof_ms[14],
-                 prof_ms[15], prof_ms[16], prof_ms[17], prof_ms[18], prof_ms[19],
-                 prof_ms[20], prof_ms[21], prof_ms[22], prof_ms[23]);
+    std::fprintf(
+        stderr,
+        "nemo profile n=%u embed=%.1f hc=%.1f gdp=%.1f attn=%.1f "
+        "moe=%.1f dense=%.1f out=%.1f | gate=%.1f prep=%.1f up=%.1f "
+        "act=%.1f down=%.1f red=%.1f shared=%.1f rec=%.1f | qkv=%.1f pack=%.1f "
+        "conv=%.1f ab=%.1f prep=%.1f wg=%.1f epi=%.1f wo=%.1f hcw=%.1f ms\n",
+        n, prof_ms[6], prof_ms[0], prof_ms[1], prof_ms[2], prof_ms[3],
+        prof_ms[4], prof_ms[5], prof_ms[7], prof_ms[8], prof_ms[9], prof_ms[10],
+        prof_ms[11], prof_ms[12], prof_ms[13], prof_ms[14], prof_ms[15],
+        prof_ms[16], prof_ms[17], prof_ms[18], prof_ms[19], prof_ms[20],
+        prof_ms[21], prof_ms[22], prof_ms[23]);
   }
   return true;
 }
@@ -1979,10 +1970,10 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
                    "mtp draft indexer k store", error))
     return false;
   if (mtp_pos + 1 <= kNIndexTopK) {
-    if (!CheckKernel(nemo_attention_prefill(ws.attn_q, k_cache, v_cache,
-                                            ws.attn_out, mtp_pos, 1, nullptr,
-                                            nullptr, 0),
-                     "mtp draft attention", error))
+    if (!CheckKernel(
+            nemo_attention_prefill(ws.attn_q, k_cache, v_cache, ws.attn_out,
+                                   mtp_pos, 1, nullptr, nullptr, 0),
+            "mtp draft attention", error))
       return false;
   } else {
     if (!CheckKernel(
@@ -2026,11 +2017,11 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
                 kNTopExperts, ws.moe_up, kExpertFF, kNLatent),
             "mtp draft moe up", error))
       return false;
-  } else if (!LaunchGgufExperts(
-                 l.experts_up_type, l.experts_up, l.experts_up_bytes,
-                 ws.route_ids, kSlots, ws.latent, kNLatent, kNTopExperts,
-                 ws.moe_up, kExpertFF, kNLatent, "mtp draft moe up", error,
-                 m.experts_custom_mx4i_)) {
+  } else if (!LaunchGgufExperts(l.experts_up_type, l.experts_up,
+                                l.experts_up_bytes, ws.route_ids, kSlots,
+                                ws.latent, kNLatent, kNTopExperts, ws.moe_up,
+                                kExpertFF, kNLatent, "mtp draft moe up", error,
+                                m.experts_custom_mx4i_)) {
     return false;
   }
   if (!CheckKernel(nemo_relu_sqr_clamp(
@@ -2045,11 +2036,11 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
                 kExpertFF, 1, ws.moe_down, kNLatent, kExpertFF),
             "mtp draft moe down", error))
       return false;
-  } else if (!LaunchGgufExperts(
-                 l.experts_down_type, l.experts_down, l.experts_down_bytes,
-                 ws.route_ids, kSlots, ws.moe_up, kExpertFF, 1, ws.moe_down,
-                 kNLatent, kExpertFF, "mtp draft moe down", error,
-                 m.experts_custom_mx4i_)) {
+  } else if (!LaunchGgufExperts(l.experts_down_type, l.experts_down,
+                                l.experts_down_bytes, ws.route_ids, kSlots,
+                                ws.moe_up, kExpertFF, 1, ws.moe_down, kNLatent,
+                                kExpertFF, "mtp draft moe down", error,
+                                m.experts_custom_mx4i_)) {
     return false;
   }
   if (!CheckKernel(nemo_moe_reduce(ws.moe_down, ws.route_weights, ws.latent, 1,
@@ -2084,8 +2075,8 @@ bool NemoSession::MtpDraftImpl(int token, uint32_t pos, std::string* error) {
   const std::uint32_t draft_rows =
       m.draft_head_rows_ != 0 ? m.draft_head_rows_ : kNVocab;
   if (m.draft_head_qs_ != nullptr) {
-    if (!CheckKernel(nemo_q4_gemv(m.draft_head_qs_, m.draft_head_d_,
-                                  ws.mtp_out, ws.logits, draft_rows, kNEmbd),
+    if (!CheckKernel(nemo_q4_gemv(m.draft_head_qs_, m.draft_head_d_, ws.mtp_out,
+                                  ws.logits, draft_rows, kNEmbd),
                      "mtp q4 output head", error))
       return false;
   } else if (!MatmulDense(m.output_, ws.mtp_out, ws.logits, 1,

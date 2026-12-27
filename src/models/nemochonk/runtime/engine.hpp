@@ -47,7 +47,7 @@ inline constexpr uint32_t kNConvStateFloats = 3 * kNGdpChannels;
 inline constexpr uint32_t kMaxVerifyTokens = 8;  // t0 + up to 7 drafts
 inline constexpr uint32_t kGdpSnapshotSlots = kMaxVerifyTokens - 1;
 inline constexpr uint32_t kDraftHeadVocab = 131072;  // MTP draft-head rows
-inline constexpr uint32_t kFusedGdpRows = 18528;      // q,k,v,gate,alpha,beta
+inline constexpr uint32_t kFusedGdpRows = 18528;     // q,k,v,gate,alpha,beta
 inline constexpr uint32_t kFusedGdpGate = 16896;
 inline constexpr uint32_t kFusedGdpAlpha = 18432;
 inline constexpr uint32_t kFusedGdpBeta = 18456;
@@ -68,7 +68,7 @@ struct DenseWeight {
   const uint8_t* q4_qs{nullptr};   // optional decode copy: packed int4 rows
   const uint16_t* q4_d{nullptr};   // optional decode copy: F16 scales
   uint8_t lowbit_bits{4};          // q4_qs/q4_d code width: 4, 5 or 6
-  const uint16_t* q8_d{nullptr};   // packed Q8_0 GGUF F16 scales [rows][cols/32]
+  const uint16_t* q8_d{nullptr};  // packed Q8_0 GGUF F16 scales [rows][cols/32]
   uint32_t q8_ldq{0};
   uint32_t rows{0};
   uint32_t cols{0};

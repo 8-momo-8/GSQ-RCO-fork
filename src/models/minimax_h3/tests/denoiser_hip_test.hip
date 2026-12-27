@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "src/models/minimax_h3/denoiser.hpp"
@@ -184,7 +185,7 @@ int CheckReal() {
         3 * 3 * h3::kDitModulationSlots * h3::kDitHiddenSize);
   CHECK(session->refined_text().size() == kTextRows * h3::kDitHiddenSize);
   CHECK(creation.core_weight_bytes > 0);
-  CHECK(creation.core_gemm_plan_validations == 4);
+  CHECK(creation.core_gemm_plan_validations == 0);
   CHECK(creation.core_weight_bytes < 4ULL * 1024ULL * 1024ULL * 1024ULL);
   CHECK(creation.peak_live_bytes < 8ULL * 1024ULL * 1024ULL * 1024ULL);
   CHECK(creation.scratch_address != 0);
@@ -223,6 +224,89 @@ int CheckReal() {
                           &error));
   CHECK(error.find("cancelled") != std::string::npos);
   error.clear();
+
+  // Sessions that share weights, AdaLN projections and refined text through a
+  // DenoiserReuse match the session that shares nothing.
+  h3::DenoiserReuse reuse;
+  const void* reused_weights = nullptr;
+  for (int round = 0; round < 2; ++round) {
+    h3::DenoiserTelemetry reuse_telemetry;
+    auto reusing =
+        h3::DenoiserSession::Create(*inventory,
+                                    {.geometry = *geometry,
+                                     .evaluations = 2,
+                                     .text_rows = kTextRows,
+                                     .active_blocks = 3},
+                                    {.layer50 = conditioning, .tags = {}},
+                                    nullptr, &reuse_telemetry, &error, &reuse);
+    CHECK(reusing != nullptr);
+    if (reusing == nullptr) {
+      std::cerr << error << '\n';
+      return 1;
+    }
+    CHECK(reuse.weights != nullptr);
+    CHECK(round == 0 || reuse.weights.get() == reused_weights);
+    reused_weights = reuse.weights.get();
+    h3::DenoiserVelocity same;
+    CHECK(reusing->Forward(0, video, audio, nullptr, &same, &reuse_telemetry,
+                           &error));
+    CHECK(same.video == velocity.video);
+    CHECK(same.audio == velocity.audio);
+  }
+
+  // Larger blocks take long enough on the GPU for a cancellation to arrive
+  // while the first one runs. It stops the step there, and the next forward of
+  // the session matches the one before.
+  auto large = h3::ResolveGenerationGeometry(1344, 768, 22, &error);
+  CHECK(large.has_value());
+  if (!large) {
+    std::cerr << error << '\n';
+    return 1;
+  }
+  h3::DenoiserTelemetry large_telemetry;
+  auto cancelling =
+      h3::DenoiserSession::Create(*inventory,
+                                  {.geometry = *large,
+                                   .evaluations = 2,
+                                   .text_rows = kTextRows,
+                                   .active_blocks = 3},
+                                  {.layer50 = conditioning, .tags = {}},
+                                  nullptr, &large_telemetry, &error, &reuse);
+  CHECK(cancelling != nullptr);
+  if (cancelling == nullptr) {
+    std::cerr << error << '\n';
+    return 1;
+  }
+  const std::vector<float> large_video(
+      h3::kH3VideoLatentChannels *
+      static_cast<std::size_t>(large->temporal.video_latent_frames) *
+      static_cast<std::size_t>(large->latent_height) *
+      static_cast<std::size_t>(large->latent_width));
+  const std::vector<float> large_audio(
+      h3::kH3AudioLatentChannels * h3::kH3AudioTracks *
+      static_cast<std::size_t>(large->temporal.audio_latent_frames));
+  h3::DenoiserVelocity before;
+  h3::DenoiserVelocity after;
+  CHECK(cancelling->Forward(0, large_video, large_audio, nullptr, &before,
+                            &large_telemetry, &error));
+  // A sixth of the three blocks: halfway through the first.
+  const std::chrono::duration<double, std::milli> delay(
+      large_telemetry.forward_ms.empty() ? 0.0
+                                         : large_telemetry.forward_ms[0] / 6.0);
+  h3::CancellationToken cancelled_midway;
+  std::thread canceller([&] {
+    std::this_thread::sleep_for(delay);
+    cancelled_midway.Cancel();
+  });
+  CHECK(!cancelling->Forward(0, large_video, large_audio, &cancelled_midway,
+                             &ignored, &large_telemetry, &error));
+  canceller.join();
+  CHECK(error.find("cancelled after block") != std::string::npos);
+  error.clear();
+  CHECK(cancelling->Forward(0, large_video, large_audio, nullptr, &after,
+                            &large_telemetry, &error));
+  CHECK(after.video == before.video);
+  CHECK(after.audio == before.audio);
 
   std::cout << "H3 denoiser smoke rows=" << session->layout().rows()
             << " active_blocks=3"
@@ -313,7 +397,7 @@ int CheckOracle() {
     return 1;
   }
   CHECK(session->layout().rows() == 528);
-  CHECK(creation.core_gemm_plan_validations == 4);
+  CHECK(creation.core_gemm_plan_validations == 0);
   CheckBf16Boundary("refined_text", session->refined_text(), expected_refined,
                     0.02);
   CheckBf16Boundary("block0_modulation", session->block0_modulation(),
@@ -548,7 +632,7 @@ int CheckReuseSmoke() {
   CHECK(Finite(first_video));
   CHECK(Finite(first_audio));
   CHECK(first.forward_ms.size() == 3);
-  CHECK(first.dispatches == 142);
+  CHECK(first.dispatches == 112);
   CHECK(first.swap_bytes == 0);
 
   std::cout << "H3 denoiser reuse smoke active_blocks=3 steps=5 "

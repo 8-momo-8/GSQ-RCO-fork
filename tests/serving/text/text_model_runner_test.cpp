@@ -28,10 +28,12 @@
 #include "src/platform/os/env.hpp"
 #include "src/platform/os/os_info.hpp"
 #include "src/runtime/mem/ledger.hpp"
+#include "src/serving/text/speculative_settings.hpp"
 #include "tests/runtime/cache/fake_adapter.hpp"
 #include "tests/runtime/constraint/typed_tagged_syntax.hpp"
 #include "tests/serving/metrics/metrics_values.hpp"
 #include "tests/serving/text/fake_cache_resources.hpp"
+#include "tests/serving/text/fake_expert_cache.hpp"
 #include "tests/support/temporary_directory.hpp"
 
 using gufo::tokenization::kImEnd;
@@ -1234,6 +1236,7 @@ void TestSnapshotCeilingBudgetsStateWhereCharged() {
 /// pinned anonymous pages, or hipHostMalloc shared memory) stays out of it.
 void TestGttChargeDetection() {
   using gufo::ext::DrmFdinfoGtt;
+  using gufo::ext::DrmFdinfoNpu;
   using gufo::ext::GttChargedToCgroup;
   using gufo::ext::GttChargeReading;
   constexpr std::uint64_t mib = std::uint64_t{1} << 20;
@@ -1274,6 +1277,20 @@ void TestGttChargeDetection() {
   Expect(DrmFdinfoGtt("drm-driver:\tamdgpu\ndrm-total-gtt:\t4097\n")->bytes ==
              4097,
          "a figure without a unit is in bytes");
+  // As kernel 7.3.7 writes it. RssShmem had 1404284 KiB beside ROCm's 64 MiB.
+  const std::string npu =
+      "drm-driver:\tamdxdna_accel_driver\ndrm-client-id:\t46762\n"
+      "drm-pdev:\t0000:c3:00.1\n"
+      "amdxdna_accel_driver-heap-alloc:\t231344 KiB\n"
+      "amdxdna_accel_driver-internal-alloc:\t256 MiB\n"
+      "amdxdna_accel_driver-external-alloc:\t1142136 KiB\n"
+      "drm-total-memory:\t1635608 KiB\ndrm-shared-memory:\t0\n";
+  Expect(DrmFdinfoNpu(npu) && DrmFdinfoNpu(npu)->bytes == 1404264ULL << 10 &&
+             DrmFdinfoNpu(npu)->client == "0000:c3:00.1/46762",
+         "amdxdna fdinfo reports its buffers once");
+  Expect(!DrmFdinfoGtt(npu) &&
+             !DrmFdinfoNpu("drm-driver:\tamdgpu\ndrm-total-memory:\t3 MiB\n"),
+         "each driver is counted by its own reader");
   Expect(!DrmFdinfoGtt("drm-driver:\ti915\ndrm-total-gtt:\t3 MiB\n"),
          "other drivers are not counted");
   Expect(!DrmFdinfoGtt("pos:\t0\nflags:\t02\n"),
@@ -2410,9 +2427,7 @@ void LegacyResourceClaimAggregateKeepsItsFields() {
 }
 
 void ExpertCacheClaimBoundsTheAutomaticBudget() {
-  // The store is incomplete here; only its address is compared, never used.
-  std::byte storage{};
-  auto* store = reinterpret_cast<gufo::expert_stream::Store*>(&storage);
+  FakeExpertCache store;
   gufo::ext::TextRunnerResourceClaim claim{};
   claim.retained_snapshot_capacity_bytes = 10u << 20;
   Expect(!claim.expert_cache.store &&
@@ -2421,7 +2436,7 @@ void ExpertCacheClaimBoundsTheAutomaticBudget() {
   claim.expert_cache.prompt_cache_share_per_session_bytes = 1u << 20;
   Expect(gufo::ext::AutomaticRetainedBytes(claim, 4) == (10u << 20),
          "a share without a store is ignored");
-  claim.expert_cache.store = store;
+  claim.expert_cache.store = &store;
   Expect(gufo::ext::AutomaticRetainedBytes(claim, 1) == (1u << 20) &&
              gufo::ext::AutomaticRetainedBytes(claim, 3) == (3u << 20),
          "the share scales with the sessions");
@@ -2432,7 +2447,27 @@ void ExpertCacheClaimBoundsTheAutomaticBudget() {
          "a store without a share keeps the automatic budget");
 }
 
+// The load log names the drafter that runs, whoever chose it.
+void SpeculationLogNamesTheDrafter() {
+  using gufo::server::SpeculationLogFields;
+  gufo::ext::TextSpeculativeConfig config;
+  Expect(SpeculationLogFields(config, std::nullopt) ==
+             "speculative=off draft_limit=7",
+         "no speculation");
+  Expect(SpeculationLogFields(config, 0) == "speculative=off draft_limit=0",
+         "a runner that does not draft");
+  Expect(SpeculationLogFields(config, 5) == "speculative=package draft_limit=5",
+         "a package's own drafter");
+  config.backend = gufo::ext::TextSpeculativeBackend::kDFlash;
+  config.max_draft_tokens = 4;
+  config.draft_policy = "adaptive";
+  Expect(SpeculationLogFields(config, std::nullopt) ==
+             "speculative=dflash2 draft_limit=4 draft_policy=adaptive",
+         "a selected backend");
+}
+
 int main() {
+  SpeculationLogNamesTheDrafter();
   LegacyResourceClaimAggregateKeepsItsFields();
   ExpertCacheClaimBoundsTheAutomaticBudget();
   TestPromptCountingValidatesCapabilitiesBeforeInference();

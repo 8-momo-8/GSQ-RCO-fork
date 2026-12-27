@@ -56,7 +56,7 @@ its own `AGENTS.md`.
   HIP resources): `runtime/<area>/`.
 - Talks to the OS or a device: `platform/<leaf>/`.
 - Handles a request or runs a service: `serving/<context>/`.
-- Parses a command line: `cli/<command>/`.
+- Parses a command line: `cli/src/<command>/`.
 - Belongs to one model: `src/models/<model>/`; shared by a family:
   `src/families/<family>/`.
 - Not in the serving path (evaluation, comparison helpers): `tooling/`.
@@ -65,7 +65,7 @@ its own `AGENTS.md`.
 
 - Choose the layer from what the code must include. If a rule fails, move
   the code to the layer whose types it needs; do not add an exception.
-- Name a file after its component and concept (`embedding_service.cpp`, not
+- Name a file after its component and concept (`image_service.cpp`, not
   `service.cpp`).
 - Keep code that changes together in one directory: a facade beside its
   crate, model kernels beside the model.

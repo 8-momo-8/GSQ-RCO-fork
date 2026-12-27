@@ -1,0 +1,26 @@
+[package]
+name = "gufo-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# The C functions of include/gufo/audio_test.h.
+test-interface = []
+
+[dependencies]
+gufo-audio-decode = { path = "../../formats/audio_decode" }
+gufo-audio-model = { path = "model" }
+gufo-base64 = { path = "../../formats/base64" }
+gufo-ffi = { path = "../../platform/ffi" }
+gufo-http-server = { path = "../../protocol/http_server" }
+gufo-metrics = { path = "../metrics" }
+gufo-realtime-voice = { path = "../../protocol/realtime_voice" }
+gufo-serve-host = { path = "../launch/serve_host" }
+gufo-speech-request = { path = "../../protocol/speech_request" }
+gufo-speech-stream = { path = "../../protocol/speech_stream" }
+
+[dev-dependencies]
+gufo-ffi = { path = "../../platform/ffi", features = ["testing"] }

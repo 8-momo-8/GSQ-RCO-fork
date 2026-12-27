@@ -3,40 +3,6 @@
 
 namespace {
 
-TEST_CASE("TestStopSequenceChunkBoundaries") {
-  using gufo::server::StopSequenceFilter;
-  const auto check = [](std::vector<std::string> stops, std::string text,
-                        std::string expected, std::string matched) {
-    // Include single-byte token pieces and every two-piece boundary.
-    for (std::size_t split = 0; split <= text.size() + 1; ++split) {
-      StopSequenceFilter filter(stops);
-      std::string output;
-      if (split > text.size()) {
-        for (const char byte : text)
-          output += filter.Push(std::string_view(&byte, 1));
-      } else {
-        output += filter.Push(std::string_view(text).substr(0, split));
-        output += filter.Push(std::string_view(text).substr(split));
-      }
-      output += filter.Finish();
-      Expect(output == expected,
-             "stop matching is independent of token boundaries");
-      Expect(filter.stopped() == !matched.empty(), "correct stop detection");
-      if (filter.stopped())
-        Expect(filter.matched_sequence() == matched,
-               "correct matched sequence");
-    }
-  };
-  check({"<STOP>"}, "before<STOP>after", "before", "<STOP>");
-  check({"END", "STOP"}, "stENDlaterSTOP", "st", "END");
-  check({"abc", "b"}, "abc", "a", "b");
-  check({"aba", "ba"}, "aba", "", "aba");
-  check({"abab"}, "aaababtail", "aa", "abab");
-  check({"┌終"}, "hi┌終later", "hi", "┌終");
-  check({"STOP"}, "SSTOSTxST", "SSTOSTxST", "");
-  check({"STOP"}, "STOP", "", "STOP");
-}
-
 TEST_CASE("TestStopSequencesPreserveExecutedState") {
   using Finish = gufo::server::TextGenerationBackend::FinishReason;
   for (const bool multi : {false, true}) {
@@ -168,8 +134,8 @@ TEST_CASE("TestHeldTextEndsTheReply") {
 
       const auto stopped = run(make(), 8);
       Expect(stopped.finish_reason == Finish::kStop &&
-                 stopped.text == "aHELD" && stopped.tokens.size() == 3 &&
-                 !stopped.piece_ends.empty() &&
+                 stopped.stop_token == 77u && stopped.text == "aHELD" &&
+                 stopped.tokens.size() == 3 && !stopped.piece_ends.empty() &&
                  stopped.piece_ends.back() == stopped.text.size(),
              "a stop token publishes the held text after the last piece");
 
@@ -182,8 +148,10 @@ TEST_CASE("TestHeldTextEndsTheReply") {
 
       const auto matched = run(make(), 8, {"EL"});
       Expect(matched.finish_reason == Finish::kStopSequence &&
-                 matched.stop_sequence == "EL" && matched.text == "aH",
-             "held text passes the stop-sequence filter");
+                 !matched.stop_token && matched.stop_sequence == "EL" &&
+                 matched.text == "aH",
+             "held text passes the stop-sequence filter, which then ends the "
+             "reply in place of the stop token");
 
       auto control = make();
       control->held_text.clear();
@@ -429,6 +397,61 @@ TEST_CASE("TestRestoreCopiesRunBesideDecoders") {
   CheckRestoreBesideDecoders(true);
   CheckRestoreBesideDecoders(false);
   CheckRestoreBesideDecoders(true, false);
+}
+
+// The copies run on a thread of their own, whose error must reach the
+// admission. It comes after the last piece here: before it, the cache's own
+// check would refuse the incomplete restore too.
+TEST_CASE("TestRestoreThatFailsBesideDecodersIsRecomputed") {
+  auto control = std::make_shared<FakeControl>();
+  control->max_context = 4096;
+  control->snapshots = true;
+  std::atomic<std::size_t> pieces{0}, last{0};
+  std::atomic<bool> beside{true}, failed{false};
+  control->restored_piece_callback = [&] {
+    beside = beside && gufo::cache::CopyingBesideDecode();
+    if (++pieces < last || last == 0)
+      return;
+    failed = true;
+    throw std::runtime_error("the restore failed");
+  };
+  TextSchedulerPolicy policy;
+  policy.restore_beside_decoders_after = {};
+  policy.restore_beside_rounds = 0;
+  auto scheduler = MakeScheduler(control, 2, 2, policy);
+  const std::vector<TextRunnerToken> history(2200, 1);
+  Expect(!scheduler->Submit(history, 2, 0.0F).Wait().cancelled,
+         "history request completes");
+  control->advance_delay_us = 500;
+  auto decoder = scheduler->Submit({2, 20}, 3000, 0.0F);
+  const auto decoding = [&] {
+    const auto events = control->Events();
+    return std::ranges::any_of(events, [](const auto& event) {
+      return event.kind == EventKind::kAdvance && event.label == 2;
+    });
+  };
+  while (!decoding())
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const auto branch = [&](TextRunnerToken end) {
+    std::vector<TextRunnerToken> prompt(history.begin(),
+                                        history.begin() + 2100);
+    prompt.push_back(end);
+    return scheduler->Submit(prompt, 2, 0.0F).Wait();
+  };
+  const auto restored = branch(9);
+  Expect(restored.cache_restore_bytes > 0 && pieces > 0,
+         "the first branch restores");
+  last = pieces.exchange(0);
+  const auto computed = branch(8);
+  control->advance_delay_us = 0;
+  Expect(failed && beside, "the last piece fails, beside the decoder");
+  Expect(!computed.cancelled && computed.cache_restore_bytes == 0 &&
+             computed.cached_prompt_tokens == 0,
+         "nothing of the failed restore is kept");
+  Expect(computed.tokens == ExpectedTokens(1, 2),
+         "the request computes its whole prompt");
+  Expect(!decoder.Wait().cancelled, "the decoder completes");
+  scheduler.reset();
 }
 
 TEST_CASE("TestCapturedDecoderResumesBeforeMorePrefill") {
@@ -795,19 +818,18 @@ TEST_CASE("TestAdmissionLoggingIsDebugTierOnly") {
 // only when the loop re-forms repeatedly. Varied generation is untouched.
 TEST_CASE("TestRepeatedGenerationDrift") {
   using Finish = gufo::server::TextGenerationBackend::FinishReason;
-  const auto submit =
-      [](std::vector<std::uint32_t> scripted, std::size_t limit,
-         gufo::sampling::SamplingConfig config = {}) {
-        auto control = std::make_shared<FakeControl>();
-        control->incremental_text_is_exact = true;
-        control->max_context = 1'000'000;
-        control->scripted_tokens = std::move(scripted);
-        auto scheduler = MakeScheduler(control, 1);
-        return scheduler
-            ->Submit({1}, limit, config, {}, true,
-                     TextGenerationScheduler::RequestMetadata{})
-            .Wait();
-      };
+  const auto submit = [](std::vector<std::uint32_t> scripted, std::size_t limit,
+                         gufo::sampling::SamplingConfig config = {}) {
+    auto control = std::make_shared<FakeControl>();
+    control->incremental_text_is_exact = true;
+    control->max_context = 1'000'000;
+    control->scripted_tokens = std::move(scripted);
+    auto scheduler = MakeScheduler(control, 1);
+    return scheduler
+        ->Submit({1}, limit, config, {}, true,
+                 TextGenerationScheduler::RequestMetadata{})
+        .Wait();
+  };
   std::vector<std::uint32_t> drift;
   for (std::uint32_t i = 0; i < 4096; ++i)
     drift.push_back(1000 + i);
@@ -833,16 +855,16 @@ TEST_CASE("TestRepeatedGenerationDrift") {
       short_drift.push_back(6000 + i);
     for (std::uint32_t rep = 0; rep < 10; ++rep)
       for (std::uint32_t j = 0; j < 48; ++j)
-        short_drift.push_back(
-            20000 + j + (j == (rep * 7) % 48 ? 500000 + rep * 1000 : 0));
+        short_drift.push_back(20000 + j +
+                              (j == (rep * 7) % 48 ? 500000 + rep * 1000 : 0));
     const auto short_drifted = submit(short_drift, short_drift.size());
     Expect(short_drifted.finish_reason == Finish::kStopSequence &&
                short_drifted.stop_sequence == "(repetition)",
            "short answer drift stops as repetition: " +
                short_drifted.stop_sequence);
-    Expect(short_drifted.tokens.size() > 248 &&
-               short_drifted.tokens.size() < 520,
-           "short answer drift aborts well before the answer grows long");
+    Expect(
+        short_drifted.tokens.size() > 248 && short_drifted.tokens.size() < 520,
+        "short answer drift aborts well before the answer grows long");
   }
   // Period-1 and period-2 exact loops: 96 repeated tokens are enough even
   // though their periods are below the old 6-token exact-cycle floor.
@@ -866,8 +888,7 @@ TEST_CASE("TestRepeatedGenerationDrift") {
       alternating.push_back(4500 + i);
     for (std::uint32_t i = 0; i < 2048; ++i)
       alternating.push_back(i & 1u ? 7001 : 7000);
-    const auto alternating_stopped =
-        submit(alternating, alternating.size());
+    const auto alternating_stopped = submit(alternating, alternating.size());
     Expect(alternating_stopped.finish_reason == Finish::kStopSequence &&
                alternating_stopped.stop_sequence == "(repetition)",
            "two-token alternating loop stops as repetition: " +

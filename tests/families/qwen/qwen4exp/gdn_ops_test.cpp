@@ -1601,15 +1601,14 @@ void CheckStreamedZ() {
   Upload(&d_state_out, state0);
   Upload(&d_conv_out, conv0);
   // The streamed run receives a valid z pointer (unused) and the stream table.
-  q::GatedDeltaNet(d_qkv.get(), kChannels, d_z.get(), kZ, d_alpha.get(),
-                   d_conv_w.get(), d_a.get(), d_dt.get(), d_norm.get(),
-                   d_conv_out.get(), d_scratch.get(), d_qn.get(), d_kn.get(),
-                   d_raw.get(), d_state_out.get(), d_out_out.get(), nullptr, {},
-                   {}, kTokens, kKHeads, kVHeads, kDim, kKernel, true, false,
-                   kEps, nullptr, nullptr, q::GdnCheckpoint{}, std::uint32_t{0},
-                   nullptr, nullptr, nullptr, q::GdnAlphaBeta{},
-                   q::GdnPending{}, q::GdnZTail{}, d_table.get(), slices, 4096,
-                   kChannels);
+  q::GatedDeltaNet(
+      d_qkv.get(), kChannels, d_z.get(), kZ, d_alpha.get(), d_conv_w.get(),
+      d_a.get(), d_dt.get(), d_norm.get(), d_conv_out.get(), d_scratch.get(),
+      d_qn.get(), d_kn.get(), d_raw.get(), d_state_out.get(), d_out_out.get(),
+      nullptr, {}, {}, kTokens, kKHeads, kVHeads, kDim, kKernel, true, false,
+      kEps, nullptr, nullptr, q::GdnCheckpoint{}, std::uint32_t{0}, nullptr,
+      nullptr, nullptr, q::GdnAlphaBeta{}, q::GdnPending{}, q::GdnZTail{},
+      d_table.get(), slices, 4096, kChannels);
   CheckHip(hipDeviceSynchronize(), "z stream result");
   const auto same = [](const auto& a, const auto& b, const char* name) {
     if (std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) != 0)

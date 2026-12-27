@@ -529,8 +529,7 @@ struct IqFormat<(WeightType)39> {
   static __device__ __forceinline__ Sub At(const IqBlock<kWords>& b, int ib) {
     const int off = 17 * ib;
     const std::uint32_t e = (b.w[off / 4] >> (8 * (off % 4))) & 0xffu;
-    const float scale =
-        __builtin_bit_cast(float, e ? e << 23 : 0x00400000u);
+    const float scale = __builtin_bit_cast(float, e ? e << 23 : 0x00400000u);
     return {WordAt(b, off + 1), WordAt(b, off + 5), WordAt(b, off + 9),
             WordAt(b, off + 13), IqPackHalf2(scale, 0.0f)};
   }
@@ -552,16 +551,14 @@ struct IqFormat<(WeightType)39> {
     const std::uint32_t bytes1 = HighBytes(b >> shift);
     const IqHalf2 sc = __builtin_bit_cast(IqHalf2, s.affine);
     const IqHalf2 scale = {sc.x, sc.x}, bias = {sc.y, sc.y};
-    const std::uint32_t p[4] = {
-        __builtin_amdgcn_perm(bytes0, 0u, 0x050c040cu),
-        __builtin_amdgcn_perm(bytes0, 0u, 0x070c060cu),
-        __builtin_amdgcn_perm(bytes1, 0u, 0x050c040cu),
-        __builtin_amdgcn_perm(bytes1, 0u, 0x070c060cu)};
+    const std::uint32_t p[4] = {__builtin_amdgcn_perm(bytes0, 0u, 0x050c040cu),
+                                __builtin_amdgcn_perm(bytes0, 0u, 0x070c060cu),
+                                __builtin_amdgcn_perm(bytes1, 0u, 0x050c040cu),
+                                __builtin_amdgcn_perm(bytes1, 0u, 0x070c060cu)};
 #pragma unroll
     for (int i = 0; i < 4; ++i)
       out[i] = __builtin_bit_cast(
-          std::uint32_t,
-          __builtin_bit_cast(IqHalf2, p[i]) * scale + bias);
+          std::uint32_t, __builtin_bit_cast(IqHalf2, p[i]) * scale + bias);
   }
 };
 
@@ -592,7 +589,8 @@ __device__ __forceinline__ void ShareIqSub(const Sub& mine, int h,
 // compact rows [pad_bounds[e] + 128 j, +128) of rows_in (the activation row
 // of each, -1 for padding) and rows_out (its output row). A pair writes
 // silu(gate) * up.
-template<WeightType kType, bool kPair, int kSlots, bool kReluOut, int kWaveBlock>
+template<WeightType kType, bool kPair, int kSlots, bool kReluOut,
+         int kWaveBlock>
 __launch_bounds__(kWaveBlock * 32) __global__
     void RoutedIqKernel(const std::uint8_t* __restrict__ w0,
                         const std::uint8_t* __restrict__ w1,
@@ -601,13 +599,12 @@ __launch_bounds__(kWaveBlock * 32) __global__
                         const std::uint32_t* __restrict__ n_tiles,
                         const std::int32_t* __restrict__ pad_bounds,
                         const std::int32_t* __restrict__ sorted_slots,
-                        std::uint32_t x_div,
-                        _Float16* __restrict__ out, std::uint32_t m,
-                        std::uint32_t k) {
+                        std::uint32_t x_div, _Float16* __restrict__ out,
+                        std::uint32_t m, std::uint32_t k) {
   using F = IqFormat<kType>;
   using Block = IqBlock<F::kWords>;
   constexpr int kThreadsBlock = kWaveBlock * 32;
-  constexpr int kTiles = kSlots / 16;         // 16-token product tiles
+  constexpr int kTiles = kSlots / 16;  // 16-token product tiles
   constexpr int kStageParts = kThreadsBlock / kSlots;
   constexpr int kVec = kIqStageK / (kStageParts * 8);
   static_assert(kVec >= 1 && kStageParts * kVec * 8 == kIqStageK,
@@ -668,8 +665,8 @@ __launch_bounds__(kWaveBlock * 32) __global__
   const std::int32_t in_slot =
       stage_ok && st < count ? sorted_slots[begin + st] : -1;
   const std::int32_t in_row =
-      in_slot >= 0 ? static_cast<std::int32_t>(static_cast<std::uint32_t>(
-                         in_slot) / x_div)
+      in_slot >= 0 ? static_cast<std::int32_t>(
+                         static_cast<std::uint32_t>(in_slot) / x_div)
                    : -1;
   const std::uint16_t* xs =
       in_row >= 0 ? x + static_cast<std::uint64_t>(in_row) * k + as : nullptr;
@@ -794,9 +791,9 @@ __launch_bounds__(kWaveBlock * 32) __global__
         const std::uint32_t own =
             out_pair(h ? acc[1][t][2 * j] : acc[0][t][2 * j],
                      h ? acc[1][t][2 * j + 1] : acc[0][t][2 * j + 1]);
-        const std::uint32_t theirs = IqSwap(
-            out_pair(h ? acc[0][t][2 * j] : acc[1][t][2 * j],
-                     h ? acc[0][t][2 * j + 1] : acc[1][t][2 * j + 1]));
+        const std::uint32_t theirs =
+            IqSwap(out_pair(h ? acc[0][t][2 * j] : acc[1][t][2 * j],
+                            h ? acc[0][t][2 * j + 1] : acc[1][t][2 * j + 1]));
         even[j] = h ? theirs : own;
         odd[j] = h ? own : theirs;
       }
@@ -860,8 +857,7 @@ void LaunchRoutedIq(const void* w0, const void* w1, const __half* x,
   const dim3 grid(static_cast<unsigned int>((m + rows - 1) / rows), max_tiles);
   hipLaunchKernelGGL(
       (RoutedIqKernel<kType, kPair, kSlots, kReluOut, kWaveBlock>), grid,
-      dim3(kWaveBlock * 32), 0, stream,
-      static_cast<const std::uint8_t*>(w0),
+      dim3(kWaveBlock * 32), 0, stream, static_cast<const std::uint8_t*>(w0),
       static_cast<const std::uint8_t*>(w1),
       reinterpret_cast<const std::uint16_t*>(x), tiles, n_tiles, pad_bounds,
       sorted_slots, x_div, reinterpret_cast<_Float16*>(out),
@@ -912,8 +908,8 @@ bool NemoRoutedIqGemm(const void* w, int type, const void* x,
                       const std::int32_t* pad_bounds,
                       const std::int32_t* sorted_slots, std::uint32_t x_div,
                       void* out, std::size_t m, std::size_t k,
-                      hipStream_t stream, std::uint32_t max_tiles,
-                      bool relu, std::uint32_t tile_slots) {
+                      hipStream_t stream, std::uint32_t max_tiles, bool relu,
+                      std::uint32_t tile_slots) {
   if (!RoutedIqShape(w, reinterpret_cast<const __half*>(x),
                      reinterpret_cast<const __half*>(out), n_tiles, m, k))
     return false;
@@ -923,42 +919,42 @@ bool NemoRoutedIqGemm(const void* w, int type, const void* x,
     case WeightType::kIQ2_XXS:
       if (relu)
         LaunchRoutedIqSlots<WeightType::kIQ2_XXS, false, true>(
-            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div,
-            oh, m, k, stream, max_tiles, tile_slots);
+            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div, oh,
+            m, k, stream, max_tiles, tile_slots);
       else
         LaunchRoutedIqSlots<WeightType::kIQ2_XXS, false, false>(
-            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div,
-            oh, m, k, stream, max_tiles, tile_slots);
+            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div, oh,
+            m, k, stream, max_tiles, tile_slots);
       return true;
     case WeightType::kIQ2_XS:
       if (relu)
         LaunchRoutedIqSlots<WeightType::kIQ2_XS, false, true>(
-            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div,
-            oh, m, k, stream, max_tiles, tile_slots);
+            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div, oh,
+            m, k, stream, max_tiles, tile_slots);
       else
         LaunchRoutedIqSlots<WeightType::kIQ2_XS, false, false>(
-            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div,
-            oh, m, k, stream, max_tiles, tile_slots);
+            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div, oh,
+            m, k, stream, max_tiles, tile_slots);
       return true;
     case WeightType::kIQ3_XXS:
       if (relu)
         LaunchRoutedIqSlots<WeightType::kIQ3_XXS, false, true>(
-            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div,
-            oh, m, k, stream, max_tiles, tile_slots);
+            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div, oh,
+            m, k, stream, max_tiles, tile_slots);
       else
         LaunchRoutedIqSlots<WeightType::kIQ3_XXS, false, false>(
-            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div,
-            oh, m, k, stream, max_tiles, tile_slots);
+            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div, oh,
+            m, k, stream, max_tiles, tile_slots);
       return true;
     case static_cast<WeightType>(39):
       if (relu)
         LaunchRoutedIqSlots<(WeightType)39, false, true>(
-            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div,
-            oh, m, k, stream, max_tiles, tile_slots);
+            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div, oh,
+            m, k, stream, max_tiles, tile_slots);
       else
         LaunchRoutedIqSlots<(WeightType)39, false, false>(
-            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div,
-            oh, m, k, stream, max_tiles, tile_slots);
+            w, nullptr, xh, tiles, n_tiles, pad_bounds, sorted_slots, x_div, oh,
+            m, k, stream, max_tiles, tile_slots);
       return true;
     default:
       return false;

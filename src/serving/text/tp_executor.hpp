@@ -208,7 +208,8 @@ public:
   /// its request ended. The request then fails too.
   [[nodiscard]] bool AwaitDependencies(std::uint64_t sequence) const;
   /// How long an ended producer's verdict may take. For tests.
-  void SetDependencyGrace(std::chrono::milliseconds grace) noexcept {
+  void SetDependencyGrace(std::chrono::milliseconds grace) {
+    const std::lock_guard<std::mutex> lock(mutex_);
     dependency_grace_ = grace;
   }
   /// Why the instruction channel failed, or empty while it works.
@@ -233,6 +234,8 @@ public:
   [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
       const override;
   [[nodiscard]] std::string ToolDialectId() const override;
+  [[nodiscard]] bool EnforcesToolArguments(
+      const ChatRequest& request) const override;
   /// Rank 1 builds a request's reasoning budget with its own runner, so rank
   /// 0 must build it from the same tags, control tokens and vocabulary.
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override;
@@ -265,7 +268,7 @@ public:
       const TextPromptContext& context) const override;
   [[nodiscard]] std::shared_ptr<const TextPromptContext> DecodePromptContext(
       std::span<const std::uint8_t> bytes) const override;
-  [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
+  [[nodiscard]] ext::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override;
   [[nodiscard]] std::string Decode(
       std::span<const TextRunnerToken> tokens) const override;

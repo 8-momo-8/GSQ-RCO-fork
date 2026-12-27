@@ -92,6 +92,7 @@ if(TARGET gufo_deepseek41flash_hip)
       kernels/rocm/backend.hip.cpp
       kernels/rocm/ds41_expert_gemv.hip.cpp
       kernels/rocm/ds41_gemv.hip.cpp
+      kernels/rocm/ds41_head_screen.hip.cpp
       kernels/rocm/ds41_v41.hip.cpp
       vision/encoder.hip
       vision/lt_gemm.hip
@@ -199,7 +200,7 @@ _deepseek41flash_test(tokenizer "hip;tokenization"
 _deepseek41flash_test(checkpoint_size "hip;cache"
   LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
 foreach(name IN ITEMS attention candidate_mask draft_sampling expert_store
-                      hc_state_pass mmq_typed)
+                      hc_state_pass head_screen mmq_typed)
   _deepseek41flash_test(${name} "hip;gpu;rdna35;quality;deepseek41flash-gpu"
     LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
 endforeach()
@@ -233,3 +234,14 @@ foreach(name IN ITEMS load_probe f16_bench gemv_bench vision_probe)
     add_dependencies(deepseek41flash_probes deepseek41flash_${name})
   endif()
 endforeach()
+
+if(BUILD_TESTING)
+  # Every load-time buffer is counted by the announced memory need.
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME deepseek41flash.uncounted_allocations
+    COMMAND ${Python3_EXECUTABLE}
+      ${PROJECT_SOURCE_DIR}/tests/runtime/hip/uncounted_allocations_test.py
+      ${CMAKE_CURRENT_LIST_DIR}/tests/uncounted_allocations.json)
+  set_tests_properties(deepseek41flash.uncounted_allocations PROPERTIES
+    LABELS "cpu;repository;deepseek41flash" TIMEOUT 30)
+endif()

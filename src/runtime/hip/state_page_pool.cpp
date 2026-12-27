@@ -418,7 +418,7 @@ std::vector<hipMemGenericAllocationHandle_t> PagePool::CheckRefaults(
     auto& list = recycled_.empty() ? free_ : recycled_;
     surplus.push_back(list.back());
     list.pop_back();
-    StateLedger::Process().RemovePooled(kPageBytes);
+    StateLedger::Process().BeginRelease(kPageBytes);
   }
   window_reclaimed_ = 0;
   return surplus;
@@ -1183,6 +1183,7 @@ PagePoolStats PagePool::Stats() const {
   std::lock_guard lock(mutex_);
   stats.free_pages = free_.size() + recycled_.size();
   stats.pages_in_use = in_use_;
+  stats.starved = starved_ && stats.free_pages < kLowPages;
   stats.created_on_demand = created_on_demand_;
   stats.created_ahead = created_ahead_;
   stats.skipped_below_floor = skipped_below_floor_;
@@ -1199,9 +1200,11 @@ void PagePool::Run() {
   while (!stop_) {
     if (auto surplus = CheckRefaults(Clock::now()); !surplus.empty()) {
       lock.unlock();
-      for (const auto handle : surplus)
+      for (const auto handle : surplus) {
         if (!ReturnHome(handle))
           (void)hipMemRelease(handle);
+        StateLedger::Process().EndRelease(kPageBytes);
+      }
       lock.lock();
       continue;
     }
@@ -1267,6 +1270,7 @@ void PagePool::Run() {
         // Writers take pooled or on-demand pages. Look again once memory
         // may have freed.
         ++skipped_below_floor_;
+        starved_ = free < kLowPages;
         warm_bytes_ = 0;
         // Nothing more this thread can do until memory frees: Drain() must
         // not wait for a refill that may never come.
@@ -1277,6 +1281,7 @@ void PagePool::Run() {
         });
         continue;
       }
+      starved_ = false;
       lock.unlock();
       hipMemGenericAllocationHandle_t handle{};
       const bool created = CreatePage(&handle);
@@ -1296,6 +1301,7 @@ void PagePool::Run() {
       warm_bytes_ = warm_bytes_ > kPageBytes ? warm_bytes_ - kPageBytes : 0;
       continue;
     }
+    starved_ = false;
     warm_bytes_ = 0;
     // Pages of released regions that no region promises any more go back to
     // the driver, on this thread only: a release may wait for the device.
@@ -1305,12 +1311,13 @@ void PagePool::Run() {
       auto& list = recycled_.empty() ? free_ : recycled_;
       const auto handle = list.back();
       list.pop_back();
-      StateLedger::Process().RemovePooled(kPageBytes);
+      StateLedger::Process().BeginRelease(kPageBytes);
       lock.unlock();
       // A page the cache lent goes back to it: the cache still maps it, so
       // releasing it to the driver would free nothing.
       if (!ReturnHome(handle))
         (void)hipMemRelease(handle);
+      StateLedger::Process().EndRelease(kPageBytes);
       lock.lock();
       continue;
     }

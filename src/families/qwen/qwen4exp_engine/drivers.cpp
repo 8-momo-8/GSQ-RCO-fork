@@ -26,6 +26,7 @@
 #include "gufo/ext/options.hpp"
 #include "gufo/ext/text.hpp"
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
+#include "src/families/qwen/logit_compare/logit_comparator.hpp"
 #include "src/families/qwen/qwen4exp_engine/bench_yarn.hpp"
 #include "src/families/qwen/qwen4exp_engine/engine.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
@@ -37,7 +38,6 @@
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/families/qwen/vision/encoder.hpp"
 #include "src/families/qwen/vision/prompt.hpp"
-#include "src/tooling/logit_compare/logit_comparator.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -196,16 +196,16 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
     std::cerr << "Unsupported " << name << " chat template: " << error << '\n';
     return nullptr;
   }
-  const bool* fast = ext::FindOption<bool>(opt.provider_options, "--qwen4-fast");
+  const bool* fast =
+      ext::FindOption<bool>(opt.provider_options, "--qwen4-fast");
   const bool fast_mode = fast != nullptr && *fast;
   auto model = models::qwen4exp::Model::Load(
       opt.model_path,
       {.max_context = kDefaultContext,
-       .mtp_model_path =
-           (opt.speculative_backend == "mtp" || auto_backend)
-               ? traits.ResolveMtpPath(reader, opt.model_path,
-                                       opt.mtp_model_path)
-               : "",
+       .mtp_model_path = (opt.speculative_backend == "mtp" || auto_backend)
+                             ? traits.ResolveMtpPath(reader, opt.model_path,
+                                                     opt.mtp_model_path)
+                             : "",
        .dflash_model_path =
            (opt.speculative_backend == "dflash2" || auto_backend)
                ? opt.dflash_model_path
@@ -324,10 +324,9 @@ int RunQwen4expBenchmarkImpl(
     return 1;
   }
   const std::string mtp_path =
-      (mtp || auto_backend)
-          ? traits.ResolveMtpPath(*reader, options.model_path,
-                                  options.mtp_model_path)
-          : std::string{};
+      (mtp || auto_backend) ? traits.ResolveMtpPath(*reader, options.model_path,
+                                                    options.mtp_model_path)
+                            : std::string{};
   if ((mtp || auto_backend) && mtp_path.empty()) {
     std::cerr << "Error: --speculative mtp requires --mtp-model or a GGUF "
                  "with its MTP block\n";
@@ -623,8 +622,7 @@ int RunQwen4expBenchmarkImpl(
             const std::size_t tail =
                 std::min({question.size(), depth, prefix.size()});
             std::copy_n(question.end() - static_cast<std::ptrdiff_t>(tail),
-                        tail,
-                        prefix.end() - static_cast<std::ptrdiff_t>(tail));
+                        tail, prefix.end() - static_cast<std::ptrdiff_t>(tail));
           }
         }
         if (!session || !session->Sync(std::span(prefix), &error)) {
@@ -633,7 +631,7 @@ int RunQwen4expBenchmarkImpl(
         }
         std::vector<std::int32_t> generated;
         const std::vector<sampling::TokenId> history(prefix.begin(),
-                                                      prefix.end());
+                                                     prefix.end());
         sampling::SamplerState sampler(options.sampling, history);
         const auto start = std::chrono::steady_clock::now();
         while (generated.size() < generation_length) {
@@ -677,14 +675,13 @@ int RunQwen4expBenchmarkImpl(
                 proposed == 0 ? 0.0
                               : 100.0 * static_cast<double>(accepted) /
                                     static_cast<double>(proposed);
-            std::cerr << name
-                      << " speculative_acceptance_including_lookup="
+            std::cerr << name << " speculative_acceptance_including_lookup="
                       << stats.accepted << '/' << stats.drafted << " ("
                       << std::fixed << std::setprecision(1)
                       << overall_acceptance << "%)\n";
             std::cerr << name << " dflash2_acceptance=" << accepted << '/'
-                      << proposed << " (" << std::fixed
-                      << std::setprecision(1) << acceptance << "%)\n";
+                      << proposed << " (" << std::fixed << std::setprecision(1)
+                      << acceptance << "%)\n";
           }
         }
         if (options.verbose) {

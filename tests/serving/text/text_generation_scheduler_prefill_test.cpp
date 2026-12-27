@@ -110,6 +110,34 @@ TEST_CASE("TestLongPrefillAgesPastShorterArrivals") {
          "a long prompt ages past a stream of shorter ones");
 }
 
+// A prompt ages from its admission: what the server prefilled before does not
+// let a long prompt pass a shorter one.
+TEST_CASE("TestPromptsAgeFromTheirAdmission") {
+  auto control = std::make_shared<FakeControl>();
+  control->prefill_capacity = 8;
+  control->block_prefill_label = 2;
+  auto scheduler =
+      MakeScheduler(control, 3, 2, {.max_pending_requests_per_client = 16});
+  const auto prompt = [](TextRunnerToken label, std::size_t tokens) {
+    std::vector<TextRunnerToken> tokens_of(tokens, 7);
+    tokens_of.front() = label;
+    return tokens_of;
+  };
+  Expect(scheduler->Submit(prompt(1, 100), 1, 0.0F).Wait().tokens.size() == 1,
+         "an earlier prompt completes");
+  auto running = scheduler->Submit(prompt(2, 10), 1, 0.0F);
+  control->WaitForPrefill(2);
+  auto long_request = scheduler->Submit(prompt(3, 20), 1, 0.0F);
+  auto short_request = scheduler->Submit(prompt(4, 5), 1, 0.0F);
+  control->ReleasePrefill();
+  for (auto* request : {&running, &long_request, &short_request})
+    Expect(request->Wait().tokens.size() == 1, "every prompt completes");
+  const auto events = control->Events();
+  Expect(EventIndex(events, EventKind::kPrefill, 4) <
+             EventIndex(events, EventKind::kPrefill, 3),
+         "the shorter prompt goes first");
+}
+
 TEST_CASE("TestShortArrivalBehindWaitingPrefill") {
   auto control = std::make_shared<FakeControl>();
   control->prefill_capacity = 4;
@@ -329,6 +357,37 @@ TEST_CASE("TestLayeredPrefillDecodesBetweenGroups") {
   Expect(result_a.max_prefill_layer_groups == 1 &&
              result_a.prefill_yield_rounds == 0,
          "a lone prompt runs unsplit");
+}
+
+TEST_CASE("TestSharedPassesAreShorterBesideDecoders") {
+  auto control = std::make_shared<FakeControl>();
+  control->scheduling = gufo::ext::TextSchedulingProfile{
+      .pass_tokens = 4, .shared_pass_tokens = 2};
+  control->block_advance_label = 1;
+  auto scheduler = MakeScheduler(control, 2, 1);
+  const auto passes = [&](TextRunnerToken label) {
+    std::vector<std::size_t> widths;
+    for (const auto& event : control->Events())
+      if (event.kind == EventKind::kPrefill && event.label == label)
+        widths.push_back(event.count);
+    return widths;
+  };
+
+  auto decoder = scheduler->Submit({1}, 30, 0.0F);
+  control->WaitForAdvance(1);
+  auto beside = scheduler->Submit({2, 20, 21, 22, 23, 24, 25}, 2, 0.0F);
+  control->ReleaseAdvance();
+  Expect(decoder.Wait().tokens == ExpectedTokens(1, 30) &&
+             beside.Wait().tokens == ExpectedTokens(2, 2),
+         "shorter shared passes preserve both trajectories");
+  Expect(passes(2) == std::vector<std::size_t>{2, 2, 2, 1},
+         "a prompt beside a decoder takes shared passes");
+
+  auto alone = scheduler->Submit({3, 30, 31, 32, 33, 34, 35}, 2, 0.0F);
+  Expect(alone.Wait().tokens == ExpectedTokens(3, 2),
+         "a lone prompt keeps its trajectory");
+  Expect(passes(3) == std::vector<std::size_t>{4, 3},
+         "a prompt alone keeps the full width");
 }
 
 TEST_CASE("TestOnePassPromptPrefillsBeforeLongerPeer") {

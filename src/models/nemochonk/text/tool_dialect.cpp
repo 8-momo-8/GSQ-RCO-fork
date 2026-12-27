@@ -117,8 +117,7 @@ std::string DecodePartialString(std::string_view body) {
     if (e == 'u') {
       if (i + 6 > body.size())
         break;
-      const auto decode_unit = [](std::string_view quoted,
-                                  std::string* value) {
+      const auto decode_unit = [](std::string_view quoted, std::string* value) {
         try {
           const auto parsed = gufo::json::parse(quoted);
           if (!parsed.is_string())
@@ -130,8 +129,7 @@ std::string DecodePartialString(std::string_view body) {
         }
       };
       std::string decoded;
-      if (decode_unit("\"" + std::string(body.substr(i, 6)) + "\"",
-                      &decoded)) {
+      if (decode_unit("\"" + std::string(body.substr(i, 6)) + "\"", &decoded)) {
         out += decoded;
       } else if (i + 12 <= body.size() &&
                  decode_unit("\"" + std::string(body.substr(i, 12)) + "\"",
@@ -215,7 +213,8 @@ std::optional<std::string> PartialStringArgument(std::string_view text,
   std::size_t key_open = key_close;
   while (key_open > start) {
     --key_open;
-    if (text[key_open] == '"' && (key_open == start || text[key_open - 1] != '\\'))
+    if (text[key_open] == '"' &&
+        (key_open == start || text[key_open - 1] != '\\'))
       break;
   }
   if (text[key_open] != '"' || key_open == key_close)

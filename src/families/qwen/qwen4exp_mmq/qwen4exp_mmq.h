@@ -3,6 +3,14 @@
 #include <hip/hip_runtime.h>
 #include <stddef.h>
 #include <stdint.h>
+
+// Whether slot rows of k values have a down view, the kernels that read them
+// in expert order: Flash-Next (640) and Qwen4-35B-A3B (512). The 320 rows of a
+// Flash-Next TP rank have none.
+constexpr bool qwen4exp_mmq_moe_down_view(int k) {
+  return k == 640 || k == 512;
+}
+
 extern "C" {
 int qwen4exp_mmq_init(int device);
 
@@ -190,6 +198,9 @@ int qwen4exp_mmq_q8_0p_head_rows_preq(const void* W, const void* X_q8, int M,
 // The planar Q6_K output head (q6k_planar.hpp, q6k_head_screen.hip.cpp): an
 // M x 2048 Q6_K head (M >= 256 a multiple of 8, 128-byte aligned, gfx1151)
 // in its own bytes, laid out so that its screen skips the codes' lower bits.
+// 1 when this GPU takes an aligned M x K head, else 0: what a load can plan
+// with before it has the rows.
+int qwen4exp_mmq_q6_Kp_supported(int M, int K);
 // 1 when qwen4exp_mmq_q6_Kp_convert takes such a head, else 0.
 int qwen4exp_mmq_q6_Kp_convertible(const void* W, int M, int K);
 // Rewrites W in place as a planar head; synchronizes `stream`.
@@ -258,8 +269,9 @@ int qwen4exp_mmq_moe_gated_vec_preq(int weight_type, const void* gate,
 // One token's routed gate/up (qwen4exp_mmq_moe_gated_vec_preq, SwiGLU rows in
 // gate_out) and down projection (qwen4exp_mmq_moe_vec's expert-ordered route
 // over those rows, into down_out) in two launches: the gated launch also
-// quantizes the down input. m must be a multiple of 512; counters holds
-// experts_used * m / 32 zeroed words and is left zero.
+// quantizes the down input. m must have a down view
+// (qwen4exp_mmq_moe_down_view); counters holds experts_used * m / 32 zeroed
+// words and is left zero.
 int qwen4exp_mmq_moe_gated_down_vec(int gate_type, const void* gate,
                                const void* up, const void* x_q8,
                                const int32_t* ids, float* gate_out,

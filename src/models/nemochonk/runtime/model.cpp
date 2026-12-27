@@ -1,12 +1,13 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/gguf_reader.hpp>
@@ -22,7 +23,6 @@
 #include "src/models/nemochonk/runtime/engine.hpp"
 #include "src/models/nemochonk/runtime/workspace.hpp"
 #include "src/models/nemochonk/vision/encoder.hpp"
-#include <gufo/ext/experimental/ggml_dequant.hpp>
 
 namespace gufo::models::nemochonk {
 
@@ -152,7 +152,8 @@ std::uint16_t F32ToF16Bits(float value) {
   if (abs == 0)
     return sign;
   if ((bits >> 23 & 0xffu) == 0xffu)
-    return static_cast<std::uint16_t>(sign | 0x7c00u | (abs & 0x7fffffu ? 0x200u : 0u));
+    return static_cast<std::uint16_t>(sign | 0x7c00u |
+                                      (abs & 0x7fffffu ? 0x200u : 0u));
   int exp = static_cast<int>((bits >> 23) & 0xffu) - 127 + 15;
   std::uint32_t mant = bits & 0x7fffffu;
   if (exp <= 0) {
@@ -244,23 +245,21 @@ struct Builder {
                  std::uint32_t cols, bool npu_offload = false) {
     const auto* info =
         Find(name, {cols, rows},
-             {GgmlType::kBF16, GgmlType::kF32, GgmlType::kQ8_0,
-              GgmlType::kQ5_K, GgmlType::kQ6_K, GgmlType::kIQ2_XXS,
-              GgmlType::kIQ2_XS, GgmlType::kIQ3_XXS});
+             {GgmlType::kBF16, GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kQ5_K,
+              GgmlType::kQ6_K, GgmlType::kIQ2_XXS, GgmlType::kIQ2_XS,
+              GgmlType::kIQ3_XXS});
     if (info == nullptr)
       return false;
-    if (info->type == GgmlType::kIQ2_XXS ||
-        info->type == GgmlType::kIQ2_XS ||
+    if (info->type == GgmlType::kIQ2_XXS || info->type == GgmlType::kIQ2_XS ||
         info->type == GgmlType::kIQ3_XXS) {
       if (cols % 256 != 0) {
         Fail("tensor " + name + " is not IQ aligned");
         return false;
       }
-      const std::size_t row_bytes =
-          static_cast<std::size_t>(cols / 256) *
-          (info->type == GgmlType::kIQ2_XXS    ? 66u
-           : info->type == GgmlType::kIQ2_XS   ? 74u
-                                                : 98u);
+      const std::size_t row_bytes = static_cast<std::size_t>(cols / 256) *
+                                    (info->type == GgmlType::kIQ2_XXS  ? 66u
+                                     : info->type == GgmlType::kIQ2_XS ? 74u
+                                                                       : 98u);
       if (info->size_bytes != row_bytes * rows) {
         Fail("tensor " + name + " has unexpected byte size");
         return false;
@@ -341,8 +340,7 @@ struct Builder {
         // Repack to the matrix-core kernels' SoA layout: int8 rows (padded
         // when k is a multiple of 1024 to avoid DRAM-channel aliasing) and
         // exact F16 block scales. Values are unchanged.
-        const std::uint32_t ldq =
-            (cols % 1024 == 0) ? cols + 256 : cols;
+        const std::uint32_t ldq = (cols % 1024 == 0) ? cols + 256 : cols;
         const std::size_t qs_bytes = (std::size_t)rows * ldq;
         const std::size_t d_bytes = (std::size_t)rows * blocks * 2;
         const std::size_t raw_offset = Reserve(gguf_size);
@@ -358,8 +356,7 @@ struct Builder {
         for (unsigned ti = 0; ti < nt; ++ti) {
           workers.emplace_back([&, ti]() {
             for (std::uint32_t r = ti; r < rows; r += nt) {
-              const std::uint8_t* srow =
-                  src + (std::size_t)r * blocks * 34;
+              const std::uint8_t* srow = src + (std::size_t)r * blocks * 34;
               std::uint8_t* qrow = dst_qs + (std::size_t)r * ldq;
               std::uint16_t* drow = dst_d + (std::size_t)r * blocks;
               for (std::uint32_t b = 0; b < blocks; ++b) {
@@ -370,7 +367,8 @@ struct Builder {
             }
           });
         }
-        for (auto& t : workers) t.join();
+        for (auto& t : workers)
+          t.join();
         item.offset = Reserve(item.bytes.size());
         const std::size_t offset = item.offset;
         converted.push_back(std::move(item));
@@ -392,7 +390,7 @@ struct Builder {
               for (int j = 0; j < 32; ++j)
                 npu_bf16[(std::size_t)r * cols + b * 32 + j] =
                     Bf16Bits(d * static_cast<float>(
-                                    static_cast<std::int8_t>(blk[2 + j])));
+                                     static_cast<std::int8_t>(blk[2 + j])));
             }
           std::string npu_error;
           const int id = npu->UploadBf16(
@@ -414,11 +412,15 @@ struct Builder {
           ConvertedUpload q4;
           q4.bytes.resize(q4_qs_bytes + q4_d_bytes);
           auto* dst_qs4 = q4.bytes.data();
-          auto* dst_d4 = reinterpret_cast<std::uint16_t*>(q4.bytes.data() + q4_qs_bytes);
+          auto* dst_d4 =
+              reinterpret_cast<std::uint16_t*>(q4.bytes.data() + q4_qs_bytes);
           for (std::uint32_t r = 0; r < rows; ++r) {
-            const std::uint8_t* srow = src + static_cast<std::size_t>(r) * blocks * 34;
-            std::uint8_t* q4row = dst_qs4 + static_cast<std::size_t>(r) * blocks * 16;
-            std::uint16_t* d4row = dst_d4 + static_cast<std::size_t>(r) * blocks;
+            const std::uint8_t* srow =
+                src + static_cast<std::size_t>(r) * blocks * 34;
+            std::uint8_t* q4row =
+                dst_qs4 + static_cast<std::size_t>(r) * blocks * 16;
+            std::uint16_t* d4row =
+                dst_d4 + static_cast<std::size_t>(r) * blocks;
             for (std::uint32_t b = 0; b < blocks; ++b) {
               const std::uint8_t* blk = srow + static_cast<std::size_t>(b) * 34;
               std::uint16_t dbits;
@@ -434,7 +436,8 @@ struct Builder {
               std::uint32_t words[4] = {0, 0, 0, 0};
               for (int j = 0; j < 32; ++j) {
                 const int8_t q8v = static_cast<int8_t>(blk[2 + j]);
-                int code = static_cast<int>(std::lrint(static_cast<float>(q8v) * inv));
+                int code =
+                    static_cast<int>(std::lrint(static_cast<float>(q8v) * inv));
                 code = std::max(-7, std::min(7, code));
                 const std::uint32_t nib = static_cast<std::uint32_t>(code + 8);
                 words[j / 8] |= nib << (4 * (j % 8));
@@ -453,9 +456,11 @@ struct Builder {
           out->q8_qs = reinterpret_cast<const std::uint8_t*>(base + offset);
           out->q8_d =
               reinterpret_cast<const std::uint16_t*>(base + offset + qs_bytes);
-          out->q8_raw = reinterpret_cast<const std::uint8_t*>(base + raw_offset);
+          out->q8_raw =
+              reinterpret_cast<const std::uint8_t*>(base + raw_offset);
           if (q4_qs_bytes != 0) {
-            out->q4_qs = reinterpret_cast<const std::uint8_t*>(base + q4_offset);
+            out->q4_qs =
+                reinterpret_cast<const std::uint8_t*>(base + q4_offset);
             out->q4_d = reinterpret_cast<const std::uint16_t*>(
                 base + q4_offset + q4_qs_bytes);
           }
@@ -499,15 +504,15 @@ struct Builder {
         const std::uint32_t blocks = cols / 32;
         for (std::uint32_t r = 0; r < rows; ++r)
           for (std::uint32_t b = 0; b < blocks; ++b) {
-            const std::uint8_t* blk = bytes + ((std::size_t)r * blocks + b) * 34;
+            const std::uint8_t* blk =
+                bytes + ((std::size_t)r * blocks + b) * 34;
             std::uint16_t d_bits;
             std::memcpy(&d_bits, blk, 2);
             const float d = F16BitsToFloat(d_bits);
             for (int j = 0; j < 32; ++j) {
-              const float q = static_cast<float>(
-                  static_cast<std::int8_t>(blk[2 + j]));
-              bf16[(std::size_t)r * cols + b * 32 + j] =
-                  Bf16Bits(d * q);
+              const float q =
+                  static_cast<float>(static_cast<std::int8_t>(blk[2 + j]));
+              bf16[(std::size_t)r * cols + b * 32 + j] = Bf16Bits(d * q);
             }
           }
       } else if (format == DenseFormat::kF32) {
@@ -608,10 +613,9 @@ struct Builder {
                    std::uint32_t cols, std::uint32_t rows,
                    std::uint32_t experts, uint16_t* out_type,
                    uint64_t* out_bytes) {
-    const auto* info = Find(
-        name, {cols, rows, experts},
-        {GgmlType::kMXFP4, GgmlType::kIQ2_XXS, GgmlType::kIQ2_XS,
-         GgmlType::kIQ3_XXS});
+    const auto* info = Find(name, {cols, rows, experts},
+                            {GgmlType::kMXFP4, GgmlType::kIQ2_XXS,
+                             GgmlType::kIQ2_XS, GgmlType::kIQ3_XXS});
     if (info == nullptr)
       return false;
     std::uint32_t qk = 32;
@@ -640,8 +644,8 @@ struct Builder {
       Fail("tensor " + name + " is not aligned for its expert format");
       return false;
     }
-    const std::uint64_t expected = (std::uint64_t)experts * rows * (cols / qk) *
-                                   block_bytes;
+    const std::uint64_t expected =
+        (std::uint64_t)experts * rows * (cols / qk) * block_bytes;
     if (info->size_bytes != expected) {
       Fail("tensor " + name + " has unexpected expert byte size");
       return false;
@@ -849,8 +853,8 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
       l.is_gdp = false;
       attn_layer_index_[i] = 0xffffffffu;
       bb.BindVec(p + "attn_norm.weight", &l.attn_norm, kNEmbd);
-      bb.BindDense(p + "attn_q.weight", &l.attn_wq,
-                   kNAttnHeads * kNAttnHeadDim, kNEmbd);
+      bb.BindDense(p + "attn_q.weight", &l.attn_wq, kNAttnHeads * kNAttnHeadDim,
+                   kNEmbd);
       bb.BindDense(p + "attn_k.weight", &l.attn_wk, kNAttnHeadDim, kNEmbd);
       bb.BindDense(p + "attn_v.weight", &l.attn_wv, kNAttnHeadDim, kNEmbd);
       bb.BindDense(p + "attn_output.weight", &l.attn_wo, kNEmbd,
@@ -869,8 +873,8 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
                    2 * kNEmbd);
       bb.BindVec(p + "nextn.enorm.weight", &l.nextn_enorm, kNEmbd);
       bb.BindVec(p + "nextn.hnorm.weight", &l.nextn_hnorm, kNEmbd);
-      bb.BindVec(p + "nextn.shared_head_norm.weight",
-                 &l.nextn_shared_head_norm, kNEmbd);
+      bb.BindVec(p + "nextn.shared_head_norm.weight", &l.nextn_shared_head_norm,
+                 kNEmbd);
       bb.BindVec(p + "ffn_norm.weight", &l.ffn_norm, kNEmbd);
       l.has_ffn = true;
       l.is_moe = true;
@@ -911,9 +915,12 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
           mb.bytes = Align(b.bytes);
           bind_mtp(mb);
           if (mb.ok) {
-            for (auto& r : mb.raw) sidecar_raw.push_back(r);
-            for (auto& c : mb.converted) b.converted.push_back(std::move(c));
-            for (auto& f : mb.fixups) b.fixups.push_back(std::move(f));
+            for (auto& r : mb.raw)
+              sidecar_raw.push_back(r);
+            for (auto& c : mb.converted)
+              b.converted.push_back(std::move(c));
+            for (auto& f : mb.fixups)
+              b.fixups.push_back(std::move(f));
             b.bytes = mb.bytes;
           } else {
             b.Fail(error && !error->empty() ? *error : "invalid MTP sidecar");
@@ -1031,9 +1038,9 @@ bool NemoModel::LoadWeights(const std::string& path, std::string* error) {
         draft != nullptr) {
       auto* qs = static_cast<std::uint8_t*>(draft);
       auto* dv = reinterpret_cast<std::uint16_t*>(qs + qs_bytes);
-      const int rc = nemo_q6_k_to_q4(
-          reinterpret_cast<const std::uint8_t*>(output.data), qs, dv,
-          output.rows, output.cols);
+      const int rc =
+          nemo_q6_k_to_q4(reinterpret_cast<const std::uint8_t*>(output.data),
+                          qs, dv, output.rows, output.cols);
       if (rc == 0) {
         draft_head_allocation_ =
             std::shared_ptr<void>(draft, [](void* p) { (void)hipFree(p); });

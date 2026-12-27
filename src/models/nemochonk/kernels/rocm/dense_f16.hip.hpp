@@ -31,7 +31,6 @@
 #include <cstdint>
 #include <type_traits>
 
-
 namespace gufo::models::nemochonk::dense_f16_detail {
 #define DS41_V41_DENSE_X_HALF 1u
 #define DS41_V41_DENSE_OUT_HALF 2u
@@ -442,8 +441,8 @@ struct QRope {};
 template<typename F, bool kFull, typename X, typename Y>
 __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
     const uint8_t* __restrict__ w, const uint16_t* __restrict__ w_d,
-    uint32_t w_ldq, const X* __restrict__ x, Y* __restrict__ out,
-    uint32_t m, uint32_t n, uint32_t k, uint32_t groups, uint32_t tile0,
+    uint32_t w_ldq, const X* __restrict__ x, Y* __restrict__ out, uint32_t m,
+    uint32_t n, uint32_t k, uint32_t groups, uint32_t tile0,
     const uint8_t* __restrict__ w2, Y* __restrict__ out2, uint32_t m2,
     uint32_t row_blocks, uint32_t tiles, uint32_t chunk_rows,
     uint32_t chunk_tiles) {
@@ -627,9 +626,9 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
         /* One group: a 16-row tile lies in one head's FP16 or rope part. */
         constexpr uint32_t kHead = 512, kHalf = 448;
         const uint32_t r = row0 + 2 * e + h, d = r % kHead;
-        auto* head = reinterpret_cast<uint8_t*>(out) +
-                     (token * (out_stride / kHead) + r / kHead) *
-                         (uint64_t)512u;
+        auto* head =
+            reinterpret_cast<uint8_t*>(out) +
+            (token * (out_stride / kHead) + r / kHead) * (uint64_t)512u;
         if (d < kHalf)
           reinterpret_cast<_Float16*>(head)[d] =
               (_Float16)finite_or_zero(acc[t][e]);
@@ -708,15 +707,15 @@ int dense_launch(const DenseArgs& a, const DenseChunks* order,
                              (uint64_t)kTile * a.k * sizeof(X), blocks, full);
     dense_f16_kernel<F, true, X, Y>
         <<<dim3(blocks * full * a.groups), kThreads, 0, stream>>>(
-            a.w, a.w_d, a.w_ldq, xt, yt, a.m, a.n, a.k, a.groups, 0, a.w2,
-            y2, a.m2, blocks, full, std::min(c.rows, blocks),
+            a.w, a.w_d, a.w_ldq, xt, yt, a.m, a.n, a.k, a.groups, 0, a.w2, y2,
+            a.m2, blocks, full, std::min(c.rows, blocks),
             std::min(c.tiles, full));
   }
   if (a.n % kTile)
     dense_f16_kernel<F, false, X, Y>
         <<<dim3(blocks * a.groups), kThreads, 0, stream>>>(
-        a.w, a.w_d, a.w_ldq, xt, yt, a.m, a.n, a.k, a.groups, full, a.w2, y2,
-        a.m2, blocks, 1, blocks, 1);
+            a.w, a.w_d, a.w_ldq, xt, yt, a.m, a.n, a.k, a.groups, full, a.w2,
+            y2, a.m2, blocks, 1, blocks, 1);
   return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 
@@ -758,27 +757,44 @@ int dense_run(int type, const DenseArgs& a, uint32_t io,
                       : dense_io<Q6K>(a, io, order, stream);
 }
 
-
-bool NemoDenseF16(int type, const void* w, const uint16_t* w_d,
-                  uint32_t w_ldq, const void* x, bool x_half, void* out,
-                  uint32_t m, uint32_t n, uint32_t k,
-                  hipStream_t stream = nullptr) {
+bool NemoDenseF16(int type, const void* w, const uint16_t* w_d, uint32_t w_ldq,
+                  const void* x, bool x_half, void* out, uint32_t m, uint32_t n,
+                  uint32_t k, hipStream_t stream = nullptr) {
   if (w == nullptr || x == nullptr || out == nullptr || m == 0 || n == 0 ||
       k == 0 || k % 256 != 0 || m % (kRows / 2) != 0)
     return false;
-  DenseArgs a{static_cast<const uint8_t*>(w), x, out, m, n, k, 1, nullptr,
-              nullptr, 0, w_d, w_ldq};
+  DenseArgs a{static_cast<const uint8_t*>(w),
+              x,
+              out,
+              m,
+              n,
+              k,
+              1,
+              nullptr,
+              nullptr,
+              0,
+              w_d,
+              w_ldq};
   const auto launch = [&]<typename F>() {
     return x_half ? dense_launch<F, _Float16, float>(a, nullptr, stream) == 0
                   : dense_launch<F, float, float>(a, nullptr, stream) == 0;
   };
   bool ok = false;
   switch (type) {
-    case 8: ok = launch.template operator()<Q8>(); break;
-    case 12: ok = launch.template operator()<Q4K>(); break;
-    case 13: ok = launch.template operator()<Q5K>(); break;
-    case 14: ok = launch.template operator()<Q6K>(); break;
-    default: break;
+    case 8:
+      ok = launch.template operator()<Q8>();
+      break;
+    case 12:
+      ok = launch.template operator()<Q4K>();
+      break;
+    case 13:
+      ok = launch.template operator()<Q5K>();
+      break;
+    case 14:
+      ok = launch.template operator()<Q6K>();
+      break;
+    default:
+      break;
   }
   return ok;
 }

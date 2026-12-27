@@ -261,8 +261,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // device at load depresses later GPU decode clocks in-process.
   // NPU compute starts at n >= 8192 (see PlanNpuWhole / CanForwardPair): do
   // not open or stage the NPU for a shorter prompt that stays on the GPU.
-  if (mode == ForwardMode::kPrefill && !speculative &&
-      n >= kNpuWholeMinRows && model_->EnsureNpuStaged()) {
+  if (mode == ForwardMode::kPrefill && !speculative && n >= kNpuWholeMinRows &&
+      model_->EnsureNpuStaged()) {
     (void)EnsureNpuBuffers();
   }
   bool paired = false;
@@ -611,7 +611,8 @@ bool Executor::CanForwardPair(const Session& session, std::uint32_t n_tokens,
                               options_.max_batch / 2 / group_tokens + 1, 1, 4);
   const std::uint32_t max_a = options_.max_batch;
   const std::uint32_t max_b = std::max(options_.max_batch / 2, group_tokens);
-  const std::uint32_t lo = std::max(kNpuPartialMinRows, n_tokens > max_b ? n_tokens - max_b : 0u);
+  const std::uint32_t lo =
+      std::max(kNpuPartialMinRows, n_tokens > max_b ? n_tokens - max_b : 0u);
   const std::uint32_t hi = std::min(max_a, n_tokens - kNpuPartialMinRows);
   std::uint32_t a = 0;
   NpuGroupPlan plan_a, plan_b;
@@ -1016,11 +1017,10 @@ bool Executor::ForwardPair(Session& session,
     const PreparedNpu* prep = first >= first_last && banks[bank].prepared.valid
                                   ? &banks[bank].prepared
                                   : nullptr;
-    const bool ok = ForwardBody(session, count, out_logits, download, false,
-                                sparse, start, pool, first, last, error_msg,
-                                checkpoints, false, nullptr,
-                                &banks[bank].normed, &banks[bank].res16, prep,
-                                bank == 0 ? 0 : nA);
+    const bool ok = ForwardBody(
+        session, count, out_logits, download, false, sparse, start, pool, first,
+        last, error_msg, checkpoints, false, nullptr, &banks[bank].normed,
+        &banks[bank].res16, prep, bank == 0 ? 0 : nA);
     // The prefix range consumes the single-buffered PLE staging rows; the
     // next bank's PleFetch rewrites them (as in gufo-npu-ref's ForwardPair).
     if (ok && first == 0 &&
@@ -1471,17 +1471,14 @@ bool Executor::TargetHead(std::uint32_t rows, bool packed, std::string* error,
   return true;
 }
 
-bool Executor::ForwardBody(Session& session, std::uint32_t n,
-                           std::uint32_t n_logits, bool download_logits,
-                           bool speculative, bool sparse,
-                           std::uint32_t start_pos, std::uint32_t pool_grid,
-                           std::uint32_t first_layer, std::uint32_t end_layer,
-                           std::string* error_msg,
-                           std::span<PrefillCheckpoint* const> checkpoints,
-                           bool embeddings_ready, float* shared_logits,
-                           bool* normed_io, bool* res16_io,
-                           const PreparedNpu* prepared,
-                           std::uint32_t token_offset) const {
+bool Executor::ForwardBody(
+    Session& session, std::uint32_t n, std::uint32_t n_logits,
+    bool download_logits, bool speculative, bool sparse,
+    std::uint32_t start_pos, std::uint32_t pool_grid, std::uint32_t first_layer,
+    std::uint32_t end_layer, std::string* error_msg,
+    std::span<PrefillCheckpoint* const> checkpoints, bool embeddings_ready,
+    float* shared_logits, bool* normed_io, bool* res16_io,
+    const PreparedNpu* prepared, std::uint32_t token_offset) const {
   UseYarn(session);
   const Config& c = config();
   // The control block uploads on every range: two-bank prefill swaps in

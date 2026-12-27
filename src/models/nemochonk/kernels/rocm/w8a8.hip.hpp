@@ -1,17 +1,18 @@
 #pragma once
 #include <hip/hip_runtime.h>
+
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 #include <cstdlib>
+#include <type_traits>
 
 namespace gufo::models::nemochonk::w8a8_detail {
 using int32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
 using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 using Q8_0Block = gufo::models::qwen4exp::rocm::Q8_0Block;
-using gufo::models::qwen4exp::rocm::kQ8ActTileTokens;
-using gufo::models::qwen4exp::rocm::kQ8ActTileBytes;
 using gufo::models::qwen4exp::rocm::kQ8ActScaleOffset;
+using gufo::models::qwen4exp::rocm::kQ8ActTileBytes;
+using gufo::models::qwen4exp::rocm::kQ8ActTileTokens;
 using gufo::models::qwen4exp::rocm::Q8ActTile;
 __device__ __forceinline__ int32x8_t WmmaI8(int32x4_t a, int32x4_t b,
                                             int32x8_t c) {
@@ -352,8 +353,7 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
 }
 
 __device__ __forceinline__ void StoreQ8ActLane(void* y, std::size_t num_blocks,
-                                               std::size_t tok,
-                                               std::size_t blk,
+                                               std::size_t tok, std::size_t blk,
                                                std::size_t lane_id, float d,
                                                std::int8_t q) {
   const std::size_t tt = tok / kQ8ActTileTokens;
@@ -369,11 +369,10 @@ __device__ __forceinline__ void StoreQ8ActLane(void* y, std::size_t num_blocks,
 
 __global__ void QuantizeF32ToQ8TiledKernel(const float* __restrict__ x,
                                            void* __restrict__ y,
-                                           std::size_t batch,
-                                           std::size_t k) {
+                                           std::size_t batch, std::size_t k) {
   const std::size_t num_blocks = k / 32;
-  const std::size_t padded = ((batch + kQ8ActTileTokens - 1) /
-                              kQ8ActTileTokens) * kQ8ActTileTokens;
+  const std::size_t padded =
+      ((batch + kQ8ActTileTokens - 1) / kQ8ActTileTokens) * kQ8ActTileTokens;
   const std::size_t b_idx =
       (blockIdx.x * (blockDim.x >> 5u)) + (threadIdx.x >> 5u);
   const std::size_t lane_id = threadIdx.x & 31u;
@@ -397,11 +396,11 @@ __global__ void QuantizeF32ToQ8TiledKernel(const float* __restrict__ x,
 
 __global__ void QuantizeReluF32ToQ8TiledKernel(const float* __restrict__ x,
                                                void* __restrict__ y,
-                                               std::size_t batch,
-                                               std::size_t k, float limit) {
+                                               std::size_t batch, std::size_t k,
+                                               float limit) {
   const std::size_t num_blocks = k / 32;
-  const std::size_t padded = ((batch + kQ8ActTileTokens - 1) /
-                              kQ8ActTileTokens) * kQ8ActTileTokens;
+  const std::size_t padded =
+      ((batch + kQ8ActTileTokens - 1) / kQ8ActTileTokens) * kQ8ActTileTokens;
   const std::size_t b_idx =
       (blockIdx.x * (blockDim.x >> 5u)) + (threadIdx.x >> 5u);
   const std::size_t lane_id = threadIdx.x & 31u;
@@ -427,14 +426,14 @@ __global__ void QuantizeReluF32ToQ8TiledKernel(const float* __restrict__ x,
   StoreQ8ActLane(y, num_blocks, tok, blk, lane_id, d, q);
 }
 
-inline bool QuantizeReluF32ToQ8Tiled(const float* x, void* y,
-                                     std::size_t batch, std::size_t k,
-                                     float limit, hipStream_t stream) {
+inline bool QuantizeReluF32ToQ8Tiled(const float* x, void* y, std::size_t batch,
+                                     std::size_t k, float limit,
+                                     hipStream_t stream) {
   if (batch == 0 || k == 0 || k % 32 != 0)
     return false;
   const std::size_t num_blocks = k / 32;
-  const std::size_t padded = ((batch + kQ8ActTileTokens - 1) /
-                              kQ8ActTileTokens) * kQ8ActTileTokens;
+  const std::size_t padded =
+      ((batch + kQ8ActTileTokens - 1) / kQ8ActTileTokens) * kQ8ActTileTokens;
   const std::size_t warps = padded * num_blocks;
   constexpr unsigned kThreads = 256;
   const std::size_t grid = (warps + (kThreads / 32) - 1) / (kThreads / 32);
@@ -448,8 +447,8 @@ inline bool QuantizeF32ToQ8Tiled(const float* x, void* y, std::size_t batch,
   if (batch == 0 || k == 0 || k % 32 != 0)
     return false;
   const std::size_t num_blocks = k / 32;
-  const std::size_t padded = ((batch + kQ8ActTileTokens - 1) /
-                              kQ8ActTileTokens) * kQ8ActTileTokens;
+  const std::size_t padded =
+      ((batch + kQ8ActTileTokens - 1) / kQ8ActTileTokens) * kQ8ActTileTokens;
   const std::size_t warps = padded * num_blocks;
   constexpr unsigned kThreads = 256;
   const std::size_t grid = (warps + (kThreads / 32) - 1) / (kThreads / 32);
@@ -475,16 +474,31 @@ inline bool W8A8Gemm(const void* w, const void* x_tiled, float* out,
   int variant = -1;
   if (const char* env = std::getenv("NEMO_W8A8_TILE"))
     variant = std::atoi(env);
-  if (variant < 0 && batch >= 96) variant = (m <= 512) ? 1 : 0;
-  if (variant < 0) variant = 2;
+  if (variant < 0 && batch >= 96)
+    variant = (m <= 512) ? 1 : 0;
+  if (variant < 0)
+    variant = 2;
   switch (variant) {
-    case 0: LaunchW8<128, 128, 2, 4, 2>(w, x_tiled, out, batch, m, k, stream); break;
-    case 1: LaunchW8<64, 128, 4, 2, 4>(w, x_tiled, out, batch, m, k, stream); break;
-    case 2: LaunchW8<128, 64, 4, 4, 2>(w, x_tiled, out, batch, m, k, stream); break;
-    case 3: LaunchW8<64, 64, 4, 2, 4>(w, x_tiled, out, batch, m, k, stream); break;
-    case 4: LaunchW8<128, 128, 4, 4, 2>(w, x_tiled, out, batch, m, k, stream); break;
-    case 5: LaunchW8<256, 64, 4, 4, 2>(w, x_tiled, out, batch, m, k, stream); break;
-    default: return false;
+    case 0:
+      LaunchW8<128, 128, 2, 4, 2>(w, x_tiled, out, batch, m, k, stream);
+      break;
+    case 1:
+      LaunchW8<64, 128, 4, 2, 4>(w, x_tiled, out, batch, m, k, stream);
+      break;
+    case 2:
+      LaunchW8<128, 64, 4, 4, 2>(w, x_tiled, out, batch, m, k, stream);
+      break;
+    case 3:
+      LaunchW8<64, 64, 4, 2, 4>(w, x_tiled, out, batch, m, k, stream);
+      break;
+    case 4:
+      LaunchW8<128, 128, 4, 4, 2>(w, x_tiled, out, batch, m, k, stream);
+      break;
+    case 5:
+      LaunchW8<256, 64, 4, 4, 2>(w, x_tiled, out, batch, m, k, stream);
+      break;
+    default:
+      return false;
   }
   return hipGetLastError() == hipSuccess;
 }

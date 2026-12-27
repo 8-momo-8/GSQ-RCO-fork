@@ -1390,12 +1390,12 @@ Older Flash-Next disk checkpoints are rejected and rebuilt once.
 
 ## Vision
 
-**One Gufo encoder comparison fails:** relative L2 **6.47%** versus official
-Transformers BF16, above the **5%** limit, on a 1024×1024 synthetic texture.
-Both use the same converted GGUF weights. Against FP32, Gufo and Transformers
-BF16 differ by **7.83% / 8.10%**, respectively. This is numerical drift, not an
-image-answer score; **llama.cpp was not tested**. Optimizations retain native
-embedding bytes but do not resolve this gap. [Evidence](artifacts/vision-parity.json).
+December 26, 2026: on the 1024×1024 synthetic texture that failed before, the
+[shared encoder](../qwen3.8-27b/QUALITY.md#vision) is **0.35%** from the
+official Transformers operators in FP32 (relative L2, same converted GGUF
+weights), and every stage is within 0.36%. The earlier encoder was 7.83% away,
+and the official implementation in BF16 is 8.28% away. This is numerical drift,
+not an image-answer score. [Evidence](artifacts/vision-parity.json).
 
 ## Extended context (YaRN)
 
@@ -1508,7 +1508,16 @@ next-token NLL over a long prompt file in 2,048-token passes.
 
 ## Benchmark method
 
-All Gufo tables were refreshed on October 18, 2026, with the clean production
+The published one-host Gufo tables are from December 24, 2026: Nix build
+`f1e62536` (binary SHA-256 prefix `5249b24f6f3b827f`) on Gorgon Halo, measured with
+`tools/bench/bench-model.py qwen3.8-flash-next --all-drafters`. The GPU edge
+stayed at or below 87 °C, and every multi-user DFlash2 and MTP completion
+matched its one-user AR control. The Strix Halo tables copy these values. The
+rest of this section describes the
+October 18 refresh, whose Gufo rows they replace, and the retained llama.cpp
+runs.
+
+The October 18, 2026 refresh used the clean production
 Nix build `fec4759d` (ELF SHA-256 prefix `1d822fb97b4639c61`).
 The pinned compiler and dependencies are unchanged; the package includes the
 qualified ROCr host-memory patch. Every single-user row reproduces the

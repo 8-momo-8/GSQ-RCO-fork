@@ -5,6 +5,7 @@ use super::*;
 use crate::draft::{Message, Role};
 use crate::error::{Outcome, Rejection};
 use crate::host::{HostField, Op};
+use crate::sampling;
 
 #[derive(Default)]
 struct Fake {
@@ -12,6 +13,7 @@ struct Fake {
     fail_url: Option<&'static str>,
     reject_field: Option<HostField>,
     fields: Vec<(HostField, i32, Option<String>)>,
+    sampling: Vec<(i32, GufoChatSampling)>,
     schemas: Vec<String>,
     events: Vec<(Op, u32, i64, Vec<u8>)>,
 }
@@ -37,6 +39,10 @@ impl Host for Fake {
         if self.reject_field == Some(field) {
             return Err(Failure::HostRejected);
         }
+        Ok(())
+    }
+    fn sampling(&mut self, thinking: i32, options: &GufoChatSampling) -> Outcome<()> {
+        self.sampling.push((thinking, *options));
         Ok(())
     }
     fn emit(&mut self, op: Op, index: u32, integer: i64, text: &[u8]) -> Outcome<()> {
@@ -85,17 +91,12 @@ fn chat_decodes_in_order_and_calls_the_helpers() {
     );
     assert_eq!(host.schemas.len(), 1);
     let fields: Vec<_> = host.fields.iter().map(|(field, _, _)| *field).collect();
-    assert_eq!(
-        fields,
-        [HostField::ResponseFormat, HostField::Stop, HostField::Sampling, HostField::Logprobs]
-    );
+    assert_eq!(fields, [HostField::ResponseFormat]);
     assert_eq!(host.fields[0].2, None);
-    assert_eq!(
-        host.fields[2].2.as_deref(),
-        Some(
-            r#"{"model":"m","messages":null,"tools":null,"tool_choice":{"type":"function","function":{"name":"f"}},"max_tokens":2.0,"temperature":1.50,"input":null}"#
-        )
-    );
+    let options =
+        GufoChatSampling { set: sampling::SET_TEMPERATURE, temperature: 1.5, ..Default::default() };
+    assert_eq!(host.sampling, [(-1, options)]);
+    assert_eq!(draft.logprobs, Some(None));
 }
 
 #[test]
@@ -190,11 +191,163 @@ fn responses_defer_system_items_and_merge_turns() {
             "'input' must contain text, message items with text/images, reasoning items, function calls or function outputs"
         ))
     );
-    host.reject_field = Some(HostField::ResponsesOptions);
+    host.reject_field = Some(HostField::TextFormat);
     assert_eq!(
-        run_api(Api::Responses, r#"{"input":"x"}"#, &mut host).err(),
+        run_api(Api::Responses, r#"{"input":"x","text":{"format":{}}}"#, &mut host).err(),
         Some(Failure::HostRejected)
     );
+}
+
+#[test]
+fn responses_and_messages_refuse_options_they_do_not_support() {
+    let refused = |api, body: &str, code, message: &str| {
+        let mut host = Fake::default();
+        assert_eq!(
+            run_api(api, body, &mut host).err(),
+            Some(rejected(400, code, message)),
+            "{body}"
+        );
+        assert!(host.sampling.is_empty(), "{body}");
+    };
+    let unsupported =
+        |option| format!("request field '{option}' is not supported on this endpoint");
+    let every = [
+        "stream_options",
+        "ignore_eos",
+        "stop",
+        "logprobs",
+        "suffix",
+        "response_format",
+        "reasoning_effort",
+        "chat_template_kwargs",
+        "previous_response_id",
+        "conversation",
+        "truncation",
+        "modalities",
+        "audio",
+    ];
+    for option in every {
+        for api in [Api::Responses, Api::Messages] {
+            let body = format!(r#"{{"input":"x","messages":[],"{option}":null}}"#);
+            refused(api, &body, "invalid_request", &unsupported(option));
+        }
+    }
+    for (api, option) in [
+        (Api::Responses, "stop_sequences"),
+        (Api::Responses, "thinking"),
+        (Api::Responses, "output_config"),
+        (Api::Messages, "include"),
+        (Api::Messages, "top_logprobs"),
+        (Api::Messages, "parallel_tool_calls"),
+        (Api::Messages, "text"),
+        (Api::Messages, "reasoning"),
+    ] {
+        refused(api, &format!(r#"{{"{option}":null}}"#), "invalid_request", &unsupported(option));
+    }
+    for (option, message) in [
+        (r#""model":1"#, "'model' must be a string"),
+        (r#""stream":1"#, "'stream' must be a boolean"),
+        (r#""echo":true"#, "'echo' must be false"),
+        (r#""store":0"#, "'store' must be false"),
+        (r#""background":true"#, "'background' must be false"),
+        (r#""n":true"#, "only 'n=1' is supported"),
+        (r#""best_of":2"#, "only 'best_of=1' is supported"),
+    ] {
+        for api in [Api::Responses, Api::Messages] {
+            refused(
+                api,
+                &format!(r#"{{"input":"x","messages":[],{option}}}"#),
+                "invalid_request",
+                message,
+            );
+        }
+    }
+    for api in [Api::Responses, Api::Messages] {
+        let body = r#"{"input":"x","messages":[],"model":"x","stop":1}"#;
+        let missing = rejected(404, "model_not_found", "requested model is not loaded");
+        assert_eq!(run_api(api, body, &mut Fake::default()).err(), Some(missing));
+    }
+    // Of several, the first check decides: the model, the flags, the counts,
+    // the options, the name of the limit, the limit.
+    let message = "'store' must be false";
+    refused(
+        Api::Responses,
+        r#"{"max_tokens":0,"stop":1,"n":2,"store":true}"#,
+        "invalid_request",
+        message,
+    );
+    let message = "only 'n=1' is supported";
+    refused(Api::Responses, r#"{"max_tokens":0,"stop":1,"n":2}"#, "invalid_request", message);
+    refused(
+        Api::Responses,
+        r#"{"max_tokens":0,"stop":1}"#,
+        "invalid_request",
+        &unsupported("stop"),
+    );
+    let message = "use 'max_output_tokens' on this endpoint";
+    refused(
+        Api::Responses,
+        r#"{"max_tokens":0,"max_output_tokens":0}"#,
+        "invalid_request",
+        message,
+    );
+    let message = "'max_tokens' must be an integer between 1 and 4294967295";
+    refused(Api::Messages, r#"{"max_tokens":0,"top_p":2}"#, "invalid_request", message);
+    let message = "'top_p' must be between 0.000000 and 1.000000";
+    refused(Api::Messages, r#"{"max_tokens":1,"top_p":2}"#, "invalid_top_p", message);
+}
+
+#[test]
+fn responses_and_messages_read_the_limit_and_the_logprobs() {
+    let defaults = Defaults { max_tokens: 7, ..Defaults::default() };
+    let read = |api, body: &str| {
+        let mut host = Fake::default();
+        let draft = decode(api, body.as_bytes(), &defaults, &mut host).unwrap();
+        assert_eq!(host.sampling.len(), 1);
+        (draft.max_tokens, draft.logprobs)
+    };
+    assert_eq!(
+        read(Api::Messages, r#"{"messages":[{"role":"user","content":"a"}]}"#),
+        (Some(7), None)
+    );
+    assert_eq!(
+        read(Api::Responses, r#"{"input":"x","max_output_tokens":2}"#),
+        (Some(2), Some(None))
+    );
+    // What each endpoint reads, and flags with their default value.
+    let flags = r#""model":"","stream":true,"echo":false,"store":null,"background":false,"n":1.0,"best_of":1"#;
+    let body = format!(
+        r#"{{"input":"x","text":{{}},"reasoning":{{}},"tools":[],"tool_choice":"auto","parallel_tool_calls":true,{flags}}}"#
+    );
+    assert_eq!(read(Api::Responses, &body), (Some(7), Some(None)));
+    let body = format!(
+        r#"{{"messages":[{{"role":"user","content":"a"}}],"max_tokens":4294967295,"stop_sequences":["a"],"thinking":{{"type":"disabled"}},"output_config":{{}},"tools":[],"tool_choice":{{"type":"auto"}},{flags}}}"#
+    );
+    assert_eq!(read(Api::Messages, &body), (Some(4294967295), None));
+    for (options, logprobs) in [
+        (r#""include":null,"top_logprobs":20"#, None),
+        (r#""include":["reasoning.encrypted_content"]"#, None),
+        (r#""include":["message.output_text.logprobs"],"top_logprobs":null"#, Some(0)),
+        (r#""include":["a","message.output_text.logprobs"],"top_logprobs":20"#, Some(20)),
+    ] {
+        let body = format!(r#"{{"input":"x",{options}}}"#);
+        assert_eq!(read(Api::Responses, &body), (Some(7), Some(logprobs)), "{options}");
+    }
+    for (options, code) in [
+        (r#""include":"message.output_text.logprobs""#, "invalid_include"),
+        (r#""include":[null]"#, "invalid_include"),
+        (r#""include":["message.output_text.logprobs",false]"#, "invalid_include"),
+        (r#""top_logprobs":-1"#, "invalid_top_logprobs"),
+        (r#""top_logprobs":21"#, "invalid_top_logprobs"),
+        (r#""top_logprobs":1.5"#, "invalid_top_logprobs"),
+        (r#""top_logprobs":true"#, "invalid_top_logprobs"),
+        (r#""top_logprobs":"3""#, "invalid_top_logprobs"),
+    ] {
+        let body = format!(r#"{{"input":"x",{options}}}"#);
+        let failure = decode(Api::Responses, body.as_bytes(), &defaults, &mut Fake::default());
+        let Err(Failure::Rejected(rejection)) = failure else { panic!("{options}") };
+        assert_eq!((rejection.status, rejection.code), (400, code), "{options}");
+    }
 }
 
 #[test]
@@ -311,51 +464,33 @@ fn messages_apply_tool_changes_and_references() {
 }
 
 #[test]
-fn fragments_start_from_the_request() {
+fn accepted_drafts_emit_their_steps() {
     let mut host = Fake::default();
-    let defaults = Defaults {
-        tool_names: vec![b"a".to_vec()],
-        tool_choice: ToolChoice::Required,
-        ..Defaults::default()
-    };
-    let draft = decode(
-        Api::ResponseControls,
-        br#"{"tool_choice":{"type":"function","name":"a"}}"#,
-        &defaults,
+    let draft = run_api(
+        Api::Responses,
+        r#"{"input":[{"role":"user","content":"hi","name":"n"}]}"#,
         &mut host,
     )
     .unwrap();
-    assert_eq!(draft.tools.selected, Some(0));
-    assert_eq!(draft.tools.constrained, Some(true));
-    let empty = Defaults { tool_choice: ToolChoice::Required, ..Defaults::default() };
-    assert_eq!(
-        decode(Api::AnthropicTools, br#"{"tool_choice":{"type":"auto"}}"#, &empty, &mut host).err(),
-        None
-    );
-    assert!(decode(Api::ResponseControls, b"{}", &empty, &mut host).is_err());
-}
-
-#[test]
-fn accepted_drafts_emit_their_steps() {
-    let mut host = Fake::default();
-    let draft =
-        run_api(Api::ResponseItem, r#"{"role":"user","content":"hi","name":"n"}"#, &mut host)
-            .unwrap();
     draft.emit(&mut host).unwrap();
     let ops: Vec<Op> = host.events.iter().map(|event| event.0).collect();
     assert_eq!(
         ops,
         [
+            Op::MaxTokens,
+            Op::Logprobs,
+            Op::Stream,
             Op::ReasoningEnabled,
             Op::ReasoningEffort,
             Op::PreserveThinking,
             Op::BudgetTokens,
+            Op::ConstrainedTools,
             Op::Message,
             Op::Content,
             Op::Name
         ]
     );
-    assert_eq!(host.events[4].2, Role::User as i64);
+    assert_eq!(host.events[8].2, Role::User as i64);
 }
 
 #[test]
@@ -370,16 +505,15 @@ fn caller_errors_are_internal() {
             has_budget: 0,
             budget_tokens: 0,
         },
-        tool_names: std::ptr::null(),
-        tool_name_count: 0,
-        tool_choice: 0,
         lora_count: 0,
+        max_tokens: 0,
     };
     let empty = GufoChatHost {
         serves_model: None,
         read_image: None,
         compile_schema: None,
         host_field: None,
+        sampling: None,
         emit: None,
         reject: None,
     };
@@ -395,7 +529,8 @@ fn caller_errors_are_internal() {
         assert_eq!(call(9, body.as_ptr(), 2, &defaults, host), GufoChatDecode::Internal);
         assert_eq!(call(0, std::ptr::null(), 2, &defaults, host), GufoChatDecode::Internal);
         assert_eq!(call(0, body.as_ptr(), 2, std::ptr::null(), host), GufoChatDecode::Internal);
-        let bad = GufoChatDefaults { tool_choice: 7, ..defaults };
+        let reasoning = GufoChatReasoning { effort: 99, ..defaults.reasoning };
+        let bad = GufoChatDefaults { reasoning, ..defaults };
         assert_eq!(call(0, body.as_ptr(), 2, &bad, host), GufoChatDecode::Internal);
     }
 }

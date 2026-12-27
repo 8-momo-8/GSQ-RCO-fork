@@ -66,8 +66,15 @@ sets its policy:
   keeps its single-launch arithmetic, so outputs are bit-identical.
 - **Prefetch.** During a layer's reads the decoder runs the next layer's router
   on this layer's FFN input and reads its predicted misses in the background.
-  Single tokens and verification batches predict only after a read stall;
-  prefill batches of 1,024 tokens or more predict every layer.
+  Prefill batches of 1,024 tokens or more predict every layer. Single tokens
+  and verification batches predict only in a layer that missed, where the GPU
+  waits anyway, on that layer's state with the next layer's pre-mix and norm.
+  They read at most two experts, after the layer's own reads are taken, with
+  as many 512 KiB reads in flight as the drives finish in 1.5 ms at the rate
+  measured while filling the cache (14 on one drive, 23 on two). The next layer
+  keeps what it routes, even reads in flight, and drops the rest without
+  waiting. The prediction's pre-mix runs on the router's stream and may overlap
+  the null stream's mixes, so side-stream mixes have their own scratch.
 
 `MODEL.gguf.expert-tails`, written by
 `tools/models/deepseek41flash/pack_expert_tails.py` on a second NVMe, splits
@@ -106,8 +113,10 @@ with or without a drafter:
 
 1. **Prepare.** Look for a prompt-lookup copy (up to 15 tokens of the
    context), otherwise choose the draft width. Greedy with DSpark drafts at
-   full width while the learned saving of a draft exceeds the drafter pass;
-   sampled requests draft at full width.
+   full width while the learned saving of a draft exceeds the drafter pass,
+   then verifies as many drafts as their confidence and margin support.
+   Requests sampled by temperature alone do the same; other sampled requests
+   draft at full width.
 2. **Draft** (`runtime/v41_dspark.cpp`). Three drafter stages, a draft-only
    `Q2_S64` LM head, five sequential `Q4_M256` Markov selections reranked
    against the target head's top 128, and a confidence head. The tokens are
@@ -117,32 +126,48 @@ with or without a drafter:
    layer: HC mix and collapse, attention (split into 10 partials and
    combined), compressor and indexer, BF16 router, shared
    expert, then the expert store's prepare and the routed projections.
-4. **Finish.** Verify each row (device argmax when greedy, the request's
-   sampler otherwise) and commit the accepted prefix on the device.
+4. **Finish.** Select each row's token and commit the accepted prefix on the
+   device. Greedy requests, and those sampled by temperature alone, take the
+   largest score from a two-bit sketch of the head and the few rows it cannot
+   rule out (`kernels/rocm/ds41_head_screen.hip.cpp`); the rest compute the
+   whole head and use the request's sampler.
 
 Drafts never change the output: the target draws every row with the
 request's sampler, and the first rejected draw becomes the next token.
 
 A decoded token reads about 10 GB (6.3 GB dense projections, 2.5 GB routed
 experts, 1.2 GB head and the rest), about 42 ms at the 240 GB/s read ceiling.
-Steady AR runs 53-58 ms per token; expert read stalls, kernel bandwidth and
-launch gaps make up the difference, in that order.
+Resident `UD-IQ2_XXS` runs at 44.7 ms per token (December 2026).
 
 ## Prefill
 
-Prompts run the encoder layers (0-19) over every token in 2,048-token batches
-and the decoder layers (20-39) only over the last 140 positions, as DeepInfer
+Prompts run the encoder layers (0-19) over every token in batches of up to
+4,096 tokens when the experts are streamed and 8,192 when they are resident
+(less where the wider batch's scratch would not fit beside the weights, or in a
+GPU heap smaller than host memory), and the
+decoder layers (20-39) only over the last 140 positions, as DeepInfer
 does with its V4.1 defaults (the 128-row window plus 12 rows of backtracking).
 Layer 20 still compresses every position, so the global KV and index keys are
-complete. In `gufo serve` each segment between cache stops is one such prompt,
-so a checkpoint is only taken where its windows are complete, and a restored
-prefix continues exactly as the cold request did.
+complete. A batch keeps the prompt cache's checkpoints it covers, and a
+restored prefix continues exactly as the cold request did.
 [QUALITY.md](QUALITY.md#bounded-replay) measures the replay against the full
 evaluation.
 
-A prompt with at least 8,192 uncached tokens runs in 4,096-token batches: the
-server releases the expert cache memory the wider rows need and restores it
-when the prompt ends. One prompt at a time holds the wide rows.
+A batch decodes the weights of nearly every expert, about 0.25 s whatever its
+rows, so a prompt takes as few as it can. The exception is its first batch,
+which waits for its own Engram rows while the later ones' are read ahead: it
+takes 2,048 tokens unless a wider one saves a whole batch and a timed sample
+of its rows shows that the wait is short (`ds41_decoder_first_batch`). Beside
+other sessions every batch takes 2,048 tokens, so that a new request waits for
+one of those.
+
+A streamed prompt that reads many uncached experts runs in batches of up to
+16,384 tokens: the server releases the expert cache memory the wider rows need
+and restores it when the prompt ends. One prompt at a time holds the wide rows.
+
+A layer's batch reads and writes the mHC state once. The attention's close
+computes the FFN input from the expanded state without storing that state, and
+the FFN's close expands it again in registers before adding its own update.
 
 On a fresh 20K-token document, routed FP16 kernels take about half of the
 time, dense FP16 projections a fifth, and expert read stalls, attention and

@@ -30,6 +30,49 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "axum"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
+dependencies = [
+ "axum-core",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "itoa",
+ "matchit",
+ "memchr",
+ "mime",
+ "percent-encoding",
+ "pin-project-lite",
+ "serde_core",
+ "sync_wrapper",
+ "tower",
+ "tower-layer",
+ "tower-service",
+]
+
+[[package]]
+name = "axum-core"
+version = "0.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08c78f31d7b1291f7ee735c1c6780ccde7785daae9a9206026862dab7d8792d1"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "http",
+ "http-body",
+ "http-body-util",
+ "mime",
+ "pin-project-lite",
+ "sync_wrapper",
+ "tower-layer",
+ "tower-service",
+]
+
+[[package]]
 name = "backtrace"
 version = "0.3.77"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -100,6 +143,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52fa72306bb30daf11bc97773431628e5b4916e97aaa74b7d3f625d4d495da02"
 dependencies = [
  "clap_builder",
+ "clap_derive",
 ]
 
 [[package]]
@@ -110,6 +154,27 @@ checksum = "2071365c5c56eae7d77414029dde2f4f4ba151cf68d5a3261c9a40de428ace93"
 dependencies = [
  "anstyle",
  "clap_lex",
+]
+
+[[package]]
+name = "clap_complete"
+version = "4.5.67"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1248e420506b523e97ebd7b610656114abadbe73b04279a86768a12ce1860837"
+dependencies = [
+ "clap",
+]
+
+[[package]]
+name = "clap_derive"
+version = "4.5.61"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dec5be1eea072311774b7b84ded287adbd9f293f9d23456817605c6042f4f5e0"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]
@@ -239,6 +304,7 @@ dependencies = [
  "futures-core",
  "futures-task",
  "pin-project-lite",
+ "slab",
 ]
 
 [[package]]
@@ -259,6 +325,59 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 
 [[package]]
+name = "gufo-api"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "gufo-audio",
+ "gufo-audio-model",
+ "gufo-base64",
+ "gufo-chat-request",
+ "gufo-chat-response",
+ "gufo-decision",
+ "gufo-embed",
+ "gufo-embedding-request",
+ "gufo-ffi",
+ "gufo-generation-parse",
+ "gufo-http",
+ "gufo-http-server",
+ "gufo-image-request",
+ "gufo-image-service",
+ "gufo-json",
+ "gufo-media-service",
+ "gufo-model-record",
+ "gufo-peers",
+ "gufo-serve-host",
+ "gufo-testing",
+ "gufo-text-backend",
+ "gufo-text-scheduler",
+ "gufo-video-jobs",
+ "gufo-video-parameters",
+ "gufo-video-request",
+ "gufo-websocket",
+ "http",
+ "http-body-util",
+ "tower-service",
+]
+
+[[package]]
+name = "gufo-audio"
+version = "0.0.0"
+dependencies = [
+ "gufo-audio-decode",
+ "gufo-audio-model",
+ "gufo-base64",
+ "gufo-ffi",
+ "gufo-http-server",
+ "gufo-metrics",
+ "gufo-realtime-voice",
+ "gufo-serve-host",
+ "gufo-speech-request",
+ "gufo-speech-stream",
+]
+
+[[package]]
 name = "gufo-audio-decode"
 version = "0.0.0"
 dependencies = [
@@ -266,6 +385,14 @@ dependencies = [
  "gufo-resample",
  "gufo-wav-decode",
  "symphonia",
+]
+
+[[package]]
+name = "gufo-audio-model"
+version = "0.0.0"
+dependencies = [
+ "gufo-ffi",
+ "gufo-serve-host",
 ]
 
 [[package]]
@@ -303,9 +430,26 @@ name = "gufo-cli"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "clap_complete",
+ "gufo-api",
+ "gufo-crypto",
+ "gufo-decision",
+ "gufo-diagnostic-artifacts",
+ "gufo-embed",
  "gufo-eval",
  "gufo-extension-manager",
  "gufo-ffi",
+ "gufo-image-service",
+ "gufo-json",
+ "gufo-machine-inventory",
+ "gufo-media-service",
+ "gufo-peers",
+ "gufo-program-model",
+ "gufo-serve-host",
+ "gufo-text-backend",
+ "gufo-text-scheduler",
+ "gufo-video-jobs",
+ "gufo-video-parameters",
 ]
 
 [[package]]
@@ -314,6 +458,22 @@ version = "0.0.0"
 dependencies = [
  "gufo-ffi",
  "sha2",
+]
+
+[[package]]
+name = "gufo-decision"
+version = "0.0.0"
+dependencies = [
+ "gufo-ffi",
+ "gufo-serve-host",
+]
+
+[[package]]
+name = "gufo-diagnostic-artifacts"
+version = "0.0.0"
+dependencies = [
+ "gufo-json",
+ "gufo-machine-inventory",
 ]
 
 [[package]]
@@ -341,6 +501,15 @@ dependencies = [
  "clap",
  "gufo-http-client",
  "gufo-json",
+ "gufo-testing",
+]
+
+[[package]]
+name = "gufo-eval-client-testing"
+version = "0.0.0"
+dependencies = [
+ "gufo-eval",
+ "gufo-ffi",
 ]
 
 [[package]]
@@ -353,6 +522,7 @@ dependencies = [
  "gufo-http-client",
  "gufo-json",
  "gufo-sha1",
+ "gufo-testing",
 ]
 
 [[package]]
@@ -387,7 +557,6 @@ dependencies = [
 name = "gufo-http"
 version = "0.0.0"
 dependencies = [
- "gufo-ffi",
  "httparse",
 ]
 
@@ -396,7 +565,7 @@ name = "gufo-http-client"
 version = "0.0.0"
 dependencies = [
  "bytes",
- "gufo-ffi",
+ "gufo-testing",
  "http",
  "http-body-util",
  "hyper",
@@ -420,6 +589,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "memchr",
  "socket2",
  "tokio",
 ]
@@ -431,6 +601,17 @@ dependencies = [
  "gufo-ffi",
  "gufo-http",
  "gufo-json",
+]
+
+[[package]]
+name = "gufo-image-service"
+version = "0.0.0"
+dependencies = [
+ "gufo-crypto",
+ "gufo-ffi",
+ "gufo-image-request",
+ "gufo-png",
+ "gufo-serve-host",
 ]
 
 [[package]]
@@ -447,6 +628,7 @@ name = "gufo-json"
 version = "0.0.0"
 dependencies = [
  "gufo-ffi",
+ "ryu",
 ]
 
 [[package]]
@@ -464,10 +646,66 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-machine-inventory"
+version = "0.0.0"
+dependencies = [
+ "gufo-crypto",
+ "gufo-ffi",
+]
+
+[[package]]
+name = "gufo-main"
+version = "0.0.0"
+dependencies = [
+ "gufo-cli",
+]
+
+[[package]]
+name = "gufo-media-service"
+version = "0.0.0"
+dependencies = [
+ "gufo-crypto",
+ "gufo-ffi",
+ "gufo-json",
+ "gufo-png",
+ "gufo-serve-host",
+]
+
+[[package]]
+name = "gufo-media-url"
+version = "0.0.0"
+dependencies = [
+ "gufo-base64",
+ "gufo-ffi",
+ "gufo-http-client",
+ "gufo-testing",
+]
+
+[[package]]
 name = "gufo-metrics"
 version = "0.0.0"
 dependencies = [
  "gufo-ffi",
+]
+
+[[package]]
+name = "gufo-model-record"
+version = "0.0.0"
+dependencies = [
+ "gufo-chat-request",
+ "gufo-ffi",
+ "gufo-serve-host",
+]
+
+[[package]]
+name = "gufo-peers"
+version = "0.0.0"
+dependencies = [
+ "gufo-json",
+ "gufo-machine-inventory",
+ "gufo-testing",
+ "libc",
+ "tokio",
 ]
 
 [[package]]
@@ -479,11 +717,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "gufo-program-model"
+version = "0.0.0"
+dependencies = [
+ "gufo-api",
+ "gufo-extension-manager",
+ "gufo-ffi",
+ "gufo-machine-inventory",
+ "gufo-serve-host",
+ "gufo-text-backend",
+ "gufo-video-parameters",
+]
+
+[[package]]
 name = "gufo-realtime-voice"
 version = "0.0.0"
 dependencies = [
  "gufo-base64",
- "gufo-ffi",
  "gufo-json",
 ]
 
@@ -495,6 +745,8 @@ version = "0.0.0"
 name = "gufo-rust"
 version = "0.0.0"
 dependencies = [
+ "gufo-api",
+ "gufo-audio",
  "gufo-audio-decode",
  "gufo-base64",
  "gufo-cache-manifest",
@@ -502,31 +754,38 @@ dependencies = [
  "gufo-chat-response",
  "gufo-cli",
  "gufo-crypto",
+ "gufo-decision",
  "gufo-embed",
- "gufo-embedding-request",
+ "gufo-eval-client-testing",
  "gufo-extension-manager",
  "gufo-generation-parse",
  "gufo-gguf",
  "gufo-gzip",
- "gufo-http",
  "gufo-http-client",
  "gufo-http-server",
- "gufo-image-request",
+ "gufo-image-service",
  "gufo-jpeg-decode",
  "gufo-json",
  "gufo-json-schema",
  "gufo-logit-sampler",
+ "gufo-machine-inventory",
+ "gufo-main",
+ "gufo-media-service",
+ "gufo-media-url",
  "gufo-metrics",
+ "gufo-model-record",
  "gufo-png",
- "gufo-realtime-voice",
  "gufo-safetensors",
- "gufo-speech-request",
- "gufo-speech-stream",
+ "gufo-serve-host",
+ "gufo-text-backend",
+ "gufo-text-launch",
+ "gufo-text-scheduler",
  "gufo-tokenizer-json",
+ "gufo-tp-pair",
  "gufo-tp-wire",
  "gufo-video-jobs",
+ "gufo-video-parameters",
  "gufo-video-request",
- "gufo-websocket",
 ]
 
 [[package]]
@@ -542,6 +801,8 @@ name = "gufo-serve-host"
 version = "0.0.0"
 dependencies = [
  "gufo-ffi",
+ "gufo-http-server",
+ "gufo-peers",
 ]
 
 [[package]]
@@ -560,8 +821,45 @@ dependencies = [
 name = "gufo-speech-stream"
 version = "0.0.0"
 dependencies = [
- "gufo-ffi",
  "gufo-json",
+]
+
+[[package]]
+name = "gufo-testing"
+version = "0.0.0"
+dependencies = [
+ "rustls",
+]
+
+[[package]]
+name = "gufo-text-backend"
+version = "0.0.0"
+dependencies = [
+ "gufo-chat-request",
+ "gufo-chat-response",
+ "gufo-ffi",
+ "gufo-generation-parse",
+ "gufo-json",
+ "gufo-model-record",
+ "gufo-text-scheduler",
+]
+
+[[package]]
+name = "gufo-text-launch"
+version = "0.0.0"
+dependencies = [
+ "gufo-ffi",
+ "gufo-peers",
+ "gufo-serve-host",
+ "gufo-tp-pair",
+]
+
+[[package]]
+name = "gufo-text-scheduler"
+version = "0.0.0"
+dependencies = [
+ "gufo-ffi",
+ "gufo-metrics",
 ]
 
 [[package]]
@@ -570,6 +868,14 @@ version = "0.0.0"
 dependencies = [
  "gufo-ffi",
  "gufo-json",
+]
+
+[[package]]
+name = "gufo-tp-pair"
+version = "0.0.0"
+dependencies = [
+ "gufo-ffi",
+ "gufo-tp-wire",
 ]
 
 [[package]]
@@ -587,6 +893,15 @@ dependencies = [
  "gufo-crypto",
  "gufo-ffi",
  "gufo-json",
+ "gufo-serve-host",
+ "gufo-video-parameters",
+]
+
+[[package]]
+name = "gufo-video-parameters"
+version = "0.0.0"
+dependencies = [
+ "gufo-ffi",
 ]
 
 [[package]]
@@ -607,9 +922,14 @@ name = "gufo-websocket"
 version = "0.0.0"
 dependencies = [
  "gufo-base64",
- "gufo-ffi",
  "gufo-sha1",
 ]
+
+[[package]]
+name = "heck"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "http"
@@ -741,10 +1061,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "matchit"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mime"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "miniz_oxide"
@@ -932,6 +1264,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryu"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -964,6 +1302,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_core"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"
+dependencies = [
+ "serde_derive",
+]
+
+[[package]]
+name = "serde_derive"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "sha2"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -985,6 +1343,12 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "slab"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
@@ -1205,6 +1569,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sync_wrapper"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
+
+[[package]]
 name = "tokio"
 version = "1.45.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1240,6 +1610,26 @@ dependencies = [
  "rustls",
  "tokio",
 ]
+
+[[package]]
+name = "tower"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
+dependencies = [
+ "futures-core",
+ "futures-util",
+ "pin-project-lite",
+ "sync_wrapper",
+ "tower-layer",
+ "tower-service",
+]
+
+[[package]]
+name = "tower-layer"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "121c2a6cda46980bb0fcd1647ffaf6cd3fc79a013de288782836f6df9c48780e"
 
 [[package]]
 name = "tower-service"

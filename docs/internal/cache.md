@@ -230,6 +230,9 @@ can retain up to four intermediate checkpoints in addition to its branching
 fallback and complete prompt. Prefill stops at those positions and captures the
 whole model state before advancing. Positions lie on a 2,048-token grid spread
 across the prompt; the final grid point is within 2,048 tokens of its end.
+A RAM budget that holds fewer than 48 checkpoints' private state keeps fewer
+grid points, one per twelve: from two on, spread up to the deepest one if the
+budget can hold it, otherwise the shallowest.
 Warm continuations skip grid positions less than 2,048 tokens beyond the reused
 frontier, and every request skips grid positions within 128 tokens of its end:
 such a point would split the final prefill pass for a checkpoint next to the
@@ -870,11 +873,15 @@ cleanup unregisters the GPU mapping and releases the pin before unmapping.
 If `io_uring` or the process's memory-lock limit refuses the pin, the existing
 registered base-page path remains available with the same cache capacity.
 `event=backing_prepared` and `event=backing_grown` report
-`long_term_pinned_bytes` alongside committed bytes, making that fallback visible.
+`long_term_pinned_bytes` alongside committed bytes. It counts only host pages the
+cache pinned itself. State pages are GPU driver memory and take no such pin, so
+with `backing=state_pages` it is 0 under any limit until the cache falls back to
+host pages (`event=backing_host_pages`). With `backing=host_pages`, 0 beside
+committed bytes means the pin was refused.
 
 Container seccomp profiles may block `io_uring_setup` and `io_uring_register`.
-An unlimited `memlock` setting alone does not enable them. Check the pin-byte
-counter inside the running container: zero means the extra migration protection
+An unlimited `memlock` setting alone does not enable them. Run `gufo diagnose`
+inside the container: a `pinning` warning means the extra migration protection
 is unavailable. Enabling it requires allowing these two calls in the
 operator-managed syscall policy; `io_uring_enter` is not used. The registered
 base-page fallback remains compatible with restrictive container policies.
@@ -889,7 +896,8 @@ that reclaim out of model load: committing a 17 GiB budget up front took
 29–39 s at load, against 16 s without it **(measured)**. Segments
 cannot be joined, so a payload stays within one, and each edge strands space
 that a ~140 MB private state cannot use; equal segments of about 1 GiB keep that
-small. A step is skipped while the host would keep less than 4 GiB available
+small. A step is skipped while the host would keep less than 4 GiB available, or
+on Windows less than 4 GiB below the most its page files let it commit
 (`schema=component-cache-v1 event=backing_limited`); the cache then works within
 what it has committed, evicting as at a full budget, and tries again a second
 later. Until the cache fills, the host keeps the remaining memory, including the
@@ -899,8 +907,9 @@ still applies.
 
 ### Native transfer resources
 
-Flash-Next preallocates `sessions + 1` native HIP streams and
-`18 * sessions + 1` independent event leases. Each exclusively leased session
+Flash-Next, Inkling 2 Mini, NemoChonk Nano and Qwen 27B preallocate
+`sessions + 1` native HIP streams and `18 * sessions + 1` independent event
+leases. Each exclusively leased session
 can hold a preservation lease, a foreground batch of up to 16 transfers and
 one submitted idle piece; the serialized disk staging transfer adds one lease.
 For four sessions this is five native streams and 73 event leases.
@@ -913,20 +922,29 @@ All native handles exist before cache sizing, so acquisition cannot introduce
 an unaccounted later stream allocation. Other providers keep their existing
 exclusive-stream policy unless they opt into the session-aware factory.
 
-Restores lease their own native streams at the highest stream priority.
+HIP runs all streams on a few hardware queues (two under `serve llm`), and a
+stream keeps its queue after an event wait. A decode of another session that
+queued up there then delayed the stream's next snapshot copy by a whole step.
+A drained lease therefore queries its stream, which makes HIP take the queue
+back, and the next copy goes to the emptiest one. HIP does not document this;
+`transfer_pool_queue_test` checks it on the GPU.
+
+Restores lease two native streams of their own. The streams ask for the
+highest priority, but HIP ignores stream priorities unless
+`DEBUG_HIP_IGNORE_STREAM_PRIORITY=0` is set, so only the separation counts.
 Restores beside running decoders instead copy on the GPU's SDMA copy engine
 (HSA async copy), outside every stream and compute queue, where the runtime has
 one (not on Windows). HIP pools streams onto a few hardware queues and gave a
-priority restore stream the executor stream's: beside decode, each restore copy
-then waited for a whole decode graph, and a 2.2 GB disk restore took 2.6 s
-instead of 0.25 s (Flash-Next, November 2026). A stream on a hardware queue of
-its own avoided the wait but cost one of the device's compute queues and
-doubled decode step time while it copied; the engine does neither. Alone it
-copies slower than the copy kernel on the two priority streams (54–65 against
+restore stream the executor stream's: beside decode, each restore copy then
+waited for a whole decode graph, and a 2.2 GB disk restore took 2.6 s instead
+of 0.25 s (Flash-Next, November 2026). A stream on a hardware queue of its own
+avoided the wait but cost one of the device's compute queues and doubled decode
+step time while it copied; the engine does neither. Alone it copies slower than
+the copy kernel on the two restore streams (54–65 against
 117–124 GB/s), so restores with nothing beside them keep those. The engine
 reads and writes by GPU address, so it copies device memory and registered
 host memory; anything else, and Qwen's FP32 K/V rows, go through the
-lease's priority stream.
+lease's restore stream.
 
 ## The disk tier
 
@@ -958,7 +976,7 @@ another prompt prefills, others wait to be admitted, or the restore will run
 inline, the request first waits while 16 workers read its checkpoint into the
 page cache (`event=disk_warm`) and the others proceed. Without the engine the
 copies would wait behind decode work: a 15K-token DeepSeek disk restore took
-1.1–1.3 s beside decode on priority streams instead of 0.1 s inline.
+1.1–1.3 s beside decode on the restore streams instead of 0.1 s inline.
 
 Learned divergence points (see above) are ordinary checkpoints, so they reach
 disk like any other and survive restarts.
@@ -1152,11 +1170,13 @@ recency. Decoded images are cached as usual. `null` keeps the default, `true`.
 | --- | --- |
 | `schema=component-cache-v1 event=configured` | Flash-Next: RAM, staging and disk budgets at startup, with the automatic budget and the most an explicit `--cache-ram-bytes` may claim; `ram_cache=on` or `ram_cache=off` at the end of the line, and `disk_backing_bytes` for the backing an off cache keeps for disk captures. Also reports `borrowable_bytes`, `usable_borrow_bytes` and `own_grant_bytes` |
 | `schema=component-cache-v1 event=backing_grown` | Flash-Next: a capture committed another segment of cache pages (about 1 GiB); reports `committed_bytes`, `segments` and the capture's `acquire_ms` |
-| `schema=component-cache-v1 event=backing_deferred` | Flash-Next: one warning at load when the backing committed less than its prepared reserve (about 2 GiB, or the backing capacity if smaller): reports `budget_bytes`, `committed_bytes`, `prepared_bytes`, `borrowable_bytes`, `usable_borrow_bytes`, `host_free_floor_bytes`, `reason` (`host_free_floor`, `host_reserve`, `own_share`, `device_heap_reserve`, or `none`) and the host sample. The cache keeps serving and grows its backing once the host frees memory; `--cache-ram-bytes off` disables it |
+| `schema=component-cache-v1 event=backing_host_pages` | Once per server: too few free 2 MiB blocks were left for state pages, so the RAM cache took a segment of pinned host pages. They stay within its budget but count as the process's anonymous memory (`RssAnon`), not as GTT, so resident memory can jump without a leak. Later segments may do the same without another line. Reports `segment_bytes` and `committed_bytes` |
+| `schema=component-cache-v1 event=backing_deferred` | Flash-Next: one warning at load when the backing committed less than its prepared reserve (about 2 GiB, or the backing capacity if smaller): reports `budget_bytes`, `committed_bytes`, `prepared_bytes`, `borrowable_bytes`, `usable_borrow_bytes`, `host_free_floor_bytes`, `reason` (`host_free_floor`, `host_reserve`, `commit_reserve`, `own_share`, `device_heap_reserve`, or `none`) and the host sample. The cache keeps serving and grows its backing once the host frees memory; `--cache-ram-bytes off` disables it |
 | `schema=component-cache-v1 event=ram_cache_refused` | Warning before a load refusal for RAM: the sessions leave the cache nothing above the host reserve. Reports `sessions`, `usable_borrow_bytes`, `host_free_floor_bytes` and the host sample before the slots allocated: `host_available_bytes` (MemAvailable), `cma_free_bytes`, `cgroup_available_bytes` under a container limit, `outstanding_state_bytes`, `host_reserve_bytes` and `host_ceiling_bytes`. The pool's `cache::ResourceExhausted` refusal reports `sessions`, `budget_bytes` and the host sample |
 | `schema=component-cache-v1 event=host_pressure_release` | Warning: the idle scheduler found MemAvailable below the host reserve (another process took memory) and the RAM cache gave memory back. Reports `shortfall_bytes`, `wanted_bytes` (shortfall + 2 GiB), `released_bytes`, `evicted` checkpoints, `ms` and the host sample. Logged on each release, and once when nothing more can go |
 | `schema=component-cache-v1 event=ram_cache_trimmed` | Qwen3.8-27B and Flash-Next: an explicit `--cache-ram-bytes` exceeds what the host keeps above its reserve after the sessions allocated; reports `requested_bytes` and the granted `capacity_bytes` |
 | `schema=component-cache-v1 event=backing_limited reason=host_reserve` | Flash-Next: the cache stopped growing below its budget because the host would keep less than its reserve (default 4 GiB, `--cache-ram-reserve-bytes`) available |
+| `schema=component-cache-v1 event=backing_limited reason=commit_reserve` | Windows: the cache stopped growing because the system would keep less than the same reserve below its commit limit: RAM plus page files, at the size those can still grow to. GPU memory counts against that limit, so it can run out while RAM is still free. The cache grows again once memory frees; a larger page file raises the limit. Reports `segment_bytes`, `commit_available_bytes` and `host_reserve_bytes` |
 | `schema=component-cache-v1 event=backing_limited reason=host_free_floor` | Flash-Next: state pages stopped growing because host free pages or headroom above the free floor were insufficient, and the pinned host-page fallback was refused too. Names the free floor rather than the pinned check's `host_reserve` |
 | `schema=component-cache-v1 event=backing_limited reason=device_heap_reserve` | Flash-Next: the cache stopped growing because registering a segment's pages took the device heap below its 4 GiB dispatch reserve, which would push session and scratch allocations onto managed memory. Hosts that do not charge registered pages to the heap log it only when other allocations shrink the heap during the registration |
 | `schema=component-cache-v1 event=option_ignored option=--cache-disk-staging-bytes` | Flash-Next: the staging option is ignored; disk transfers use the internal buffer |
@@ -1187,7 +1207,7 @@ recency. Decoded images are cached as usual. `null` keeps the default, `true`.
 | `schema=component-cache-v1 event=live_frontier_refused reason=allocation` | The live frontier's index record could not be allocated even after reclaiming; the reply completes and the next turn restores from a retained checkpoint, if any, or prefills |
 | `schema=component-cache-v1 event=ram_budget_below_context` | Warning at startup: an explicit `--cache-ram-bytes` cannot hold a checkpoint of the whole context, so deeper checkpoints are captured for disk only (see [Component-cache budgets](#component-cache-budgets)). Reports `budget_bytes`, `covered_tokens` (the deepest checkpoint the budget holds), `context_tokens`, `bytes_per_token` (append rows) and `needed_bytes` for the whole context, private states and windows included. `covered_tokens` is an upper bound: it ignores metadata the ledger already charges and assumes one conversation |
 | `schema=component-cache-v1 event=retention` | A RAM checkpoint record changed. `action`: 0 admitted, 1 refused, 2 removed, 3 touched; `reason`: 0 captured, 1 byte capacity, 2 record capacity, 3 exact replacement, 4 edited tail, 5 capture failure, 6 cancelled, 7 invalid, 8 explicit, 9 shutdown (`src/runtime/cache/retention.hpp`); with `tokens`, `purpose`, `rank`, `unique_bytes_freed` and `ledger_bytes` |
-| `schema=component-cache-v1 event=capture_refused` | A checkpoint capture found no room. `reason` says where it was meant to go: `byte_capacity` (its new payload fit the RAM budget, but RAM had no room after eviction), `over_budget` (its new payload is larger than the RAM budget, so disk only) or `ram_off` (`--cache-ram-bytes off`, disk only). Then `tokens`, `bytes` (the capture's payload), `budget_bytes` (the RAM budget), `site`, `requested_bytes` (what that site asked for) and `ledger_ram_bytes` (RAM the cache had charged); where the provider commits its backing as captures need it (HIP), also `backing_committed_bytes` (backing committed so far), `backing_surrendered_bytes` (the part of it given back to the host under memory pressure, `event=host_pressure_release`, which holds no payload until it is committed again), `backing_capacity_bytes` (the payload capacity the backing can grow to: about 90% of the budget, the rest is kept for index and metadata) and `backing_limited` (the reserve that stops it growing now: `host_reserve`, `own_share`, `device_heap_reserve`, or `none`). `byte_capacity` with `ledger_ram_bytes` far below `budget_bytes` and a `backing_limited` reserve means the host, not the budget, ran out: the budget is measured once at startup, while the backing grows only while the host keeps its reserve (`event=backing_limited`). With `backing_limited=none` and `backing_committed_bytes` at `backing_capacity_bytes`, the cache is full. `site` is where it stopped: `ram` (no disk fallback: no disk cache, or a grid kept in RAM only), `disk_step` (the disk fallback already holds a checkpoint within its step, so only RAM was refused), `not_persisted` (no disk cache, with `over_budget` or `ram_off` only; the request is not persisted; the runner cannot lend rows to a disk write; or a grid is not the request's disk grid), `metadata` (the disk capture's metadata admission), `pending_full` (the metadata or staging admission found no room while every pending-write slot was taken, so it evicted nothing; defensive, see above), `staging` (staging private states and tails, after eviction and, with the RAM cache off, after waiting) or `other` (any other resource refusal) |
+| `schema=component-cache-v1 event=capture_refused` | A checkpoint capture found no room. `reason` says where it was meant to go: `byte_capacity` (its new payload fit the RAM budget, but RAM had no room after eviction), `over_budget` (its new payload is larger than the RAM budget, so disk only) or `ram_off` (`--cache-ram-bytes off`, disk only). Then `tokens`, `bytes` (the capture's payload), `budget_bytes` (the RAM budget), `site`, `requested_bytes` (what that site asked for) and `ledger_ram_bytes` (RAM the cache had charged); where the provider commits its backing as captures need it (HIP), also `backing_committed_bytes` (backing committed so far), `backing_surrendered_bytes` (the part of it given back to the host under memory pressure, `event=host_pressure_release`, which holds no payload until it is committed again), `backing_lent_bytes` (the part of it sessions borrowed and still map, which holds no payload until they return it), `backing_capacity_bytes` (the payload capacity the backing can grow to: about 90% of the budget, the rest is kept for index and metadata) and `backing_limited` (the reserve that stops it growing now: `host_reserve`, `own_share`, `device_heap_reserve`, or `none`). `byte_capacity` with `ledger_ram_bytes` far below `budget_bytes` and a `backing_limited` reserve means the host, not the budget, ran out: the budget is measured once at startup, while the backing grows only while the host keeps its reserve (`event=backing_limited`). With `backing_limited=none` and `backing_committed_bytes` at `backing_capacity_bytes`, the cache is full, or `backing_lent_bytes` of it is with sessions. `site` is where it stopped: `ram` (no disk fallback: no disk cache, or a grid kept in RAM only), `disk_step` (the disk fallback already holds a checkpoint within its step, so only RAM was refused), `not_persisted` (no disk cache, with `over_budget` or `ram_off` only; the request is not persisted; the runner cannot lend rows to a disk write; or a grid is not the request's disk grid), `metadata` (the disk capture's metadata admission), `pending_full` (the metadata or staging admission found no room while every pending-write slot was taken, so it evicted nothing; defensive, see above), `staging` (staging private states and tails, after eviction and, with the RAM cache off, after waiting) or `other` (any other resource refusal) |
 | `event=frontier_capture_refused` | The exact frontier after a reply was not captured. `reason=headroom`: the capture would have left no foreground headroom; otherwise the `reason` and `site` of its `capture_refused`, or the error |
 | `schema=component-cache-v1 event=snapshot_skipped` | A request did not keep a checkpoint at `tokens`. `reason`: 0 byte capacity, 1 capture failure (including a refused capture), 2 reservation mismatch; `bytes` is the capture's payload |
 
@@ -1203,8 +1223,8 @@ enqueue time),
 `shared_prefix_wait_ms` (time spent waiting for a concurrent request, part of
 `queue_ms`), plus
 `prompt_n` (newly processed) and `cache_n` (reused) in the llama.cpp-compatible
-`timings` object. Miss reasons are `no_checkpoint`, `prefix_changed`,
-`input_changed`, `no_compatible_boundary` and `disabled`. Flash-Next reports
+`timings` object. Miss reasons are `no_checkpoint`,
+`no_compatible_boundary` and `disabled`. Flash-Next reports
 `no_checkpoint` when no
 stored prompt shares a token with the request and `no_compatible_boundary`
 when one does but no restorable boundary covers it;
@@ -1244,7 +1264,7 @@ Reading them:
 
 `src/runtime/cache/checkpoint_events.hpp` keeps the listing and event ring
 behind the experimental `GET /cache` and `GET /cache/events` routes
-(`src/serving/api/cache_events_api.cpp`). Off by default: without the option
+(`src/serving/api/router/src/cache_events.rs`). Off by default: without the option
 no source exists, and each cache pays one null pointer in `Events`.
 
 - **Producers.** RAM: `RetentionPolicy` admissions, removals and touches
@@ -1297,7 +1317,7 @@ no source exists, and each cache pays one null pointer in `Events`.
 - **Stalled subscribers.** The transport fails any response whose client
   accepts no bytes for 120 s once the socket buffers are full
   (`TrackedStream` in `src/protocol/http_server`,
-  `HttpServerOptions::write_stall_timeout`); the stream's next write then
+  `GufoHttpServerConfig::write_stall_timeout_ms`); the stream's next write then
   returns false and frees its slot. The deadline is the same for every
   response and restarts on any progress. It starts only when the buffers are
   full: megabytes on Linux loopback, thousands of events. While the cache is

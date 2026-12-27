@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <gufo/ext/experimental/buffer_sink.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <limits>
 #include <memory>
@@ -24,12 +25,17 @@
 #include <utility>
 #include <vector>
 
+#include "src/families/qwen/eager/packed_rows.hpp"
+#include "src/families/qwen/eager/tiled_gemm.hpp"
 #include "src/models/qwen3_asr/hip/audio_ops.hpp"
 #include "src/models/qwen3_asr/hip/blas.hpp"
+#include "src/models/qwen3_asr/hip/mel_upload.hpp"
 #include "src/models/qwen3_asr/loader.hpp"
 
 namespace gufo::models::qwen3_asr::hip {
 namespace {
+
+namespace eager = ::gufo::qwen::eager;
 
 constexpr std::size_t kMelBins = 128;
 constexpr std::size_t kChunkFrames = 100;
@@ -37,8 +43,6 @@ constexpr std::size_t kConvChannels = 480;
 constexpr std::size_t kHidden = 1024;
 constexpr std::size_t kFfn = 4096;
 constexpr std::size_t kOutput = 2048;
-constexpr std::size_t kHeads = 16;
-constexpr std::size_t kHeadDim = 64;
 constexpr float kLayerNormEpsilon = 1.0e-5F;
 constexpr std::size_t kFlattened = 7680;
 constexpr std::size_t kConvTime = 13;
@@ -67,7 +71,10 @@ template<typename Element>
 class DeviceBuffer {
 public:
   DeviceBuffer() = default;
-  explicit DeviceBuffer(std::size_t count) { Reset(count); }
+  explicit DeviceBuffer(std::size_t count,
+                        gufo::hip::BufferSink* counting = nullptr) {
+    Reset(count, counting);
+  }
   ~DeviceBuffer() {
     if (data_ != nullptr) {
       (void)hipFree(data_);
@@ -88,7 +95,8 @@ public:
     }
     return *this;
   }
-  void Reset(std::size_t count) {
+  /// With `counting` the request is only added up and there is no memory.
+  void Reset(std::size_t count, gufo::hip::BufferSink* counting = nullptr) {
     if (data_ != nullptr) {
       RequireHip(hipFree(data_), "hipFree Qwen3-ASR buffer");
       data_ = nullptr;
@@ -99,6 +107,11 @@ public:
     }
     if (count > std::numeric_limits<std::size_t>::max() / sizeof(Element)) {
       throw std::overflow_error("Qwen3-ASR HIP buffer size overflow");
+    }
+    if (counting != nullptr) {
+      (void)counting->Loose(&data_, count * sizeof(Element), "buffer");
+      count_ = count;
+      return;
     }
     RequireHip(
         hipMalloc(reinterpret_cast<void**>(&data_), count * sizeof(Element)),
@@ -126,20 +139,24 @@ const Tensor& RequireTensor(const TensorStore& store, std::string_view name,
 
 DeviceBuffer<hip_bfloat16> UploadBfloat16FromFile(
     const TensorStore& store, std::string_view name,
-    std::span<const std::uint64_t> shape, gufo::hip::WeightUpload& upload) {
+    std::span<const std::uint64_t> shape, gufo::hip::WeightUpload* upload,
+    gufo::hip::BufferSink* counting) {
   const Tensor& tensor = RequireTensor(store, name, shape);
   const auto elements = tensor.NumElements();
   if (!elements.has_value()) {
     throw std::runtime_error("invalid Qwen3-ASR tensor size: " +
                              std::string(name));
   }
-  DeviceBuffer<hip_bfloat16> result(*elements);
+  DeviceBuffer<hip_bfloat16> result(*elements, counting);
+  if (counting != nullptr) {
+    return result;
+  }
   std::string error;
   const bool copied =
-      upload.CopyMapped(tensor.data, tensor.byte_count, result.get(), &error);
+      upload->CopyMapped(tensor.data, tensor.byte_count, result.get(), &error);
   if (!copied) {
     // Drain earlier copies before this local destination can be destroyed.
-    (void)upload.Finish(&error);
+    (void)upload->Finish(&error);
     throw std::runtime_error(error);
   }
   return result;
@@ -181,7 +198,17 @@ struct EncoderLayerWeights {
 }  // namespace
 
 struct AudioEncoderHipRuntime::Impl {
-  explicit Impl(LoadResult loaded) : model(std::move(loaded)) {
+  /// With `load_count` it goes through the load without a device and adds up
+  /// what the load would take. Such an object serves nothing else.
+  explicit Impl(LoadResult loaded, gufo::hip::LoadCount* load_count = nullptr)
+      : count(load_count),
+        model(std::move(loaded)),
+        finite_flag(1U, count != nullptr ? &count->buffers : nullptr) {
+    if (count != nullptr) {
+      LoadWeights();
+      LoadEncoderWeights();
+      return;
+    }
     RequireHip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking),
                "hipStreamCreate Qwen3-ASR audio encoder");
     RequireHipblas(hipblasCreate(&blas), "hipblasCreate Qwen3-ASR");
@@ -198,6 +225,7 @@ struct AudioEncoderHipRuntime::Impl {
     RequireHip(hipStreamSynchronize(stream),
                "hipStreamSynchronize Qwen3-ASR audio weights");
     model.ReleaseHostPages();
+    TileWeights();
   }
 
   ~Impl() {
@@ -212,13 +240,15 @@ struct AudioEncoderHipRuntime::Impl {
   DeviceBuffer<hip_bfloat16> UploadBfloat16(
       const TensorStore& store, std::string_view name,
       std::span<const std::uint64_t> shape) {
-    return UploadBfloat16FromFile(store, name, shape, *weight_upload);
+    return UploadBfloat16FromFile(store, name, shape, weight_upload.get(),
+                                  count != nullptr ? &count->weights : nullptr);
   }
 
   void BeginWeightUpload() {
     std::string error;
-    weight_upload =
-        gufo::hip::WeightUpload::Create(model.WeightUploadRegions(), &error);
+    weight_upload = gufo::hip::WeightUpload::Create(
+        model.WeightUploadRegions(), &error,
+        gufo::hip::WeightUpload::Staging::kSmall);
     if (!weight_upload)
       throw std::runtime_error(error);
   }
@@ -233,6 +263,9 @@ struct AudioEncoderHipRuntime::Impl {
                                                std::string_view name) {
     auto original = UploadBfloat16(
         store, name, std::array<std::uint64_t, 4>{480, 480, 3, 3});
+    if (count != nullptr) {
+      return original;  // the packed copy has its size and replaces it
+    }
     FinishWeightUpload();
     DeviceBuffer<hip_bfloat16> packed(original.size());
     LaunchPackConvolutionWeights(original.get(), packed.get(), stream);
@@ -258,6 +291,25 @@ struct AudioEncoderHipRuntime::Impl {
                               std::array<std::uint64_t, 2>{1024, 7680});
   }
 
+  /// Rearranges the matrices into the tiles of `tiled_gemm.hpp`. They stay
+  /// row-major, for the library's GEMMs, when the device has no 16 MiB left.
+  void TileWeights() {
+    std::vector<eager::PackedSource> sources{
+        {conv_out.get(), kHidden, kFlattened},
+        {proj1_weight.get(), kHidden, kHidden},
+        {proj2_weight.get(), kOutput, kHidden}};
+    for (const EncoderLayerWeights& weights : layers) {
+      sources.insert(sources.end(),
+                     {{weights.q_weight.get(), kHidden, kHidden},
+                      {weights.k_weight.get(), kHidden, kHidden},
+                      {weights.v_weight.get(), kHidden, kHidden},
+                      {weights.out_weight.get(), kHidden, kHidden},
+                      {weights.fc1_weight.get(), kFfn, kHidden},
+                      {weights.fc2_weight.get(), kHidden, kFfn}});
+    }
+    (void)tiled_weights.Tile(sources, stream);
+  }
+
   void EnsureCapacity(std::size_t requested_chunks) {
     if (requested_chunks <= chunks) {
       return;
@@ -268,9 +320,10 @@ struct AudioEncoderHipRuntime::Impl {
     conv1.Reset(chunks * kConvChannels * 64U * 50U);
     conv2.Reset(chunks * kConvChannels * 32U * 25U);
     conv3.Reset(chunks * kConvChannels * 16U * kConvTime);
-    layout.Reset(chunks * kConvTime * kFlattened);
+    layout.Reset(eager::TiledGemmTokenCapacity(chunks * kConvTime) *
+                 kFlattened);
     projected.Reset(chunks * kConvTime * kHidden);
-    compact.Reset(chunks * kConvTime * kHidden);
+    hidden.Reset(chunks * kConvTime * kHidden);
   }
 
   void LoadEncoderWeights() {
@@ -347,31 +400,49 @@ struct AudioEncoderHipRuntime::Impl {
     if (requested_tokens <= token_capacity) {
       return;
     }
-    token_capacity = requested_tokens;
-    hidden.Reset(token_capacity * kHidden);
+    token_capacity = eager::TiledGemmTokenCapacity(requested_tokens);
     normalized.Reset(token_capacity * kHidden);
     q.Reset(token_capacity * kHidden);
     k.Reset(token_capacity * kHidden);
     v.Reset(token_capacity * kHidden);
+    heads.Reset(AttentionHeadsSize(token_capacity));
     attention.Reset(token_capacity * kHidden);
-    attention_bfloat16.Reset(token_capacity * kHidden);
     projection.Reset(token_capacity * kOutput);
     ffn.Reset(token_capacity * kFfn);
     ffn_bfloat16.Reset(token_capacity * kFfn);
   }
 
-  /// The audio tower always runs multi-token, and rocBLAS has no WMMA kernel
-  /// for a transposed BF16 operand with a float32 output, so hipBLASLt is tried
-  /// first with hipBLAS retained as the fallback.
+  /// Products of `rows` tokens of `reduction` values with matrices of a layer.
+  /// The audio tower always runs multi-token. The tiled kernels reproduce
+  /// hipBLASLt, which runs the matrices that are not tiled. rocBLAS has no WMMA
+  /// kernel for a transposed BF16 operand with a float32 output, so hipBLAS is
+  /// only the last resort.
+  void Gemm(std::span<const eager::TiledProduct> products,
+            const void* input_bfloat16, std::size_t rows,
+            std::size_t reduction) {
+    if (tiled_weights.Contains(products.front().weights)) {
+      if (!eager::LaunchTiledGemm(products, input_bfloat16, rows, reduction,
+                                  eager::TiledGemmOrder::kPairs, stream)) {
+        throw std::logic_error("Qwen3-ASR audio matrix holds tiles, not rows");
+      }
+      return;
+    }
+    for (const eager::TiledProduct& product : products) {
+      if (lt != nullptr &&
+          lt->Run(product.weights, input_bfloat16, product.output, rows,
+                  product.rows, reduction, stream)) {
+        continue;
+      }
+      LaunchGemmBf16(blas, product.weights, input_bfloat16, product.output,
+                     rows, product.rows, reduction, stream);
+    }
+  }
+
   void Gemm(const void* weight, const void* input_bfloat16, float* output,
             std::size_t rows, std::size_t output_columns,
             std::size_t reduction) {
-    if (lt != nullptr && lt->Run(weight, input_bfloat16, output, rows,
-                                 output_columns, reduction, stream)) {
-      return;
-    }
-    LaunchGemmBf16(blas, weight, input_bfloat16, output, rows, output_columns,
-                   reduction, stream);
+    const eager::TiledProduct product{weight, output, output_columns};
+    Gemm(std::span(&product, 1), input_bfloat16, rows, reduction);
   }
 
   std::size_t RunFrontend(std::span<const float> log_mel, std::size_t frames) {
@@ -382,36 +453,25 @@ struct AudioEncoderHipRuntime::Impl {
     const std::size_t requested_chunks =
         (frames + kChunkFrames - 1U) / kChunkFrames;
     EnsureCapacity(requested_chunks);
-    RequireHip(hipMemcpyAsync(feature_input.get(), log_mel.data(),
-                              log_mel.size() * sizeof(float),
-                              hipMemcpyHostToDevice, stream),
-               "hipMemcpyAsync Qwen3-ASR log-mel");
+    RequireHip(mel_upload.Copy(feature_input.get(), log_mel, stream),
+               "Qwen3-ASR log-mel upload");
     LaunchChunkLogMel(feature_input.get(), input.get(), frames,
                       requested_chunks, stream);
-    LaunchConvolution3x3(input.get(), conv1_weight.get(), conv1.get(),
-                         requested_chunks, 1, 128, 100, stream);
-    LaunchBiasGelu(conv1.get(), conv1_bias.get(),
-                   requested_chunks * kConvChannels * 64U * 50U, kConvChannels,
-                   64U * 50U, stream);
-    LaunchConvolution3x3(conv1.get(), conv2_weight.get(), conv2.get(),
-                         requested_chunks, 480, 64, 50, stream);
-    LaunchBiasGelu(conv2.get(), conv2_bias.get(),
-                   requested_chunks * kConvChannels * 32U * 25U, kConvChannels,
-                   32U * 25U, stream);
-    LaunchConvolution3x3(conv2.get(), conv3_weight.get(), conv3.get(),
-                         requested_chunks, 480, 32, 25, stream);
-    LaunchBiasGelu(conv3.get(), conv3_bias.get(),
-                   requested_chunks * kConvChannels * 16U * kConvTime,
-                   kConvChannels, 16U * kConvTime, stream);
+    LaunchConvolution3x3(input.get(), conv1_weight.get(), conv1_bias.get(),
+                         conv1.get(), requested_chunks, 1, 128, 100, stream);
+    LaunchConvolution3x3(conv1.get(), conv2_weight.get(), conv2_bias.get(),
+                         conv2.get(), requested_chunks, 480, 64, 50, stream);
+    LaunchConvolution3x3(conv2.get(), conv3_weight.get(), conv3_bias.get(),
+                         conv3.get(), requested_chunks, 480, 32, 25, stream);
     LaunchConvOutputLayout(conv3.get(), layout.get(), requested_chunks, stream);
     Gemm(conv_out.get(), layout.get(), projected.get(),
          requested_chunks * kConvTime, kHidden, kFlattened);
-    LaunchAddPositionAndCompact(projected.get(), compact.get(), frames,
-                                requested_chunks, stream);
-
     const std::size_t tail_frames =
         frames - (requested_chunks - 1U) * kChunkFrames;
-    return (requested_chunks - 1U) * kConvTime + (tail_frames + 7U) / 8U;
+    const std::size_t tokens =
+        (requested_chunks - 1U) * kConvTime + (tail_frames + 7U) / 8U;
+    LaunchAddPosition(projected.get(), hidden.get(), tokens, stream);
+    return tokens;
   }
 
   AudioEncoderOutput EncodeFrontend(std::span<const float> log_mel,
@@ -419,7 +479,7 @@ struct AudioEncoderHipRuntime::Impl {
     AudioEncoderOutput result;
     result.tokens = RunFrontend(log_mel, frames);
     result.values.resize(result.tokens * kHidden);
-    RequireHip(hipMemcpyAsync(result.values.data(), compact.get(),
+    RequireHip(hipMemcpyAsync(result.values.data(), hidden.get(),
                               result.values.size() * sizeof(float),
                               hipMemcpyDeviceToHost, stream),
                "hipMemcpyAsync Qwen3-ASR audio frontend");
@@ -442,17 +502,12 @@ struct AudioEncoderHipRuntime::Impl {
     if (trace != nullptr) {
       trace->frontend.tokens = tokens;
       trace->frontend.values.resize(tokens * kHidden);
-      RequireHip(hipMemcpyAsync(trace->frontend.values.data(), compact.get(),
+      RequireHip(hipMemcpyAsync(trace->frontend.values.data(), hidden.get(),
                                 trace->frontend.values.size() * sizeof(float),
                                 hipMemcpyDeviceToHost, stream),
                  "hipMemcpyAsync Qwen3-ASR audio frontend");
     }
     EnsureTransformerCapacity(tokens);
-    const std::size_t hidden_elements = tokens * kHidden;
-    RequireHip(hipMemcpyAsync(hidden.get(), compact.get(),
-                              hidden_elements * sizeof(float),
-                              hipMemcpyDeviceToDevice, stream),
-               "hipMemcpyAsync Qwen3-ASR frontend activations");
 
     for (std::size_t layer = 0; layer < layers.size(); ++layer) {
       checkpoint();
@@ -461,27 +516,21 @@ struct AudioEncoderHipRuntime::Impl {
           hidden.get(), weights.attention_norm_weight.get(),
           weights.attention_norm_bias.get(), normalized.get(), tokens, kHidden,
           kLayerNormEpsilon, stream);
-      Gemm(weights.q_weight.get(), normalized.get(), q.get(), tokens, kHidden,
-           kHidden);
-      Gemm(weights.k_weight.get(), normalized.get(), k.get(), tokens, kHidden,
-           kHidden);
-      Gemm(weights.v_weight.get(), normalized.get(), v.get(), tokens, kHidden,
-           kHidden);
-      LaunchBiasRoundBfloat16(q.get(), weights.q_bias.get(), tokens, kHidden,
-                              stream);
-      LaunchBiasRoundBfloat16(k.get(), weights.k_bias.get(), tokens, kHidden,
-                              stream);
-      LaunchBiasRoundBfloat16(v.get(), weights.v_bias.get(), tokens, kHidden,
-                              stream);
-      LaunchSegmentedSelfAttention(q.get(), k.get(), v.get(), attention.get(),
-                                   attention_bfloat16.get(), tokens, tokens,
-                                   kHeads, kHeadDim, stream);
-      Gemm(weights.out_weight.get(), attention_bfloat16.get(), projection.get(),
-           tokens, kHidden, kHidden);
-      LaunchBiasRoundBfloat16(projection.get(), weights.out_bias.get(), tokens,
-                              kHidden, stream);
-      LaunchResidualAddBfloat16(hidden.get(), projection.get(), hidden_elements,
-                                stream);
+      const std::array<eager::TiledProduct, 3> qkv{{
+          {weights.q_weight.get(), q.get(), kHidden},
+          {weights.k_weight.get(), k.get(), kHidden},
+          {weights.v_weight.get(), v.get(), kHidden},
+      }};
+      Gemm(qkv, normalized.get(), tokens, kHidden);
+      LaunchSplitAttentionHeads(
+          {q.get(), k.get(), v.get()},
+          {weights.q_bias.get(), weights.k_bias.get(), weights.v_bias.get()},
+          heads.get(), tokens, stream);
+      LaunchSelfAttention(heads.get(), attention.get(), tokens, stream);
+      Gemm(weights.out_weight.get(), attention.get(), projection.get(), tokens,
+           kHidden, kHidden);
+      LaunchBiasedResidualAddBfloat16(hidden.get(), projection.get(),
+                                      weights.out_bias.get(), tokens, stream);
 
       LaunchLayerNormToBfloat16(hidden.get(), weights.final_norm_weight.get(),
                                 weights.final_norm_bias.get(), normalized.get(),
@@ -492,16 +541,14 @@ struct AudioEncoderHipRuntime::Impl {
                                ffn_bfloat16.get(), tokens, kFfn, stream);
       Gemm(weights.fc2_weight.get(), ffn_bfloat16.get(), projection.get(),
            tokens, kHidden, kFfn);
-      LaunchBiasRoundBfloat16(projection.get(), weights.fc2_bias.get(), tokens,
-                              kHidden, stream);
-      LaunchResidualAddBfloat16(hidden.get(), projection.get(), hidden_elements,
-                                stream);
+      LaunchBiasedResidualAddBfloat16(hidden.get(), projection.get(),
+                                      weights.fc2_bias.get(), tokens, stream);
 
       if (layer == 0U && trace != nullptr) {
         trace->layer0.tokens = tokens;
-        trace->layer0.values.resize(hidden_elements);
+        trace->layer0.values.resize(tokens * kHidden);
         RequireHip(hipMemcpyAsync(trace->layer0.values.data(), hidden.get(),
-                                  hidden_elements * sizeof(float),
+                                  trace->layer0.values.size() * sizeof(float),
                                   hipMemcpyDeviceToHost, stream),
                    "hipMemcpyAsync Qwen3-ASR layer0");
       }
@@ -549,6 +596,7 @@ struct AudioEncoderHipRuntime::Impl {
     };
   }
 
+  gufo::hip::LoadCount* count{nullptr};
   LoadResult model;
   hipStream_t stream{nullptr};
   hipblasHandle_t blas{nullptr};
@@ -563,14 +611,15 @@ struct AudioEncoderHipRuntime::Impl {
   DeviceBuffer<hip_bfloat16> conv3_bias;
   DeviceBuffer<hip_bfloat16> conv_out;
   DeviceBuffer<float> feature_input;
+  MelUpload mel_upload;
   DeviceBuffer<hip_bfloat16> input;
   DeviceBuffer<hip_bfloat16> conv1;
   DeviceBuffer<hip_bfloat16> conv2;
   DeviceBuffer<hip_bfloat16> conv3;
   DeviceBuffer<hip_bfloat16> layout;
   DeviceBuffer<float> projected;
-  DeviceBuffer<float> compact;
   std::vector<EncoderLayerWeights> layers;
+  eager::TiledWeights tiled_weights;
   DeviceBuffer<hip_bfloat16> ln_post_weight;
   DeviceBuffer<hip_bfloat16> ln_post_bias;
   DeviceBuffer<hip_bfloat16> proj1_weight;
@@ -582,12 +631,12 @@ struct AudioEncoderHipRuntime::Impl {
   DeviceBuffer<float> q;
   DeviceBuffer<float> k;
   DeviceBuffer<float> v;
-  DeviceBuffer<float> attention;
-  DeviceBuffer<hip_bfloat16> attention_bfloat16;
+  DeviceBuffer<hip_bfloat16> heads;
+  DeviceBuffer<hip_bfloat16> attention;
   DeviceBuffer<float> projection;
   DeviceBuffer<float> ffn;
   DeviceBuffer<hip_bfloat16> ffn_bfloat16;
-  DeviceBuffer<std::uint32_t> finite_flag{1U};
+  DeviceBuffer<std::uint32_t> finite_flag;
   std::unique_ptr<gufo::hip::WeightUpload> weight_upload;
 };
 
@@ -610,6 +659,16 @@ std::unique_ptr<AudioEncoderHipRuntime> AudioEncoderHipRuntime::Create(
     SetError(error, exception.what());
     return nullptr;
   }
+}
+
+bool AudioEncoderHipRuntime::Count(const std::string& model_root,
+                                   gufo::hip::LoadCount& count) {
+  LoadResult loaded = LoadModelDirectory(model_root);
+  if (!loaded.ok) {
+    return false;
+  }
+  const Impl planned(std::move(loaded), &count);
+  return true;
 }
 
 bool AudioEncoderHipRuntime::EncodeFrontend(std::span<const float> log_mel,
@@ -649,16 +708,16 @@ bool AudioEncoderHipRuntime::Encode(std::span<const float> log_mel,
 }
 
 bool AudioEncoderHipRuntime::EncodeDevice(
-    std::span<const float> log_mel, std::size_t frames,
-    AudioEncoderDeviceOutput* output, std::string* error,
-    const std::function<bool()>& is_cancelled) {
+    const LogMelFeatures& features, AudioEncoderDeviceOutput* output,
+    std::string* error, const std::function<bool()>& is_cancelled) {
   if (output == nullptr) {
     SetError(error, "Qwen3-ASR device encoder output must not be null");
     return false;
   }
   *output = {};
   try {
-    *output = impl_->Encode(log_mel, frames, nullptr, is_cancelled);
+    *output =
+        impl_->Encode(features.values, features.frames, nullptr, is_cancelled);
     return true;
   } catch (const std::exception& exception) {
     (void)hipStreamSynchronize(impl_->stream);
@@ -700,7 +759,7 @@ bool AudioEncoderHipRuntime::Encode(std::span<const float>, std::size_t,
   return false;
 }
 
-bool AudioEncoderHipRuntime::EncodeDevice(std::span<const float>, std::size_t,
+bool AudioEncoderHipRuntime::EncodeDevice(const LogMelFeatures&,
                                           AudioEncoderDeviceOutput*,
                                           std::string* error,
                                           const std::function<bool()>&) {

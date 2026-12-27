@@ -2,13 +2,13 @@
 // -ffast-math and with contraction off: the only fused operations are the
 // explicit fmaf calls, so every tile variant issues the same arithmetic per
 // output element.
+#include "src/models/nemochonk/kernels/rocm/nc_prefill.hpp"
+
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <utility>
-
-#include "src/models/nemochonk/kernels/rocm/nc_prefill.hpp"
 
 #pragma clang fp contract(off)
 

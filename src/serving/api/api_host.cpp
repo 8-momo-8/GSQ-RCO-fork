@@ -1,0 +1,191 @@
+#include "src/serving/api/api_host.hpp"
+
+#include <gufo/api.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <string_view>
+#include <utility>
+
+#include "src/formats/image/image.hpp"
+#include "src/runtime/logging/logging.hpp"
+#include "src/runtime/logging/trace.hpp"
+#include "src/serving/api/cache_events_host.hpp"
+#include "src/serving/api/model_facts_host.hpp"
+#include "src/serving/api/model_service_host.hpp"
+#include "src/serving/audio/cpp/audio_service.hpp"
+#include "src/serving/text/model/cpp/text_error.hpp"
+
+namespace gufo::server {
+namespace {
+
+/// Encoded bytes all images of one request may read under a request body
+/// limit of `max_body_bytes`: what the body can carry as base64, and at least
+/// core::kMaxEncodedImageBytes, which also bounds each image.
+constexpr std::size_t RequestImageBudgetBytes(
+    std::size_t max_body_bytes) noexcept {
+  return std::max(core::kMaxEncodedImageBytes, max_body_bytes / 4 * 3);
+}
+
+}  // namespace
+
+ApiHost::ApiHost(ServedModels models, const ApiLimits& limits,
+                 std::function<void()> on_device_lost)
+    : models_(std::move(models)),
+      on_device_lost_(std::move(on_device_lost)),
+      image_budget_bytes_(
+          RequestImageBudgetBytes(limits.max_request_body_bytes)),
+      metrics_(MetricsEndpoint(models_.tts, models_.asr)) {
+  // Experimental (--cache-events).
+  if (auto log = cache::CheckpointEventLog::Active();
+      models_.text != nullptr && log)
+    cache_events_ =
+        std::make_unique<CacheEvents>(std::move(log), limits.max_connections);
+}
+
+ApiHost::~ApiHost() = default;
+
+namespace {
+void TraceRequest(std::string_view request_id, std::string_view method,
+                  std::string_view path, std::string_view body) {
+  auto record = Trace::Record("request", request_id);
+  record["method"] = std::string(method);
+  record["path"] = std::string(path);
+  record["body"] = Trace::Text(body);
+  Trace::Write(record);
+}
+
+void TraceResponse(std::string_view request_id, int status,
+                   std::string_view outcome, bool stream,
+                   std::string_view body) {
+  auto record = Trace::Record("response", request_id);
+  record["status"] = status;
+  record["outcome"] = std::string(outcome);
+  record["stream"] = stream;
+  record["body"] = Trace::Text(body);
+  Trace::Write(record);
+}
+
+}  // namespace
+
+// The callbacks of the Rust routes. `context` is the host.
+GufoApiHost ApiHost::Table() const {
+  GufoApiHost host{};
+  host.context = const_cast<ApiHost*>(this);
+  host.device_lost_message = Slice(kDeviceLostMessage);
+  host.device_lost = [](void* context, bool lost) noexcept -> int {
+    try {
+      return static_cast<ApiHost*>(context)->device_lost(lost) ? 1 : 0;
+    } catch (...) {
+      return 0;
+    }
+  };
+  host.ready = [](void* context, GufoHttpBytesSink model,
+                  GufoHttpBytesSink error, void* out) noexcept -> int {
+    const auto& self = *static_cast<const ApiHost*>(context);
+    return Ask(error, out, [&] {
+      const auto id = self.ready_model();
+      if (id)
+        Pass(model, out, *id);
+      return id.has_value();
+    });
+  };
+  host.models = [](void* context, GufoApiModelFn add, GufoHttpBytesSink error,
+                   void* out) noexcept -> int {
+    const auto& self = *static_cast<const ApiHost*>(context);
+    return Ask(error, out, [&] {
+      VisitModels(self.models_.tts.get(), self.models_.asr.get(),
+                  [&](const GufoApiModel& model) { add(out, &model); });
+      return true;
+    });
+  };
+  if (metrics_) {
+    host.metrics = [](void* context, GufoHttpBytesSink text,
+                      GufoHttpBytesSink error, void* out) noexcept -> int {
+      const auto& self = *static_cast<const ApiHost*>(context);
+      return Ask(error, out, [&] {
+        Pass(text, out, self.metrics_());
+        return true;
+      });
+    };
+  }
+  host.embedding_defaults = EmbeddingDefaults();
+  host.embeddings = models_.embeddings;
+  host.rerank = models_.rerank;
+  host.decisions = models_.decisions;
+  host.media = models_.media;
+  host.text = models_.text;
+  host.image_budget_bytes = image_budget_bytes_;
+  host.images = models_.images;
+  host.video = models_.video;
+  if (models_.asr != nullptr && models_.asr->ready())
+    host.transcription = models_.asr->get();
+  if (models_.tts != nullptr && models_.tts->ready())
+    host.speech = models_.tts->get();
+  host.log_enabled = [](void*, std::uint32_t level) noexcept -> int {
+    return Logger::Enabled(static_cast<LogLevel>(level)) ? 1 : 0;
+  };
+  host.trace_enabled = [](void*) noexcept { return Trace::Enabled() ? 1 : 0; };
+  // A record or a line that cannot be written is dropped; the request goes on.
+  host.trace_request = [](void*, GufoHttpSliceView id, GufoHttpSliceView method,
+                          GufoHttpSliceView path,
+                          GufoHttpSliceView body) noexcept {
+    try {
+      TraceRequest(Text(id), Text(method), Text(path), Text(body));
+    } catch (...) {
+    }
+  };
+  host.trace_response = [](void*, GufoHttpSliceView id, int status,
+                           GufoHttpSliceView outcome, bool stream,
+                           GufoHttpSliceView body) noexcept {
+    try {
+      TraceResponse(Text(id), status, Text(outcome), stream, Text(body));
+    } catch (...) {
+    }
+  };
+  host.log = [](void*, std::uint32_t level, GufoHttpSliceView component,
+                GufoHttpSliceView message) noexcept {
+    try {
+      Logger::Log(static_cast<LogLevel>(level), Text(component), Text(message));
+    } catch (...) {
+    }
+  };
+  host.log_request = [](void*, const GufoApiRequestLog* log) noexcept {
+    try {
+      Logger::LogRequest(Text(log->id), Text(log->method), Text(log->path),
+                         log->status, log->duration_ms, Text(log->details),
+                         Text(log->outcome), static_cast<LogLevel>(log->level));
+    } catch (...) {
+    }
+  };
+  if (cache_events_)
+    host.cache_events = cache_events_->Table();
+  return host;
+}
+
+std::optional<std::string> ApiHost::ready_model() const {
+  if (models_.asr != nullptr && models_.asr->ready())
+    return models_.asr->model_id();
+  if (models_.tts != nullptr && models_.tts->ready())
+    return models_.tts->model_id();
+  return std::nullopt;
+}
+
+bool ApiHost::device_lost(bool lost) {
+  if (!lost)
+    return false;
+  if (on_device_lost_ &&
+      !device_lost_reported_.exchange(true, std::memory_order_acq_rel)) {
+    try {
+      on_device_lost_();
+    } catch (const std::exception& error) {
+      Logger::Error("server", "event=device_lost_hook_failed reason=" +
+                                  std::string(error.what()));
+    }
+  }
+  return true;
+}
+
+}  // namespace gufo::server

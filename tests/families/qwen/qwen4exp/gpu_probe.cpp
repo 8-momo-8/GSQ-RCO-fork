@@ -324,9 +324,10 @@ int main(int argc, char** argv) {
        !topk_dump_path.empty() || decode || reference || mtp_audit ||
        cost_audit || !kld_base.empty() || !dump_path.empty() ||
        !nll_path.empty() || every_pass_rows != 0)) {
-    std::fprintf(stderr,
-                 "--topk-eval needs --tokens-file, --topk-eval-out and no other "
-                 "probe modes\n");
+    std::fprintf(
+        stderr,
+        "--topk-eval needs --tokens-file, --topk-eval-out and no other "
+        "probe modes\n");
     return 2;
   }
   if (!topk_eval_out.empty() && topk_eval_path.empty()) {
@@ -374,7 +375,8 @@ int main(int argc, char** argv) {
     std::uint32_t used = 4;
     if (const char* forced = std::getenv("GUFO_FAST_EXPERTS")) {
       const int value = std::atoi(forced);
-      if (value > 0 && static_cast<std::uint32_t>(value) <= weights->config.num_experts)
+      if (value > 0 &&
+          static_cast<std::uint32_t>(value) <= weights->config.num_experts)
         used = static_cast<std::uint32_t>(value);
     }
     if (used < weights->config.num_experts_used) {
@@ -499,7 +501,8 @@ int main(int argc, char** argv) {
     std::ifstream kf(topk_eval_path, std::ios::binary);
     char kmagic[8] = {};
     std::uint32_t tk = 0;
-    if (!kf || !kf.read(kmagic, 8) || !kf.read(reinterpret_cast<char*>(&tk), 4) ||
+    if (!kf || !kf.read(kmagic, 8) ||
+        !kf.read(reinterpret_cast<char*>(&tk), 4) ||
         std::memcmp(kmagic, "Q4TOPK1\0", 8) != 0 ||
         (int(tk) != gufo::models::qwen4exp::d2::kShortlist &&
          int(tk) != gufo::models::qwen4exp::d2::kShortlist128)) {
@@ -522,11 +525,16 @@ int main(int argc, char** argv) {
     float* met_gpu = nullptr;
     const auto fail_alloc = [&]() {
       std::fprintf(stderr, "topk eval GPU allocation failed\n");
-      if (ids_gpu) hipFree(ids_gpu);
-      if (vals_gpu) hipFree(vals_gpu);
-      if (lse_gpu) hipFree(lse_gpu);
-      if (tgt_gpu) hipFree(tgt_gpu);
-      if (met_gpu) hipFree(met_gpu);
+      if (ids_gpu)
+        hipFree(ids_gpu);
+      if (vals_gpu)
+        hipFree(vals_gpu);
+      if (lse_gpu)
+        hipFree(lse_gpu);
+      if (tgt_gpu)
+        hipFree(tgt_gpu);
+      if (met_gpu)
+        hipFree(met_gpu);
       return 1;
     };
     if (hipMalloc(&ids_gpu, static_cast<std::size_t>(batch) * k * 4) !=
@@ -574,8 +582,7 @@ int main(int argc, char** argv) {
       }
       for (std::size_t off = 0; off < len; off += batch) {
         const std::size_t n = std::min<std::size_t>(batch, len - off);
-        const std::size_t next =
-            std::min<std::size_t>(batch, len - off - n);
+        const std::size_t next = std::min<std::size_t>(batch, len - off - n);
         const std::size_t scored = (off + n == len) ? n - 1 : n;
         if (!executor->Forward(
                 *s, std::span<const std::int32_t>(tokens.data() + off, n),
@@ -670,7 +677,8 @@ int main(int argc, char** argv) {
     const char magic[8] = {'Q', '4', 'T', 'O', 'P', 'K', '1', '\0'};
     const std::uint32_t k = topk_k;
     if (!out) {
-      std::fprintf(stderr, "cannot open topk dump %s\n", topk_dump_path.c_str());
+      std::fprintf(stderr, "cannot open topk dump %s\n",
+                   topk_dump_path.c_str());
       return 1;
     }
     out.write(magic, 8);
@@ -684,18 +692,23 @@ int main(int argc, char** argv) {
     float* lse_gpu = nullptr;
     const auto fail_alloc = [&]() {
       std::fprintf(stderr, "topk GPU allocation failed\n");
-      if (ws_gpu) hipFree(ws_gpu);
-      if (vals_gpu) hipFree(vals_gpu);
-      if (ids_gpu) hipFree(ids_gpu);
-      if (lse_gpu) hipFree(lse_gpu);
+      if (ws_gpu)
+        hipFree(ws_gpu);
+      if (vals_gpu)
+        hipFree(vals_gpu);
+      if (ids_gpu)
+        hipFree(ids_gpu);
+      if (lse_gpu)
+        hipFree(lse_gpu);
       return 1;
     };
     if (hipMalloc(&ws_gpu, ws_floats * sizeof(float)) != hipSuccess ||
-        hipMalloc(&vals_gpu, static_cast<std::size_t>(batch) * k * sizeof(float)) !=
-            hipSuccess ||
-        hipMalloc(&ids_gpu, static_cast<std::size_t>(batch) * k * sizeof(std::int32_t)) !=
-            hipSuccess ||
-        hipMalloc(&lse_gpu, static_cast<std::size_t>(batch) * sizeof(float)) != hipSuccess)
+        hipMalloc(&vals_gpu, static_cast<std::size_t>(batch) * k *
+                                 sizeof(float)) != hipSuccess ||
+        hipMalloc(&ids_gpu, static_cast<std::size_t>(batch) * k *
+                                sizeof(std::int32_t)) != hipSuccess ||
+        hipMalloc(&lse_gpu, static_cast<std::size_t>(batch) * sizeof(float)) !=
+            hipSuccess)
       return fail_alloc();
     std::vector<std::int32_t> tokens;
     std::vector<float> vals_host(static_cast<std::size_t>(batch) * k);
@@ -728,8 +741,7 @@ int main(int argc, char** argv) {
       }
       for (std::size_t off = 0; off < len; off += batch) {
         const std::size_t n = std::min<std::size_t>(batch, len - off);
-        const std::size_t next =
-            std::min<std::size_t>(batch, len - off - n);
+        const std::size_t next = std::min<std::size_t>(batch, len - off - n);
         if (!executor->Forward(
                 *s, std::span<const std::int32_t>(tokens.data() + off, n),
                 static_cast<std::uint32_t>(n), nullptr,
@@ -745,8 +757,8 @@ int main(int argc, char** argv) {
         try {
           gufo::models::qwen4exp::d2::TopK(
               executor->stream(), executor->DeviceLogits(), c.vocab_size,
-              c.vocab_size, static_cast<int>(scored), ws_gpu, vals_gpu,
-              ids_gpu, k);
+              c.vocab_size, static_cast<int>(scored), ws_gpu, vals_gpu, ids_gpu,
+              k);
           gufo::models::qwen4exp::d2::LogSumExp(
               executor->stream(), executor->DeviceLogits(), c.vocab_size,
               c.vocab_size, static_cast<int>(scored), lse_gpu);
@@ -759,15 +771,13 @@ int main(int argc, char** argv) {
           std::fprintf(stderr, "topk stream sync failed prompt %u\n", pi);
           return 1;
         }
-        if (hipMemcpy(vals_host.data(), vals_gpu,
-                      scored * k * sizeof(float), hipMemcpyDeviceToHost) !=
-                hipSuccess ||
+        if (hipMemcpy(vals_host.data(), vals_gpu, scored * k * sizeof(float),
+                      hipMemcpyDeviceToHost) != hipSuccess ||
             hipMemcpy(ids_host.data(), ids_gpu,
                       scored * k * sizeof(std::int32_t),
                       hipMemcpyDeviceToHost) != hipSuccess ||
-            hipMemcpy(lse_host.data(), lse_gpu,
-                      scored * sizeof(float), hipMemcpyDeviceToHost) !=
-                hipSuccess) {
+            hipMemcpy(lse_host.data(), lse_gpu, scored * sizeof(float),
+                      hipMemcpyDeviceToHost) != hipSuccess) {
           std::fprintf(stderr, "topk copy failed prompt %u\n", pi);
           return 1;
         }

@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <gufo/ext/cache.hpp>
@@ -115,8 +115,7 @@ public:
   static constexpr cache::ComponentId kStateId{1};
 
   NativeAdapter(std::shared_ptr<NemoModel> model, std::size_t state_bytes,
-                std::string identity, std::uint32_t max_context,
-                bool use_mtp)
+                std::string identity, std::uint32_t max_context, bool use_mtp)
       : model_(std::move(model)),
         state_bytes_(state_bytes),
         identity_(std::move(identity)),
@@ -151,8 +150,7 @@ public:
       cache::MutationGuard&) override {
     auto slot = std::make_unique<NativeSlot>();
     std::string error;
-    slot->owned_session =
-        model_->CreateSession(max_context_, use_mtp_, &error);
+    slot->owned_session = model_->CreateSession(max_context_, use_mtp_, &error);
     if (!slot->owned_session)
       throw std::runtime_error("failed to create NemoChonk cache session: " +
                                error);
@@ -413,13 +411,30 @@ public:
         max_draft_tokens_(max_draft_tokens),
         identity_(std::move(identity)) {
     state_bytes_ = model_->SessionStateBytes(max_context_, use_mtp_) + 64;
-    static constexpr const char* kLookupBoundaryNames[] = {
-        "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]",
-        "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]",
-        "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "[THINK]", "[/THINK]",
-        "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[SYSTEM_PROMPT]",
-        "[/SYSTEM_PROMPT]", "[IMG]", "[IMG_BREAK]", "[IMG_END]", "[PREFIX]",
-        "[MIDDLE]", "[SUFFIX]", "[TOOL_CONTENT]"};
+    static constexpr const char* kLookupBoundaryNames[] = {"<s>",
+                                                           "</s>",
+                                                           "[INST]",
+                                                           "[/INST]",
+                                                           "[AVAILABLE_TOOLS]",
+                                                           "[/AVAILABLE_TOOLS]",
+                                                           "[TOOL_RESULTS]",
+                                                           "[/TOOL_RESULTS]",
+                                                           "[TOOL_CALLS]",
+                                                           "[ARGS]",
+                                                           "[CALL_ID]",
+                                                           "[THINK]",
+                                                           "[/THINK]",
+                                                           "[MODEL_SETTINGS]",
+                                                           "[/MODEL_SETTINGS]",
+                                                           "[SYSTEM_PROMPT]",
+                                                           "[/SYSTEM_PROMPT]",
+                                                           "[IMG]",
+                                                           "[IMG_BREAK]",
+                                                           "[IMG_END]",
+                                                           "[PREFIX]",
+                                                           "[MIDDLE]",
+                                                           "[SUFFIX]",
+                                                           "[TOOL_CONTENT]"};
     for (const char* name : kLookupBoundaryNames) {
       if (const auto id = model_->Tokenizer().FindSpecial(name))
         lookup_boundaries_.push_back(static_cast<TextRunnerToken>(*id));
@@ -928,9 +943,8 @@ public:
         for (std::size_t n = 0; n < max_drafts; ++n) {
           const std::size_t source = match.start + n;
           const std::int32_t token =
-              source < history_size
-                  ? native.history[source]
-                  : proposals[source - history_size].token;
+              source < history_size ? native.history[source]
+                                    : proposals[source - history_size].token;
           if (tokenizer.IsStop(static_cast<std::uint32_t>(token)) ||
               is_boundary(token))
             break;
@@ -962,7 +976,8 @@ public:
             static_cast<int>(i == 0 ? anchor_token : proposals.back().token);
         std::string draft_error;
         if (!native.session->MtpDraftStep(input, position + i, &draft_error))
-          throw std::runtime_error("NemoChonk MTP draft failed: " + draft_error);
+          throw std::runtime_error("NemoChonk MTP draft failed: " +
+                                   draft_error);
         NemoMtpCandidateLogits candidates;
         candidates.size =
             SelectTopLogits(native.session->MtpLogits(), &candidates);
@@ -1045,8 +1060,7 @@ public:
       throw std::runtime_error("NemoChonk MTP catch-up failed: " + error);
     if (native.history_ok) {
       for (std::uint32_t i = 0; i < accepted_drafts; ++i)
-        native.history.push_back(
-            static_cast<std::int32_t>(proposals[i].token));
+        native.history.push_back(static_cast<std::int32_t>(proposals[i].token));
     }
     if (copy_used) {
       native.lookup.Observe(copy_start, copy_proposed, accepted_drafts);

@@ -94,8 +94,8 @@ bool NemoWorkspace::Init(uint32_t cap, uint32_t mchunk, uint32_t max_context,
   const std::uint64_t budget = std::uint64_t{128} << 20;
   indexer_chunk_rows = static_cast<uint32_t>(std::max<std::uint64_t>(
       kIndexerChunkRows,
-      std::min<std::uint64_t>(1024, budget /
-          (std::uint64_t{indexer_context} * sizeof(float)))));
+      std::min<std::uint64_t>(
+          1024, budget / (std::uint64_t{indexer_context} * sizeof(float)))));
   ok &= alloc_f32(&indexer_scores,
                   (std::size_t)indexer_chunk_rows * indexer_context);
   ok &= allocate(reinterpret_cast<void**>(&indexer_topk),

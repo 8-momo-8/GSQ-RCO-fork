@@ -15,6 +15,13 @@ add_test(NAME gufo_unknown_option COMMAND gufo --gufo-no-such-option
 set_tests_properties(gufo_unknown_option PROPERTIES
   LABELS "cpu;cli" WILL_FAIL TRUE)
 
+# Command lines with their exit status and output, recorded, and closed pipes,
+# signals and argument bytes.
+add_test(NAME program_test
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/program_test.py
+    $<TARGET_FILE:gufo>)
+set_tests_properties(program_test PROPERTIES LABELS "cpu;cli" TIMEOUT 120)
+
 add_test(NAME gufo_probe COMMAND gufo probe
   WORKING_DIRECTORY ${PROJECT_BINARY_DIR})
 set_tests_properties(gufo_probe PROPERTIES LABELS "cpu")
@@ -88,7 +95,7 @@ endif()
 if (ENGINE_ENABLE_HIP)
   gufo_add_test(serve_provider_options_test
     SOURCES serve_provider_options_test.cpp
-    LIBS gufo_serving gufo_llm_cli
+    LIBS gufo_test_text gufo_llm_cli
     LABELS hip gpu server cli extensions core-gpu)
 endif()
 
@@ -106,6 +113,6 @@ endforeach()
 
 gufo_add_test(extension_diagnostics_test
   SOURCES extension_diagnostics_test.cpp
-    ${PROJECT_SOURCE_DIR}/src/cli/extension_diagnostics.cpp
-  LIBS gufo_ext_runtime
+    ${PROJECT_SOURCE_DIR}/src/serving/program/model/cpp/extension_diagnostics.cpp
+  LIBS gufo_ext_runtime gufo_rust
   LABELS cpu cli extensions)

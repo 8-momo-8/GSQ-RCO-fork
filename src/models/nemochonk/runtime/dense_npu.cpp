@@ -6,13 +6,13 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <gufo/ext/experimental/npu.hpp>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 #include "src/models/nemochonk/runtime/kernels.hpp"
-#include <gufo/ext/experimental/npu.hpp>
 
 namespace gufo::models::nemochonk {
 
@@ -310,12 +310,11 @@ bool DenseNpu::RunSharedPair(int up_id, int down_id, const float* x,
     return false;
   }
   try {
-    if (up_id < 0 || down_id < 0 || x == nullptr || tokens == 0 ||
-        cols == 0 || mid_rows == 0 || out_rows == 0 || out_bf16 == nullptr)
+    if (up_id < 0 || down_id < 0 || x == nullptr || tokens == 0 || cols == 0 ||
+        mid_rows == 0 || out_rows == 0 || out_bf16 == nullptr)
       throw std::runtime_error("invalid NPU shared-expert product");
     if (ready != nullptr &&
-        hipEventSynchronize(reinterpret_cast<hipEvent_t>(ready)) !=
-            hipSuccess)
+        hipEventSynchronize(reinterpret_cast<hipEvent_t>(ready)) != hipSuccess)
       throw std::runtime_error("NPU shared input wait failed");
     m.EnsureX(std::size_t(tokens) * cols);
     if (m.copy_stream == nullptr ||
@@ -333,10 +332,8 @@ bool DenseNpu::RunSharedPair(int up_id, int down_id, const float* x,
         [act, mid_rows](int r0, int nrows, int n0, int w,
                         const std::uint16_t* tile) {
           for (int r = 0; r < nrows; ++r) {
-            const std::uint16_t* src =
-                tile + std::size_t(r) * 128;
-            std::uint16_t* dst =
-                act + std::size_t(r0 + r) * mid_rows + n0;
+            const std::uint16_t* src = tile + std::size_t(r) * 128;
+            std::uint16_t* dst = act + std::size_t(r0 + r) * mid_rows + n0;
             for (int j = 0; j < w; ++j) {
               float v = Impl::Bf16ToF32(src[j]);
               v = std::max(v, 0.0f);
@@ -354,11 +351,11 @@ bool DenseNpu::RunSharedPair(int up_id, int down_id, const float* x,
                         tile + std::size_t(r) * 128,
                         std::size_t(w) * sizeof(std::uint16_t));
         };
-    gufo::npu::BfpGemm::Call up{up_id, m.x_host, static_cast<int>(tokens),
-                                nullptr, nullptr, &up_epilogue};
+    gufo::npu::BfpGemm::Call up{up_id,   m.x_host, static_cast<int>(tokens),
+                                nullptr, nullptr,  &up_epilogue};
     m.gemm.Run(std::span<const gufo::npu::BfpGemm::Call>(&up, 1));
     gufo::npu::BfpGemm::Call dn{down_id, nullptr, static_cast<int>(tokens),
-                                nullptr, act, &down_epilogue};
+                                nullptr, act,     &down_epilogue};
     m.gemm.Run(std::span<const gufo::npu::BfpGemm::Call>(&dn, 1));
     *out_bf16 = down;
     return true;
