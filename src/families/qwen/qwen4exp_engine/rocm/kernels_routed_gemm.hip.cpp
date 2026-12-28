@@ -62,7 +62,6 @@ __launch_bounds__(256) __global__
   // Native F16 rows stage as stored: no codes to decode and no scale plane
   // reads, just the row's halves in 16-byte chunks (four per K32 block).
   constexpr bool kF16 = kType == WeightType::kF16;
-  constexpr bool kKQuant = kType == WeightType::kQ4_K || kQ5K;
   // 16-byte code chunks per row and stage: Q4_K's nibble pair and Q5_1's
   // two nibble blocks are two, Q8_0's two byte blocks are four, F16's two
   // 32-half blocks are eight.
@@ -697,7 +696,6 @@ __launch_bounds__(256) __global__
     const int chunk = tid + (i * 256);
     const int t = chunk / (BK * 4);
     const int sub = chunk % (BK * 4);
-    const int c_row = t_local + t;
     a_src[i] = RoutedInput(x, x_stride, rows_in, bucket_begin, bucket_rows,
                            t_local, t, k);
     if (a_src[i] != nullptr)
