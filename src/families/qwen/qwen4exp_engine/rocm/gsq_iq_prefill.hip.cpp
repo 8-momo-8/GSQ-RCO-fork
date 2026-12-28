@@ -452,9 +452,9 @@ template<int kType, bool kPair>
 __global__ __launch_bounds__(256) void routed_iq_f16_kernel(
     const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
     uint64_t expert_bytes, const uint16_t* __restrict__ x, uint32_t x_div,
-    const int32_t* __restrict__ rows, const int32_t* __restrict__ bounds,
-    const int32_t* __restrict__ tiles, _Float16* __restrict__ y, uint32_t m,
-    uint32_t k) {
+    uint32_t x_stride, const int32_t* __restrict__ rows,
+    const int32_t* __restrict__ bounds, const int32_t* __restrict__ tiles,
+    _Float16* __restrict__ y, uint32_t m, uint32_t k) {
   using F = Format<kType>;
   using Block = Raw<F::kWords>;
   __shared__ typename F::Tables tables;
@@ -505,7 +505,8 @@ __global__ __launch_bounds__(256) void routed_iq_f16_kernel(
   __syncthreads();
   const int32_t s_slot = slot_of[st];
   const uint16_t* xs =
-      s_slot >= 0 ? x + (uint64_t)(s_slot / (int)x_div) * k + kStageK / 4 * sq
+      s_slot >= 0 ? x + (uint64_t)(s_slot / (int)x_div) * x_stride +
+                        kStageK / 4 * sq
                   : nullptr;
   const int as = st * kActPitch + kStageK / 4 * sq;
   u32x4 next[kVec];
@@ -654,18 +655,20 @@ __global__ __launch_bounds__(256) void routed_iq_f16_kernel(
 
 template<int kType>
 void launch_routed(const uint8_t* w, const uint8_t* w_up, uint64_t expert_bytes,
-                   const uint16_t* x, uint32_t x_div, const int32_t* rows,
-                   const int32_t* bounds, const int32_t* tiles,
-                   uint32_t n_tiles, _Float16* y, uint32_t m, uint32_t k,
-                   hipStream_t stream) {
+                   const uint16_t* x, uint32_t x_div, uint32_t x_stride,
+                   const int32_t* rows, const int32_t* bounds,
+                   const int32_t* tiles, uint32_t n_tiles, _Float16* y,
+                   uint32_t m, uint32_t k, hipStream_t stream) {
   if (w_up)
     routed_iq_f16_kernel<kType, true>
         <<<dim3((m + 127) / 128, n_tiles), 256, 0, stream>>>(
-            w, w_up, expert_bytes, x, x_div, rows, bounds, tiles, y, m, k);
+            w, w_up, expert_bytes, x, x_div, x_stride, rows, bounds, tiles, y, m,
+            k);
   else
     routed_iq_f16_kernel<kType, false>
         <<<dim3((m + 255) / 256, n_tiles), 256, 0, stream>>>(
-            w, nullptr, expert_bytes, x, x_div, rows, bounds, tiles, y, m, k);
+            w, nullptr, expert_bytes, x, x_div, x_stride, rows, bounds, tiles,
+            y, m, k);
 }
 
 }  // namespace
@@ -675,12 +678,16 @@ bool RoutedIqF16Gemm(const void* gate, const void* up, int type,
                      const std::int32_t* tiles, std::uint32_t n_tiles,
                      const std::int32_t* pad_bounds,
                      const std::int32_t* rows_slot, __half* out, std::size_t m,
-                     std::size_t k, hipStream_t stream) {
+                     std::size_t k, hipStream_t stream,
+                     std::size_t input_stride) {
   if (x == nullptr || out == nullptr || rows_slot == nullptr ||
       pad_bounds == nullptr || m == 0 || k == 0 || k % 256 != 0 ||
       n_tiles == 0 || x_div == 0 || m > 65535) {
     return false;
   }
+  const std::size_t stride = input_stride != 0 ? input_stride : k;
+  if (stride < k || stride % 8 != 0)
+    return false;
   const auto* a = static_cast<const uint8_t*>(gate);
   const auto* b = static_cast<const uint8_t*>(up);
   const auto* xs = reinterpret_cast<const uint16_t*>(x);
@@ -689,7 +696,8 @@ bool RoutedIqF16Gemm(const void* gate, const void* up, int type,
   const auto call = [&](auto tag) {
     constexpr int kType = decltype(tag)::value;
     launch_routed<kType>(a, b, (uint64_t)m * blocks * Format<kType>::kBytes, xs,
-                         x_div, rows_slot, pad_bounds, tiles, n_tiles, y,
+                         x_div, static_cast<uint32_t>(stride), rows_slot,
+                         pad_bounds, tiles, n_tiles, y,
                          static_cast<uint32_t>(m), static_cast<uint32_t>(k),
                          stream);
   };

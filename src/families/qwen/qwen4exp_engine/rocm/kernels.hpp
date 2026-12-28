@@ -268,7 +268,7 @@ bool HcCombineMoeF32(
     std::uint32_t hidden, std::uint32_t streams, float eps, hipStream_t stream,
     const float* prior_out = nullptr, const float* prior_w = nullptr,
     float* inject_out = nullptr, const float* inject_w = nullptr,
-    const hip::SteeringTerm& steer = {});
+    const hip::SteeringTerm& steer = {}, std::size_t xn_pad = 0);
 
 /// x[i] = silu(x[i] * scale), in place over `count` floats.
 void SiluScale(float* x, float scale, std::size_t count, hipStream_t stream);
@@ -545,7 +545,8 @@ bool RoutedIqF16Gemm(const void* gate, const void* up, int type,
                      const std::int32_t* tiles, std::uint32_t n_tiles,
                      const std::int32_t* pad_bounds,
                      const std::int32_t* rows_slot, __half* out, std::size_t m,
-                     std::size_t k, hipStream_t stream);
+                     std::size_t k, hipStream_t stream,
+                     std::size_t input_stride = 0);
 /// 128-token prefill tiles over IQ rows on the F16 matrix cores:
 /// RoutedIqGatedGemm pairs gate/up of IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS and
 /// writes silu(gate) * up; RoutedIqGemm handles down projections of those
@@ -556,12 +557,14 @@ bool RoutedIqGatedGemm(const void* gate, const void* up, WeightType type,
                        std::uint32_t n_tiles, const std::int32_t* pad_bounds,
                        const std::int32_t* rows_in,
                        const std::int32_t* rows_out, __half* out, std::size_t m,
-                       std::size_t k, hipStream_t stream);
+                       std::size_t k, hipStream_t stream,
+                       std::size_t input_stride = 0);
 bool RoutedIqGemm(const void* w, WeightType type, const __half* x,
                   const std::int32_t* tiles, std::uint32_t n_tiles,
                   const std::int32_t* pad_bounds, const std::int32_t* rows_in,
                   const std::int32_t* rows_out, __half* out, std::size_t m,
-                  std::size_t k, hipStream_t stream);
+                  std::size_t k, hipStream_t stream,
+                  std::size_t input_stride = 0);
 /// A BF16 projection whose K is whole 2048-wide chunks, in 12.25 bits per
 /// weight (DeviceTensor::c12): per row, per 2048-weight chunk, 2048 code
 /// bytes (seven mantissa bits above the sign bit), 1024 bytes of 4-bit

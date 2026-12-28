@@ -924,7 +924,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                         c.hc_count, c.rms_eps, stream_,
                         deferred ? s_.block_out : nullptr,
                         deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w,
-                        steer)) {
+                        steer, XnHalfPad())) {
       inject_fused_ = fused_w;
       res16_live_ = false;
       return;
@@ -3404,13 +3404,15 @@ bool Executor::MoeExpertsHalf(const DeviceLayer& l, const float* x, float* out,
                 s_.rows_token, s_.rows_slot, n_tokens, used, c.num_experts,
                 stream_);
   if (!(half_src_ == x && half_rows_ == n_tokens &&
-        half_cols_ == c.hidden_size && !half_bf16_)) {
+        half_cols_ == c.hidden_size && half_stride_ == c.hidden_size &&
+        !half_bf16_)) {
     NarrowActivations(x, s_.x_half, false,
                       static_cast<std::size_t>(n_tokens) * c.hidden_size,
                       stream_);
     half_src_ = x;
     half_rows_ = n_tokens;
     half_cols_ = c.hidden_size;
+    half_stride_ = c.hidden_size;
     half_bf16_ = false;
   }
   const auto* x_half = static_cast<const __half*>(s_.x_half);
@@ -3554,14 +3556,15 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   l.ffn_gate_exps.data, l.ffn_up_exps.data,
                   IqWeightType(l.ffn_gate_exps.type), x_half, s_.routed_tiles,
                   routed_wide_tiles_, s_.routed_bounds, s_.rows_token,
-                  s_.rows_slot, up_half, c.expert_ff, c.hidden_size, stream_)
+                  s_.rows_slot, up_half, c.expert_ff, c.hidden_size, stream_,
+                  x_stride)
         : RoutedIqType(l.ffn_gate_exps.type)
             ? RoutedIqF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
                               static_cast<int>(l.ffn_gate_exps.type), x_half,
                               used, s_.routed_tiles + routed_iq_tiles_,
                               routed_iq_n_tiles_, s_.routed_bounds,
                               s_.rows_slot, up_half, c.expert_ff, c.hidden_size,
-                              stream_)
+                              stream_, x_stride)
         : routed_wide_tiles_ != 0
             ? RoutedGatedF16Gemm(
                   l.ffn_gate_exps.data, l.ffn_up_exps.data, gate_type, x_half,

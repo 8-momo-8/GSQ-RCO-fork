@@ -644,7 +644,7 @@ __launch_bounds__(256) __global__
                         const std::int32_t* __restrict__ rows_in,
                         const std::int32_t* __restrict__ rows_out,
                         _Float16* __restrict__ out, std::uint32_t m,
-                        std::uint32_t k) {
+                        std::uint32_t k, std::uint32_t x_stride) {
   using F = IqFormat<kType>;
   using Block = IqBlock<F::kWords>;
   static_assert(kMaxTiles > 0 && kMaxTiles <= kIqSlots / 16);
@@ -715,7 +715,8 @@ __launch_bounds__(256) __global__
   const int as = kIqStageK / kParts * (tid / kBlockSlots);  // first column
   const std::int32_t in_row = st < count ? rows_in[begin + st] : -1;
   const std::uint16_t* xs =
-      in_row >= 0 ? x + static_cast<std::uint64_t>(in_row) * k + as : nullptr;
+      in_row >= 0 ? x + static_cast<std::uint64_t>(in_row) * x_stride + as
+                  : nullptr;
   IqWords4 next[kVec];
   if (xs != nullptr) {
 #pragma unroll
@@ -876,7 +877,8 @@ bool LaunchRoutedIq(const void* w0, const void* w1, const __half* x,
                     const std::int32_t* tiles, std::uint32_t n_tiles,
                     const std::int32_t* pad_bounds, const std::int32_t* rows_in,
                     const std::int32_t* rows_out, __half* out, std::size_t m,
-                    std::size_t k, hipStream_t stream) {
+                    std::size_t k, std::size_t input_stride,
+                    hipStream_t stream) {
   if constexpr (!kPair) {
     if (!EnsureIqTables(stream))
       return false;
@@ -892,7 +894,8 @@ bool LaunchRoutedIq(const void* w0, const void* w1, const __half* x,
       static_cast<const std::uint8_t*>(w1),
       reinterpret_cast<const std::uint16_t*>(x), tiles, pad_bounds, rows_in,
       rows_out, reinterpret_cast<_Float16*>(out), static_cast<std::uint32_t>(m),
-      static_cast<std::uint32_t>(k));
+      static_cast<std::uint32_t>(k),
+      static_cast<std::uint32_t>(input_stride != 0 ? input_stride : k));
   return true;
 }
 
@@ -924,31 +927,34 @@ bool RoutedIqGatedGemm(const void* gate, const void* up, WeightType type,
                        std::uint32_t n_tiles, const std::int32_t* pad_bounds,
                        const std::int32_t* rows_in,
                        const std::int32_t* rows_out, __half* out, std::size_t m,
-                       std::size_t k, hipStream_t stream) {
+                       std::size_t k, hipStream_t stream,
+                       std::size_t input_stride) {
+  const std::size_t stride = input_stride != 0 ? input_stride : k;
   if (!RoutedIqShape(gate, x, out, n_tiles, m, k) || up == nullptr ||
-      reinterpret_cast<std::uintptr_t>(up) % 4 != 0)
+      reinterpret_cast<std::uintptr_t>(up) % 4 != 0 || stride < k ||
+      stride % 8 != 0)
     return false;
   switch (type) {
     case WeightType::kIQ2_XXS:
       return LaunchRoutedIq<WeightType::kIQ2_XXS, true, kIqPairTiles>(
           gate, up, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m, k,
-          stream);
+          stride, stream);
     case WeightType::kIQ2_XS:
       return LaunchRoutedIq<WeightType::kIQ2_XS, true, kIqPairTiles>(
           gate, up, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m, k,
-          stream);
+          stride, stream);
     case WeightType::kIQ2_S:
       return LaunchRoutedIq<WeightType::kIQ2_S, true, kIqPairTiles>(
           gate, up, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m, k,
-          stream);
+          stride, stream);
     case WeightType::kIQ3_XXS:
       return LaunchRoutedIq<WeightType::kIQ3_XXS, true, kIqPairTiles>(
           gate, up, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m, k,
-          stream);
+          stride, stream);
     case WeightType::kIQ4_XS:
       return LaunchRoutedIq<WeightType::kIQ4_XS, true, kIqPairTiles>(
           gate, up, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m, k,
-          stream);
+          stride, stream);
     default:
       return false;
   }
@@ -958,34 +964,37 @@ bool RoutedIqGemm(const void* w, WeightType type, const __half* x,
                   const std::int32_t* tiles, std::uint32_t n_tiles,
                   const std::int32_t* pad_bounds, const std::int32_t* rows_in,
                   const std::int32_t* rows_out, __half* out, std::size_t m,
-                  std::size_t k, hipStream_t stream) {
-  if (!RoutedIqShape(w, x, out, n_tiles, m, k))
+                  std::size_t k, hipStream_t stream,
+                  std::size_t input_stride) {
+  const std::size_t stride = input_stride != 0 ? input_stride : k;
+  if (!RoutedIqShape(w, x, out, n_tiles, m, k) || stride < k ||
+      stride % 8 != 0)
     return false;
   switch (type) {
     case WeightType::kIQ2_XXS:
       return LaunchRoutedIq<WeightType::kIQ2_XXS, false, kIqDownFullTiles>(
           w, nullptr, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m,
-          k, stream);
+          k, stride, stream);
     case WeightType::kIQ2_XS:
       return LaunchRoutedIq<WeightType::kIQ2_XS, false, kIqDownFullTiles>(
           w, nullptr, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m,
-          k, stream);
+          k, stride, stream);
     case WeightType::kIQ2_S:
       return LaunchRoutedIq<WeightType::kIQ2_S, false, kIqDownTiles>(
           w, nullptr, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m,
-          k, stream);
+          k, stride, stream);
     case WeightType::kIQ3_XXS:
       return LaunchRoutedIq<WeightType::kIQ3_XXS, false, kIqDownTiles>(
           w, nullptr, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m,
-          k, stream);
+          k, stride, stream);
     case WeightType::kIQ3_S:
       return LaunchRoutedIq<WeightType::kIQ3_S, false, kIqDownTiles>(
           w, nullptr, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m,
-          k, stream);
+          k, stride, stream);
     case WeightType::kIQ4_XS:
       return LaunchRoutedIq<WeightType::kIQ4_XS, false, kIqDownTiles>(
           w, nullptr, x, tiles, n_tiles, pad_bounds, rows_in, rows_out, out, m,
-          k, stream);
+          k, stride, stream);
     default:
       return false;
   }

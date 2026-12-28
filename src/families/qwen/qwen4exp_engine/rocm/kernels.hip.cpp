@@ -1141,7 +1141,8 @@ __global__ void HcCombineMoeF32Kernel(
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t hidden,
     float eps, const float* prior_out, const float* prior_w,
     const float* inject_w, float* inject_out, const float* res_src,
-    std::uint32_t n_tokens, hip::SteeringTerm steer = {}) {
+    std::uint32_t n_tokens, hip::SteeringTerm steer = {},
+    std::size_t xn_pad = 0) {
   constexpr std::uint32_t kStreams = 4;
   __shared__ float shared_parts[kHalves][kStreams][kThreads / 32];
   const std::uint32_t tx = threadIdx.x % kThreads;
@@ -1325,7 +1326,8 @@ __global__ void HcCombineMoeF32Kernel(
         n = float4{__fmul_rn(v[s][c].x, gscal.x), __fmul_rn(v[s][c].y, gscal.y),
                    __fmul_rn(v[s][c].z, gscal.z),
                    __fmul_rn(v[s][c].w, gscal.w)};
-        __half* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
+        __half* out =
+            xn + (static_cast<std::size_t>(t) * (hc_dim + xn_pad)) + e;
         const __half2 lo = __floats2half2_rn(n.x, n.y);
         const __half2 hi = __floats2half2_rn(n.z, n.w);
         *reinterpret_cast<__half2*>(out) = lo;
@@ -2126,7 +2128,7 @@ bool HcCombineMoeF32(float* res, const float* expert_out, const float* weights,
                      std::uint32_t streams, float eps, hipStream_t stream,
                      const float* prior_out, const float* prior_w,
                      float* inject_out, const float* inject_w,
-                     const hip::SteeringTerm& steer) {
+                     const hip::SteeringTerm& steer, std::size_t xn_pad) {
   if (streams != 4 || hidden % 128 != 0 || hidden > 3 * 4 * kThreads ||
       (gamma != nullptr && xn_q8 == nullptr) ||
       (inject_w != nullptr && (gamma == nullptr || prior_out == nullptr))) {
@@ -2151,7 +2153,8 @@ bool HcCombineMoeF32(float* res, const float* expert_out, const float* weights,
                        dim3(kThreads * kHalves), 0, stream, res, expert_out,
                        weights, shared_out, gate, gate_stride, used, inject,
                        inject_parts, gamma, xn, xn_q8, hidden, eps, prior_out,
-                       prior_w, inject_w, inject_out, res, n_tokens, steer);
+                       prior_w, inject_w, inject_out, res, n_tokens, steer,
+                       xn_pad);
   };
   const bool steered = steer.v != nullptr;
   if (hidden <= 2 * 4 * kThreads) {
