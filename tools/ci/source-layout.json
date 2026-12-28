@@ -9,20 +9,20 @@
         "src/runtime/lora/adapter.hpp"
       ],
       "aie_arch.h": [
-        "src/families/qwen/npu/kernels/qwen3pre/vendor/aie_arch.h",
-        "src/platform/npu/kernels/bfpgemm/vendor/aie_arch.h"
+        "src/platform/npu/kernels/bfpgemm/vendor/aie_arch.h",
+        "src/families/qwen/npu/kernels/qwen3pre/vendor/aie_arch.h"
       ],
       "aie_kernel_utils.h": [
-        "src/families/qwen/npu/kernels/qwen3pre/vendor/aie_kernel_utils.h",
-        "src/platform/npu/kernels/bfpgemm/vendor/aie_kernel_utils.h"
+        "src/platform/npu/kernels/bfpgemm/vendor/aie_kernel_utils.h",
+        "src/families/qwen/npu/kernels/qwen3pre/vendor/aie_kernel_utils.h"
       ],
       "bandwidth.cpp": [
         "src/runtime/diagnostics/bandwidth.cpp",
         "src/runtime/hip/bandwidth.cpp"
       ],
       "image.hpp": [
-        "src/ext/image.hpp",
-        "src/formats/image/image.hpp"
+        "src/formats/image/image.hpp",
+        "src/ext/image.hpp"
       ],
       "ledger.cpp": [
         "src/runtime/cache/ledger.cpp",
@@ -40,15 +40,9 @@
       "src/models/"
     ],
     "caps": {
-      "src/families/qwen/qwen4exp_engine/engine.cpp": 3257,
-      "src/families/qwen/qwen4exp_engine/rocm/executor_layers.cpp": 3666,
-      "src/families/qwen/qwen4exp_engine/rocm/executor_passes.cpp": 3728,
-      "src/families/qwen/qwen4exp_engine/rocm/kernels.hip.cpp": 3249,
-      "src/families/qwen/qwen4exp_engine/rocm/kernels_attention.hip.cpp": 3175,
       "src/families/qwen/qwen4exp_mmq/mmq.hpp": 4326,
-      "src/families/qwen/qwen4exp_mmq/mmvq.hip.cpp": 3479,
-      "src/models/nemochonk/tests/bench/nemochonk_moe_wip.hip": 3161,
-      "src/serving/text/component_text_cache.cpp": 4535,
+      "src/runtime/constraint/json_constraint.cpp": 3080,
+      "src/serving/text/component_text_cache.cpp": 4541,
       "tests/families/qwen/qwen4exp/text_lora_test.cpp": 3340
     }
   }

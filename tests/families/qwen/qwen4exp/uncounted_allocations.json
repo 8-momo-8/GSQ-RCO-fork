@@ -66,7 +66,9 @@
       "GreedyMtpPredictions": [
         1,
         "made by the first pass that needs it, not by the load"
-      ],
+      ]
+    },
+    "rocm/executor_two_bank.cpp": {
       "EnsureBankBScratch": [
         3,
         "two-bank scratch, made by the first pass that needs it, not by the load"

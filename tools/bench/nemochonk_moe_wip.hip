@@ -10,7 +10,7 @@
 #include <cmath>
 #include <utility>
 
-#include "src/models/nemochonk/tests/bench/nemochonk_moe_wip.hpp"
+#include "tools/bench/nemochonk_moe_wip.hpp"
 
 #pragma clang fp contract(off)
 

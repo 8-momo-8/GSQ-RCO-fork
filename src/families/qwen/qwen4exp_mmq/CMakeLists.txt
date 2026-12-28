@@ -8,6 +8,7 @@ set(QWEN4EXP_MMQ_SOURCES
   head_screen.hip.cpp
   q6k_head_screen.hip.cpp
   mmvq.hip.cpp
+  mmvq_moe.hip.cpp
   moe_wave32.hip.cpp
   quantize.hip.cpp)
 

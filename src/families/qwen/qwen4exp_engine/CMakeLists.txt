@@ -52,7 +52,9 @@ target_link_libraries(gufo_qwen_dflash2 PUBLIC
 set(QWEN4EXP_ENGINE_HIP_SOURCES
   rocm/draft_head.hip.cpp
   rocm/kernels.hip.cpp
+  rocm/kernels_npu.hip.cpp
   rocm/kernels_attention.hip.cpp
+  rocm/kernels_attention_tree.hip.cpp
   rocm/kernels_select.hip.cpp
   rocm/kernels_gdn.hip.cpp
   rocm/kernels_gemm.hip.cpp
@@ -68,6 +70,7 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   dflash2_attach.cpp
   drivers.cpp
   engine.cpp
+  engine_lookup.cpp
   engine_batch.cpp
   engine_draft_vocabulary.cpp
   engine_lora.cpp
@@ -82,6 +85,10 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   rocm/executor_layers.cpp
   rocm/executor_pair.cpp
   rocm/executor_passes.cpp
+  rocm/executor_two_bank.cpp
+  rocm/executor_dflash.cpp
+  rocm/executor_linear_attention.cpp
+  rocm/executor_moe.cpp
   rocm/executor_screen.cpp
   rocm/stages.cpp
   runner.cpp
@@ -100,6 +107,7 @@ set_source_files_properties(rocm/draft_head.hip.cpp
 # Test builds trap when a kernel leaves its LDS arrays.
 if (BUILD_TESTING)
   set_source_files_properties(rocm/kernels_attention.hip.cpp
+    rocm/kernels_attention_tree.hip.cpp
     TARGET_DIRECTORY gufo_qwen_qwen4exp_engine
     PROPERTIES COMPILE_DEFINITIONS GUFO_CHECK_KERNEL_BOUNDS)
 endif()
