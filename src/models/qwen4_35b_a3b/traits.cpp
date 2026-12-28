@@ -160,7 +160,8 @@ public:
             .shared_down = true,
             .routed_down = true,
             .alpha_beta = true,
-            .output = true};
+            .output = true,
+            .mixed_decode = true};
   }
 };
 
