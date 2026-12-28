@@ -7,15 +7,22 @@ steps):
 
 | Config | Probe | Top-1 vs exact | KL mean | NLL delta |
 | --- | --- | ---: | ---: | ---: |
-| Quality preset (`EXPERTS=8 DENSE=0 LOWBIT=1`) | 344-token prompt | 98.42% | 0.00224 | +0.00185 |
-| Quality preset + `LOWBIT=0` | 344-token prompt | 100.00% | 0.00000 | 0 |
-| Quality preset + int8 KV | 344-token prompt | 95.58% | 0.01181 | +0.00043 |
-| Quality preset (`EXPERTS=8 DENSE=0 LOWBIT=1`) | 4,117-token prompt | 97.16% | 0.00178 | — |
-| Quality preset + `LOWBIT=0` | 4,117-token prompt | 100.00% | 0.00000 | — |
+| Quality preset without KV flags (`EXPERTS=8 DENSE=0 LOWBIT=1`) | 344-token prompt | 98.42% | 0.00224 | +0.00185 |
+| Quality preset without KV flags + `LOWBIT=0` | 344-token prompt | 100.00% | 0.00000 | 0 |
+| Fast default: quality preset + int8 KV + StrideKV 4 (recent 128 blocks) | 344-token prompt | 95.58% | 0.01181 | +0.00043 |
+| Quality preset without KV flags (`EXPERTS=8 DENSE=0 LOWBIT=1`) | 4,117-token prompt | 97.16% | 0.00178 | — |
+| Quality preset without KV flags + `LOWBIT=0` | 4,117-token prompt | 100.00% | 0.00000 | — |
 | Quality preset + int8 KV | 4,117-token prompt | 95.27% | 0.01405 | — |
 | Quality preset + StrideKV 4 | 4,117-token prompt | 95.27% | 0.01170 | — |
 | Quality preset + int8 KV + StrideKV 4 (recent 128 default) | 4,117-token prompt | 95.90% | 0.01615 | — |
 | Quality preset + int8 KV + StrideKV 4 (`RECENT=32`) | 4,117-token prompt | 93.69% | 0.01536 | — |
+
+The fast-mode defaults are now the quality preset with int8 KV and StrideKV 4
+(recent 128 blocks). Exact mode keeps FP16 KV and stride 1;
+`GUFO_FAST_KV_INT8=0`, `GUFO_FAST_KV_STRIDE=1` restore the uncompressed fast
+path. On the 12,351-token NPU probe the default recent-128 setting measured
+94.32% top-1 / KL 0.02083 vs exact GPU, versus 95.58% / 0.01783 with
+`GUFO_FAST_KV_RECENT=32`; recent-window tuning is workload-dependent.
 
 NPU two-bank prefill quality was measured with a 12,351-token prompt (first
 8,192 tokens through NPU two-bank, the rest GPU) and 317 decode steps:
@@ -27,6 +34,8 @@ NPU two-bank prefill quality was measured with a 12,351-token prompt (first
 | Quality preset GPU vs exact GPU | 99.37% | 0.00157 | 0.00097 | 0.0045 |
 | Quality preset NPU vs exact GPU | 96.53% | 0.01366 | 0.00767 | 0.0397 |
 | Quality preset NPU vs exact NPU | 97.79% | 0.00169 | 0.00104 | 0.0048 |
+| Fast default (int8 + StrideKV 4, recent 128) NPU vs quality NPU | 92.43% | 0.01992 | 0.01006 | 0.0737 |
+| Fast default (int8 + StrideKV 4, recent 128) NPU vs exact GPU | 94.32% | 0.02083 | 0.01151 | 0.0791 |
 | Quality + int8 + StrideKV 4 NPU vs quality NPU (`RECENT=32`) | 95.27% | 0.01601 | 0.00866 | 0.0541 |
 | Quality + int8 + StrideKV 4 NPU vs exact GPU (`RECENT=32`) | 95.58% | 0.01783 | 0.00924 | 0.0567 |
 

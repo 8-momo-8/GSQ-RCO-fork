@@ -464,15 +464,16 @@ int main(int argc, char** argv) {
       if (value == nullptr || *value == '\0')
         return fallback;
       const long parsed = std::strtol(value, nullptr, 10);
-      return parsed > 0 && parsed <= 1048576
+      return parsed >= 0 && parsed <= 1048576
                  ? static_cast<std::uint32_t>(parsed)
                  : fallback;
     };
     options.sparse_top_k = env_u32("GUFO_FAST_SPARSE_TOPK", 0);
+    // Same fast-mode defaults as Model::SetUpExecutor: int8 KV and StrideKV 4.
     options.kv_stride =
-        std::max<std::uint32_t>(1, env_u32("GUFO_FAST_KV_STRIDE", 1));
+        std::max<std::uint32_t>(1, env_u32("GUFO_FAST_KV_STRIDE", 4));
     const char* kv8 = std::getenv("GUFO_FAST_KV_INT8");
-    options.kv_int8 = kv8 != nullptr && kv8[0] != '0' && kv8[0] != '\0';
+    options.kv_int8 = kv8 == nullptr || kv8[0] != '0';
     options.kv_recent = env_u32("GUFO_FAST_KV_RECENT", 0);
   }
   auto executor =

@@ -80,7 +80,8 @@ struct ModelOptions {
   std::string dflash_model_path;
   /// `--speculative auto`: both drafters attached, per-request selection.
   bool speculative_auto{false};
-  /// Fast mode: Q4_K dense/head/experts and a reduced routed-expert count.
+  /// Fast mode: Q4_K dense/head/experts, reduced routed-expert count, int8
+  /// KV rows and StrideKV 4.
   /// Changes model logits; off by default.
   bool fast_mode{false};
   /// Maximum proposals per cycle; acceptance history selects the length.

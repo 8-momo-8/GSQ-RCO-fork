@@ -405,15 +405,19 @@ Model::ExecutorSetup Model::SetUpExecutor() const {
       if (value == nullptr || *value == '\0')
         return fallback;
       const long parsed = std::strtol(value, nullptr, 10);
-      return parsed > 0 && parsed <= 1048576
+      return parsed >= 0 && parsed <= 1048576
                  ? static_cast<std::uint32_t>(parsed)
                  : fallback;
     };
     exec.sparse_top_k = env_u32("GUFO_FAST_SPARSE_TOPK", 0);
+    // Fast mode defaults to the compressed KV path: int8 KV rows and
+    // StrideKV 4 (recent window defaults to the full allowed 128 blocks).
+    // GUFO_FAST_KV_INT8=0 and GUFO_FAST_KV_STRIDE=1 restore the fp16,
+    // every-pass behavior.
     exec.kv_stride = std::max<std::uint32_t>(
-        1, env_u32("GUFO_FAST_KV_STRIDE", exec.kv_stride));
+        1, env_u32("GUFO_FAST_KV_STRIDE", 4));
     const char* kv8 = std::getenv("GUFO_FAST_KV_INT8");
-    exec.kv_int8 = kv8 != nullptr && kv8[0] != '0' && kv8[0] != '\0';
+    exec.kv_int8 = kv8 == nullptr || kv8[0] != '0';
     exec.kv_recent = env_u32("GUFO_FAST_KV_RECENT", 0);
   }
   return setup;
