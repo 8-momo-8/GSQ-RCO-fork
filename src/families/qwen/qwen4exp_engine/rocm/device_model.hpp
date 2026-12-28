@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <gufo/ext/families/qwen/draft_vocab/draft_vocab.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <memory>
@@ -193,13 +194,16 @@ public:
   DeviceModel(const DeviceModel&) = delete;
   DeviceModel& operator=(const DeviceModel&) = delete;
 
+  /// Receives, before the upload allocates anything, a model without storage
+  /// that has the sizes of the one about to load (Executor::Count).
+  using MeasuredFn = std::function<void(DeviceModel& planned)>;
   /// Streams tensors from the same open files used to bind their metadata.
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
       std::string* error_msg = nullptr,
       const distributed::TpPartition* partition = nullptr,
-      bool fast_mode = false);
+      bool fast_mode = false, const MeasuredFn& measured = {});
   /// Streams tensors from `source`'s regions; tensors with format_state go
   /// through WeightSource::Upload.
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
@@ -207,7 +211,7 @@ public:
       ext::qwen::qwen4exp::WeightSource& source,
       std::string* error_msg = nullptr,
       const distributed::TpPartition* partition = nullptr,
-      bool fast_mode = false);
+      bool fast_mode = false, const MeasuredFn& measured = {});
 
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
@@ -351,6 +355,13 @@ public:
     return has_mtp_ ? mtp_.heads : trunk_heads_;
   }
   [[nodiscard]] std::size_t resident_bytes() const noexcept { return bytes_; }
+  /// The GPU memory they take, with the runtime's rounding.
+  [[nodiscard]] std::size_t held_bytes() const noexcept { return held_bytes_; }
+  /// What a planned model's weights take in managed memory; 0 when they go to
+  /// the device heap. The upload uses the same decision.
+  [[nodiscard]] std::size_t planned_managed_bytes() const noexcept {
+    return planned_managed_bytes_;
+  }
   /// Widest K among the BF16/F16 matrices (activation staging for hipBLAS).
   [[nodiscard]] std::size_t max_half_cols() const noexcept {
     return max_half_cols_;
@@ -369,7 +380,8 @@ private:
       const ModelWeights& weights, const MtpWeights* mtp,
       std::vector<core::GgufMappedRegion> shards, std::uint32_t trunk_shards,
       ext::qwen::qwen4exp::WeightSource* source, std::string* error_msg,
-      const distributed::TpPartition* partition, bool fast_mode = false);
+      const distributed::TpPartition* partition, bool fast_mode = false,
+      const MeasuredFn& on_measured = {});
 
   Config config_;
   DeviceTensor token_embd_;
@@ -405,7 +417,20 @@ private:
   /// are not loaded); index 8 is the full 4096-row group, program 0.
   mutable int npu_m_program_[9]{-1, -1, -1, -1, -1, -1, -1, -1, 0};
   mutable bool npu_m_runtime_{false};
+  /// Allocates storage the model keeps and counts its bytes; a planned model
+  /// only counts them.
+  [[nodiscard]] bool Keep(void** pointer, std::size_t bytes);
+  [[nodiscard]] bool FillDraftExtension(
+      const std::vector<std::int32_t>& ids_host, void* rows, void* ids,
+      std::string* error_msg) const;
+  /// The shapes of the output head a planned model would have.
+  void PlanHead(const ModelWeights& w, bool mtp);
+  /// The model MeasuredFn receives: sizes and shapes, never storage.
+  bool planned_{false};
+  bool planned_tied_head_{false};
+  std::size_t planned_managed_bytes_{0};
   std::size_t bytes_{0};
+  std::size_t held_bytes_{0};
   std::size_t max_half_cols_{1};
   std::size_t max_q8_cols_{32};
 };
