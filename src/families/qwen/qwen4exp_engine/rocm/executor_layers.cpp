@@ -1544,6 +1544,108 @@ void Executor::AddMixerInputs(const DeviceLayer& l, const float* x,
   }
 }
 
+bool Executor::RecurrenceInParts(const DeviceLayer& l, Session::LinearState& s,
+                                 float* out, std::uint32_t n_tokens,
+                                 std::uint32_t part, __half* gated_half,
+                                 std::uint32_t half_stride,
+                                 const GdnCheckpoint& checkpoint,
+                                 std::string* error_msg) const {
+  const Config& c = config();
+  const MixerHeads& heads = l.heads;
+  const std::size_t channels = heads.SsmConvChannels();
+  const std::size_t rows = l.ssm_in.rows;
+  const std::size_t value_dim = heads.SsmValueDim();
+  const std::size_t x_stride = HalfStride(l.ssm_in.cols) != 0
+                                   ? HalfStride(l.ssm_in.cols)
+                                   : l.ssm_in.cols;
+  const std::size_t gated_stride = half_stride != 0 ? half_stride : value_dim;
+  // On every exit the main stream follows the side stream, which writes this
+  // pass's buffers and the state.
+  struct Join {
+    const Executor& e;
+    bool pending = false;
+    ~Join() {
+      if (pending)
+        (void)hipStreamSynchronize(e.side_stream_);
+    }
+  } join{*this};
+  const auto fork = [&] {
+    return Check(hipEventRecord(side_start_, stream_), "side stream fork",
+                 error_msg) &&
+           Check(hipStreamWaitEvent(side_stream_, side_start_, 0),
+                 "side stream fork", error_msg);
+  };
+  const auto wait_for_part = [&] {
+    return Check(hipStreamWaitEvent(stream_, side_done_, 0), "side stream join",
+                 error_msg);
+  };
+  const auto project_output = [&](std::uint32_t first, std::uint32_t tokens) {
+    if (out == nullptr ||
+        DenseF16Gemm(WeightsOf(l.ssm_out), DenseRowsOf(l.ssm_out),
+                     gated_half + first * gated_stride,
+                     out + std::size_t{first} * l.ssm_out.rows, tokens,
+                     l.ssm_out.rows, l.ssm_out.cols, stream_, half_stride))
+      return true;
+    AssignError(error_msg, "SSM output F16 GEMM failed");
+    return false;
+  };
+  const std::uint32_t parts = n_tokens / part;
+  for (std::uint32_t i = 0; i < parts; ++i) {
+    const std::uint32_t first = i * part;
+    const std::uint32_t tokens = i + 1 == parts ? n_tokens - first : part;
+    // The checkpoints that end inside this part, counted from its start.
+    PassCheckpoints raw_rows;
+    GdnCheckpoint captures;
+    for (std::uint32_t j = 0; j < checkpoint.count; ++j) {
+      const std::uint32_t end = checkpoint.tokens[j];
+      if (end <= first || end > first + tokens)
+        continue;
+      captures.state[captures.count] = checkpoint.state[j];
+      captures.history[captures.count] = checkpoint.history[j];
+      captures.tokens[captures.count++] = end - first;
+      raw_rows.tokens[raw_rows.count++] = end - first;
+    }
+    float* const qkvz = s_.qkvz + first * rows;
+    float* const convolved = s_.conv_scratch + first * channels;
+    // A later part's convolution continues from the raw rows before it.
+    const float* const history = i == 0 ? s.conv_state : qkvz - 3 * rows;
+    if (!DenseF16SsmGemm(
+            WeightsOf(l.ssm_in), DenseRowsOf(l.ssm_in),
+            static_cast<const __half*>(s_.x_half) + first * x_stride,
+            l.ssm_conv1d.f32(), history, qkvz, convolved, tokens, l.ssm_in.rows,
+            l.ssm_in.cols, channels, c.ssm_conv_kernel, stream_, raw_rows,
+            nullptr, nullptr, x_stride, 0, i == 0 ? 0 : l.ssm_in.rows)) {
+      AssignError(error_msg, "SSM input F16 GEMM failed");
+      return false;
+    }
+    if (!fork() || (i != 0 && !wait_for_part()))
+      return false;
+    join.pending = true;
+    if (!GatedDeltaNet(
+            qkvz, l.ssm_in.rows, qkvz + channels, l.ssm_in.rows,
+            s_.alpha_beta + std::size_t{first} * 2 * heads.ssm_v,
+            l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(),
+            s.conv_state, convolved, nullptr, nullptr, nullptr, s.state,
+            s_.gdn_out + first * value_dim, nullptr, {}, {}, tokens,
+            heads.ssm_k, heads.ssm_v, heads.ssm_dim, c.ssm_conv_kernel, true,
+            true, c.rms_eps, side_stream_,
+            gated_half != nullptr ? gated_half + first * gated_stride : nullptr,
+            captures, half_stride, nullptr, nullptr, nullptr, {},
+            i == 0 ? PendingFor(s) : GdnPending{})) {
+      AssignError(error_msg, "DeltaNet launch failed");
+      return false;
+    }
+    if (!Check(hipEventRecord(side_done_, side_stream_), "side stream join",
+               error_msg) ||
+        (i != 0 && !project_output(first - part, part)))
+      return false;
+  }
+  if (!wait_for_part())
+    return false;
+  join.pending = false;
+  return project_output((parts - 1) * part, n_tokens - (parts - 1) * part);
+}
+
 bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                                       Session::LinearState& s, const float* x,
                                       float* out, std::uint32_t n_tokens,
@@ -1592,6 +1694,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   const std::uint32_t z_stream_col0 = prepared_z_stream_col0_;
   prepared_z_streams_ = nullptr;
   bool whole_done = false;
+  bool in_parts = false;
   hipEvent_t z_ready = nullptr;
   // Until GatedDeltaNet queues its wait for the Z rows, every exit orders
   // the main stream after them: the side stream still writes s_.qkvz.
@@ -1610,6 +1713,10 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
         n_tokens <= options_.max_batch && DenseF16Route(l.ssm_in, n_tokens) &&
         !HasMixerInputLora(l)) {
       PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
+      // Long passes run in two parts below (RecurrenceInParts), after the
+      // alpha/beta GEMM.
+      in_parts = n_tokens >= kRecurrencePartsMinTokens &&
+                 c.MatchGeometry().has_value();
       PassCheckpoints pass_cp;
       pass_cp.count = checkpoint.count;
       for (std::uint32_t i = 0; i < checkpoint.count; ++i)
@@ -1758,6 +1865,13 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
           npu->MarkFailed();
         }
       }
+      if (whole_done || convolved)
+        in_parts = false;
+      if (!whole_done && !convolved && in_parts) {
+        // The placeholder skips the one-shot projection below; the two parts
+        // run their own input projection and convolution.
+        convolved = true;
+      }
       if (!whole_done && !convolved) {
         // The Z rows feed only the output norm: the side stream computes them
         // beside the convolution boundary, the alpha/beta GEMM and the
@@ -1896,19 +2010,30 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                         c.ssm_head_dim == 128 &&
                         l.ssm_out.type == GgmlType::kQ8_0 &&
                         l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim);
-  if (!GatedDeltaNet(
-          qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
-          l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
-          s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
-          tiled && !half_output && !lora ? s_.x_q8t : nullptr,
-          speculative ? s.state_snapshots : RollbackRows{},
-          speculative ? s.conv_snapshots : RollbackRows{}, n_tokens,
-          heads.ssm_k, heads.ssm_v, heads.ssm_dim, c.ssm_conv_kernel,
-          MatrixRows(n_tokens) && !speculative, convolved, c.rms_eps, stream_,
-          out_half, checkpoint, half_stride, out_q8_1 ? s_.gdn_q8_1 : nullptr,
-          z_ready, n_tokens <= kVecBatch ? gdn_fused_state_ : nullptr,
-          alpha_beta, PendingFor(s), tail, z_streams, z_stream_stride,
-          z_stream_tokens, z_stream_col0)) {
+  if (in_parts) {
+    // Two parts of whole 128-token tiles, the second with the rest.
+    const bool output_too = project_output && half_output && !lora;
+    if (!RecurrenceInParts(l, s, output_too ? out : nullptr, n_tokens,
+                           n_tokens / 256 * 128, out_half, half_stride,
+                           checkpoint, error_msg))
+      return false;
+    if (output_too)
+      return true;
+  } else if (!GatedDeltaNet(
+                 qkv, qkv_stride, z, z_stride, s_.alpha_beta,
+                 l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
+                 l.ssm_norm.f32(), s.conv_state, s_.conv_scratch, s_.qn,
+                 s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
+                 tiled && !half_output && !lora ? s_.x_q8t : nullptr,
+                 speculative ? s.state_snapshots : RollbackRows{},
+                 speculative ? s.conv_snapshots : RollbackRows{}, n_tokens,
+                 heads.ssm_k, heads.ssm_v, heads.ssm_dim, c.ssm_conv_kernel,
+                 MatrixRows(n_tokens) && !speculative, convolved, c.rms_eps,
+                 stream_, out_half, checkpoint, half_stride,
+                 out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready,
+                 n_tokens <= kVecBatch ? gdn_fused_state_ : nullptr, alpha_beta,
+                 PendingFor(s), tail, z_streams, z_stream_stride,
+                 z_stream_tokens, z_stream_col0)) {
     AssignError(error_msg, "DeltaNet launch failed");
     return false;
   }
