@@ -217,7 +217,7 @@ void CheckSsmProjection(const void* w, const __half* x, float* projected,
           !q::DenseF16SsmGemm(w, x + std::size_t(half) * k, conv_w,
                               rest - 3 * std::size_t(m), rest, rest_conv,
                               batch - half, m, k, channels, 4, nullptr, {},
-                              nullptr, nullptr, 0, m))
+                              nullptr, nullptr, 0, 0, m))
         throw std::runtime_error("SSM projection rejected a part");
     } else if (!q::DenseF16SsmGemm(w, x, conv_w, conv_state, fused, scratch,
                                    batch, m, k, channels, 4,

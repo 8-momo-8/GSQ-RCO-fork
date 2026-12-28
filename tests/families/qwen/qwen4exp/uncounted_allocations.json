@@ -20,6 +20,10 @@
       "FillDraftExtension": [
         1,
         "freed before the function returns"
+      ],
+      "StackMixedParts": [
+        1,
+        "made by the first NPU prefill, not by the load"
       ]
     },
     "rocm/executor.cpp": {
@@ -62,6 +66,14 @@
       "GreedyMtpPredictions": [
         1,
         "made by the first pass that needs it, not by the load"
+      ],
+      "EnsureBankBScratch": [
+        3,
+        "two-bank scratch, made by the first pass that needs it, not by the load"
+      ],
+      "MakeNpuWholeStreamTable": [
+        2,
+        "a fixed table of the first pass that needs it, not by the load"
       ]
     },
     "rocm/executor_screen.cpp": {
@@ -86,6 +98,32 @@
       "ForwardBatchImpl": [
         2,
         "made by the first pass that needs it, not by the load"
+      ],
+      "BatchVerificationSelections": [
+        1,
+        "made by the first pass that needs it, not by the load"
+      ]
+    },
+    "rocm/kernels_gemm.hip.cpp": {
+      "HcMixF16Gemm": [
+        1,
+        "kernel scratch, made on demand by the first pass, not by the load"
+      ]
+    },
+    "rocm/kernels_moe.hip.cpp": {
+      "CollectExpertReapStats": [
+        1,
+        "freed before the function returns"
+      ]
+    },
+    "rocm/npu_gemm.cpp": {
+      "NewBuffer": [
+        1,
+        "NPU staging buffers, made on demand by the first prefill, not by the load"
+      ],
+      "NewWeightBuffer": [
+        1,
+        "NPU staging buffers, made on demand by the first prefill, not by the load"
       ]
     },
     "continuation_adapter.cpp": {
@@ -95,7 +133,7 @@
       ]
     },
     "dflash2.cpp": {
-      "AttnWs": [
+      "OpenDflashPack": [
         1,
         "Impl::Alloc, the counted path itself"
       ],
