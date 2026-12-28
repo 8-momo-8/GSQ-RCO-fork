@@ -177,7 +177,7 @@
       "providers": [
         "qwen4-35b-a3b-q4"
       ],
-      "help": "Fast mode: Q4_K dense/head and expert gate/up, fewer routed experts (default 4; GUFO_FAST_EXPERTS overrides), faster with measurable quality loss"
+      "help": "Fast mode quality preset: 8 routed experts, exact dense weights, Q4_K expert gate/up and tuned MTP gates; GUFO_FAST_EXPERTS, GUFO_FAST_DENSE, GUFO_FAST_LOWBIT and GUFO_FAST_KV_* tune speed/quality/KV"
     }
   ],
   "targets": {

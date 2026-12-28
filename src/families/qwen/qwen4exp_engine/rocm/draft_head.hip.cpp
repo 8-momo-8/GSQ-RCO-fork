@@ -134,6 +134,62 @@ __device__ __forceinline__ int NearestInt(float value) {
   return static_cast<int>(__builtin_rintf(value));  // ggml: ties to even
 }
 
+/// make_qx_quants(16, 32, x, L, 1, NULL): ggml's Q6_K per-16-value scale
+/// search and codes. Codes are stored as 0..63 (offset by 32).
+__device__ float MakeQxQuants16(const float (&x)[16], std::int8_t (&L)[16]) {
+  constexpr float kGroupMaxEps = 1e-15F;
+  float max = 0.0F;
+  float amax = 0.0F;
+  for (int i = 0; i < 16; ++i) {
+    const float ax = fabsf(x[i]);
+    if (ax > amax) {
+      amax = ax;
+      max = x[i];
+    }
+  }
+  if (amax < kGroupMaxEps) {
+    for (int i = 0; i < 16; ++i)
+      L[i] = 0;
+    return 0.0F;
+  }
+  float iscale = -32.0F / max;
+  float sumlx = 0.0F;
+  float suml2 = 0.0F;
+  for (int i = 0; i < 16; ++i) {
+    int l = NearestInt(iscale * x[i]);
+    l = std::max(-32, std::min(31, l));
+    L[i] = static_cast<std::int8_t>(l + 32);
+    const float w = x[i] * x[i];
+    sumlx += w * x[i] * l;
+    suml2 += w * l * l;
+  }
+  float scale = suml2 ? sumlx / suml2 : 0.0F;
+  float best = scale * sumlx;
+  for (int is = -9; is <= 9; ++is) {
+    if (is == 0)
+      continue;
+    iscale = -(32.0F + 0.1F * static_cast<float>(is)) / max;
+    sumlx = 0.0F;
+    suml2 = 0.0F;
+    for (int i = 0; i < 16; ++i) {
+      int l = NearestInt(iscale * x[i]);
+      l = std::max(-32, std::min(31, l));
+      const float w = x[i] * x[i];
+      sumlx += w * x[i] * l;
+      suml2 += w * l * l;
+    }
+    if (suml2 > 0 && sumlx * sumlx > best * suml2) {
+      for (int i = 0; i < 16; ++i) {
+        int l = NearestInt(iscale * x[i]);
+        L[i] = static_cast<std::int8_t>(std::max(-32, std::min(31, l)) + 32);
+      }
+      scale = sumlx / suml2;
+      best = scale * sumlx;
+    }
+  }
+  return scale;
+}
+
 __device__ __forceinline__ int Q4Code(float iscale, float x, float min) {
   return std::max(0, std::min(15, NearestInt(iscale * (x - min))));
 }
@@ -446,6 +502,99 @@ void QuantizeQ6_KToQ4K(const void* q6k, void* q4k, std::size_t rows,
       dim3(static_cast<unsigned>((superblocks + kPerBlock - 1) / kPerBlock)),
       dim3(kThreads), 0, stream, FromQ6_K{static_cast<const Q6KBlock*>(q6k)},
       static_cast<Q4KBlock*>(q4k), superblocks);
+}
+
+/// ggml's quantize_row_q6_K_ref over the values a Q8_0 row gives. One warp
+/// owns one 256-value superblock; lanes 0-15 hold the 16-value groups.
+__global__ void QuantizeQ8_0ToQ6KKernel(const Q8_0Block* __restrict__ q8,
+                                        Q6KBlock* __restrict__ q6k,
+                                        std::size_t superblocks) {
+  constexpr unsigned kWarps = kThreads / 32;
+  __shared__ std::int8_t codes_s[kWarps][256];
+  __shared__ float scales_s[kWarps][16];
+  const unsigned warp = threadIdx.x >> 5;
+  const unsigned lane = threadIdx.x & 31;
+  const std::size_t superblock =
+      static_cast<std::size_t>(blockIdx.x) * kWarps + warp;
+  const bool active = superblock < superblocks;
+  float x[16] = {};
+  if (active && lane < 16) {
+    const Q8_0Block& b = q8[superblock * 8 + lane / 2];
+    const float d = __half2float(b.d);
+    const int base = static_cast<int>(lane & 1) * 16;
+    for (int i = 0; i < 16; ++i)
+      x[i] = static_cast<float>(b.qs[base + i]) * d;
+    std::int8_t L[16];
+    scales_s[warp][lane] = MakeQxQuants16(x, L);
+    for (int i = 0; i < 16; ++i)
+      codes_s[warp][lane * 16 + i] = L[i];
+  }
+  __syncthreads();
+  if (active && lane == 0) {
+    float max_abs_scale = 0.0F;
+    float max_scale = 0.0F;
+    for (int ib = 0; ib < 16; ++ib) {
+      const float s = scales_s[warp][ib];
+      const float abs_scale = fabsf(s);
+      if (abs_scale > max_abs_scale) {
+        max_abs_scale = abs_scale;
+        max_scale = s;
+      }
+    }
+    Q6KBlock& out = q6k[superblock];
+    if (max_abs_scale < 1e-15F) {
+      out = {};
+    } else {
+      const float iscale = -128.0F / max_scale;
+      out.d = __float2half_rn(1.0F / iscale);
+      for (int ib = 0; ib < 16; ++ib)
+        out.scales[ib] = static_cast<std::int8_t>(
+            std::min(127, NearestInt(iscale * scales_s[warp][ib])));
+    }
+  }
+  __syncthreads();
+  if (active && lane < 16) {
+    Q6KBlock& out = q6k[superblock];
+    const float block_scale = __half2float(out.d);
+    if (block_scale != 0.0F) {
+      const float d = block_scale * static_cast<float>(out.scales[lane]);
+      if (d != 0.0F) {
+        for (int i = 0; i < 16; ++i) {
+          const int l = std::max(-32, std::min(31, NearestInt(x[i] / d)));
+          codes_s[warp][lane * 16 + i] = static_cast<std::int8_t>(l + 32);
+        }
+      }
+    }
+  }
+  __syncthreads();
+  if (!active)
+    return;
+  Q6KBlock& out = q6k[superblock];
+  for (int half = 0; half < 2; ++half) {
+    const int j = half * 128;
+    const std::int8_t q1 = codes_s[warp][j + lane];
+    const std::int8_t q2 = codes_s[warp][j + lane + 32];
+    const std::int8_t q3 = codes_s[warp][j + lane + 64];
+    const std::int8_t q4 = codes_s[warp][j + lane + 96];
+    out.ql[half * 64 + lane] =
+        static_cast<std::uint8_t>((q1 & 0xF) | ((q3 & 0xF) << 4));
+    out.ql[half * 64 + 32 + lane] =
+        static_cast<std::uint8_t>((q2 & 0xF) | ((q4 & 0xF) << 4));
+    out.qh[half * 32 + lane] = static_cast<std::uint8_t>(
+        ((q1 >> 4) & 3) | (((q2 >> 4) & 3) << 2) |
+        (((q3 >> 4) & 3) << 4) | (((q4 >> 4) & 3) << 6));
+  }
+}
+
+void QuantizeQ8_0ToQ6K(const void* q8, void* q6k, std::size_t rows,
+                       std::uint32_t cols, hipStream_t stream) {
+  const std::size_t superblocks = rows * (cols / 256);
+  constexpr std::size_t kWarps = kThreads / 32;
+  hipLaunchKernelGGL(
+      QuantizeQ8_0ToQ6KKernel,
+      dim3(static_cast<unsigned>((superblocks + kWarps - 1) / kWarps)),
+      dim3(kThreads), 0, stream, static_cast<const Q8_0Block*>(q8),
+      static_cast<Q6KBlock*>(q6k), superblocks);
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

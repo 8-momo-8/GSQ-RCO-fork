@@ -518,6 +518,7 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
   chain_rows_ = 0;
   gdn_conv_pending_ = 0;
   chain_spec_ = false;
+  InvalidateStride();
   if (depth >= rollback_depth_)
     return;
   // Keep graphs whose rows still exist. Deeper verifier graphs capture
@@ -558,6 +559,7 @@ void Session::Reset(bool reuse_scratch) {
   chain_rows_ = 0;
   gdn_conv_pending_ = 0;
   chain_spec_ = false;
+  InvalidateStride();
   if (!reuse_scratch)
     TrimRollback(0);
   snapshot_lineage_.reset();
@@ -1573,6 +1575,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       at.v_cache = state.data<__half>(ids.v);
       at.index_k = state.data<float>(ids.index_k);
       at.block_k = state.data<__half>(ids.block_k);
+      if (ids.stride_mask != 0)
+        at.stride_mask = state.data<std::uint32_t>(ids.stride_mask);
       s->kv_regions_.push_back(state.region(ids.k));
       s->kv_regions_.push_back(state.region(ids.v));
       s->pooled_regions_.push_back(state.region(ids.block_k));
@@ -1591,6 +1595,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
     s->mtp_.v_cache = state.data<__half>(ids.v);
     s->mtp_.index_k = state.data<float>(ids.index_k);
     s->mtp_.block_k = state.data<__half>(ids.block_k);
+    if (ids.stride_mask != 0)
+      s->mtp_.stride_mask = state.data<std::uint32_t>(ids.stride_mask);
     s->mtp_.h = state.data<float>(layout.mtp_h);
     s->mtp_kv_regions_.push_back(state.region(ids.k));
     s->mtp_kv_regions_.push_back(state.region(ids.v));
@@ -2070,7 +2076,8 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const MixerHeads& heads = model_->trunk_heads();
   SessionStateLayout layout(kKvTileRows);
   auto& state = layout.state;
-  const std::size_t kv_row = heads.AttentionKvDim() * sizeof(__half);
+  const std::size_t kv_row = KvCacheRowBytes(heads.attn_kv, heads.attn_dim,
+                                             options_.kv_int8);
   const std::size_t index_bytes =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
       c.indexer_head_dim * sizeof(float);
@@ -2081,12 +2088,18 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   const gufo::mem::RegionShape pooled{
       .row_bytes = c.indexer_head_dim * sizeof(__half),
       .rows = std::size_t{max_context} / c.compress_ratio + 1};
+  const bool stride =
+      options_.fast_mode && options_.kv_stride > 1 && c.compress_ratio > 0;
+  const std::size_t stride_bytes =
+      std::size_t{c.SparseMaskWords(context_capacity_)} * sizeof(std::uint32_t);
   const auto attention = [&](std::size_t row_bytes) {
     SessionStateLayout::Layer ids;
     ids.k = state.Context({.row_bytes = row_bytes, .rows = max_context});
     ids.v = state.Context({.row_bytes = row_bytes, .rows = max_context});
     ids.index_k = state.Fixed(index_bytes);
     ids.block_k = state.Whole(pooled);
+    if (stride)
+      ids.stride_mask = state.Fixed(stride_bytes);
     return ids;
   };
   layout.layers.resize(c.num_layers);
@@ -2125,8 +2138,10 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
     layout.mtp_target_hidden = state.Fixed(
         std::size_t{std::max(options_.max_speculative, max_copy_rows())} *
         c.HcDim() * sizeof(float));
-    layout.mtp =
-        attention(model_->draft_heads().AttentionKvDim() * sizeof(__half));
+    const MixerHeads& draft_heads = model_->draft_heads();
+    layout.mtp = attention(KvCacheRowBytes(draft_heads.attn_kv,
+                                           draft_heads.attn_dim,
+                                           options_.kv_int8));
     layout.mtp_h = state.Fixed(std::size_t{c.HcDim()} * sizeof(float));
     if (!model_->draft_output().empty()) {
       layout.mtp_draft_rows = state.Fixed(
@@ -2289,6 +2304,7 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
     to = MakeYarnRope(scaling, c.rotary_dim, c.rope_theta);
   }
   const YarnRope from = s.yarn_rope_;
+  s.InvalidateStride();
   // Re-rotation rewrites rows that readers may still hold: retained snapshots
   // and the rows the cache borrowed or is copying out.
   s.PreserveSnapshots(0, 0);
@@ -2300,20 +2316,33 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   // A prefill checkpoint over these rows is consumed before the next
   // forward, which this precedes.
   for (auto& a : s.attention_) {
-    if (a.k_cache != nullptr && s.position_ != 0)
-      RerotateKeys(a.k_cache, a.k_cache, 0, s.position_,
-                   model_->trunk_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
-                   c.rope_theta, a.rope, from, to, stream_);
+    if (a.k_cache != nullptr && s.position_ != 0) {
+      if (options_.kv_int8)
+        RerotateKeysInt8(a.k_cache, a.k_cache, 0, s.position_,
+                         model_->trunk_heads().attn_kv, c.head_dim,
+                         c.rotary_dim, 1, c.rope_theta, a.rope, from, to,
+                         stream_);
+      else
+        RerotateKeys(a.k_cache, a.k_cache, 0, s.position_,
+                     model_->trunk_heads().attn_kv, c.head_dim, c.rotary_dim,
+                     1, c.rope_theta, a.rope, from, to, stream_);
+    }
     if (a.block_k != nullptr && s.blocks_ != 0 && c.compress_ratio != 0)
       RerotateKeys(a.block_k, a.block_k, 0, s.blocks_, 1, c.indexer_head_dim,
                    c.rotary_dim, c.compress_ratio, c.rope_theta, a.rope, from,
                    to, stream_);
   }
   const auto* mtp_rope = s.vision_input_.rope();
-  if (s.mtp_.k_cache != nullptr && s.mtp_.position != 0)
-    RerotateKeys(s.mtp_.k_cache, s.mtp_.k_cache, 0, s.mtp_.position,
-                 model_->draft_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
-                 c.rope_theta, mtp_rope, from, to, stream_);
+  if (s.mtp_.k_cache != nullptr && s.mtp_.position != 0) {
+    if (options_.kv_int8)
+      RerotateKeysInt8(s.mtp_.k_cache, s.mtp_.k_cache, 0, s.mtp_.position,
+                       model_->draft_heads().attn_kv, c.head_dim, c.rotary_dim,
+                       1, c.rope_theta, mtp_rope, from, to, stream_);
+    else
+      RerotateKeys(s.mtp_.k_cache, s.mtp_.k_cache, 0, s.mtp_.position,
+                   model_->draft_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
+                   c.rope_theta, mtp_rope, from, to, stream_);
+  }
   if (s.mtp_.block_k != nullptr && s.mtp_.blocks != 0 && c.compress_ratio != 0)
     RerotateKeys(s.mtp_.block_k, s.mtp_.block_k, 0, s.mtp_.blocks, 1,
                  c.indexer_head_dim, c.rotary_dim, c.compress_ratio,
@@ -2348,6 +2377,22 @@ void Executor::CopyNativeKeys(const Session& s, const __half* rows,
                c.rope_theta, rope, s.yarn_rope_, YarnRope{}, stream);
 }
 
+void Executor::CopyNativeKeysInt8(
+    const Session& s, const __half* rows, std::uint32_t first,
+    std::uint32_t count, bool draft, const qwen::vision::DeviceRope* rope,
+    __half* destination, hipStream_t stream) const {
+  const Config& c = config();
+  const auto heads = draft ? model_->draft_heads().attn_kv
+                           : model_->trunk_heads().attn_kv;
+  const std::uint32_t row_bytes = KvInt8RowBytes(heads, c.head_dim);
+  const auto* source = reinterpret_cast<const __half*>(
+      reinterpret_cast<const std::uint8_t*>(rows) +
+      std::size_t{first} * row_bytes);
+  RerotateKeysInt8(source, destination, first, count, heads, c.head_dim,
+                   c.rotary_dim, 1, c.rope_theta, rope, s.yarn_rope_,
+                   YarnRope{}, stream);
+}
+
 void Executor::AdoptYarnFactor(Session& s, float factor) {
   if (!dynamic_yarn_)
     return;
@@ -2359,6 +2404,7 @@ void Executor::AdoptYarnFactor(Session& s, float factor) {
     rope = MakeYarnRope(scaling, c.rotary_dim, c.rope_theta);
   }
   if (factor != s.yarn_factor_) {
+    s.InvalidateStride();
     for (auto& [key, exec] : s.graphs_)
       (void)hipGraphExecDestroy(exec);
     s.graphs_.clear();

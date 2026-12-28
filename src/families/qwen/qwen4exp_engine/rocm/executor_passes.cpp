@@ -361,7 +361,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   gdn_layers_ = session.linear_.data();
   // Sparse selection only changes the result once a query can see more
   // than the token budget; every layer of this model shares one ratio.
-  const bool sparse = c.compress_ratio > 0 && start_pos + n > c.indexer_top_k;
+  const bool sparse = c.compress_ratio > 0 && start_pos + n > SparseTopK();
   const std::uint32_t complete =
       c.compress_ratio > 0 ? (start_pos + n) / c.compress_ratio : 0;
   // Every pass pools the blocks it completes, before the budget too, so the
@@ -401,6 +401,24 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                       session.mapped_frontier_ && !plan && !defer_rows_ &&
                       !screen && !logits && n_logits == n && n >= 2 &&
                       n <= kVecBatch && n <= max_speculative();
+  const std::uint32_t first_full_attn =
+      c.full_attention_interval != 0 ? c.full_attention_interval - 1 : 0;
+  const bool stride_eligible =
+      options_.fast_mode && options_.kv_stride > 1 && sparse &&
+      !prefill_phase && n <= kVecBatch && checkpoints.empty() &&
+      plan == nullptr && default_stages_ &&
+      first_full_attn < session.attention_.size() &&
+      session.attention_[first_full_attn].stride_mask != nullptr;
+  bool stride_reuse = false;
+  if (stride_eligible) {
+    const bool refresh = !session.trunk_stride_valid_ ||
+                         session.trunk_stride_since_ >= options_.kv_stride - 1;
+    stride_reuse = !refresh;
+    session.trunk_stride_valid_ = false;
+  } else {
+    session.trunk_stride_valid_ = false;
+    session.trunk_stride_since_ = 0;
+  }
   const std::uint64_t key =
       static_cast<std::uint64_t>(n) |
       (static_cast<std::uint64_t>(n_logits) << 16) |
@@ -408,7 +426,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       (static_cast<std::uint64_t>(sparse) << 33) |
       (std::uint64_t{logits != nullptr} << 34) | (std::uint64_t{chain} << 36) |
       (std::uint64_t{fused_steer} << 37) | (std::uint64_t{screen} << 38) |
-      (std::uint64_t{shared} << 39);
+      (std::uint64_t{shared} << 39) |
+      (std::uint64_t{stride_reuse} << 42);
   if (fused_steer &&
       session.steer_graph_identity_ != plan->SteeringGraphIdentity()) {
     for (auto it = session.graphs_.begin(); it != session.graphs_.end();) {
@@ -429,6 +448,15 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // The trunk layers apply the plan's updates. LoraAt skips the draft block
   // (Layer::kMtp), so MTP's catch-up at the end of this pass takes none.
   const PassLora pass_lora{*this, plan, true};
+  struct StrideScope {
+    const Executor* executor;
+    ~StrideScope() {
+      executor->stride_reuse_ = false;
+      executor->stride_store_ = false;
+    }
+  } stride_scope{this};
+  stride_reuse_ = stride_reuse;
+  stride_store_ = stride_eligible && !stride_reuse;
   // Two-bank prefill: split the chunk into token banks and advance them
   // layer by layer so each bank's whole NPU projection overlaps the other
   // bank's GPU layer (see ForwardPair). Eligibility and bank B's buffers were
@@ -515,6 +543,11 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                 logits);
   }
 
+  if (stride_eligible) {
+    session.trunk_stride_valid_ = true;
+    session.trunk_stride_since_ =
+        stride_reuse ? session.trunk_stride_since_ + 1 : 0;
+  }
   session.position_ += n;
   if (c.compress_ratio > 0) {
     session.blocks_ = complete;
@@ -1013,7 +1046,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                           &session.control_->position,
                           &session.control_->blocks, start_pos, pool_grid,
                           session.max_context_, sparse, error_msg,
-                          last_attention, use_prepared, true, pass_rows)) {
+                          last_attention, use_prepared, true, pass_rows,
+                          stride_reuse_, stride_store_)) {
       prepared_attn_streams_ = nullptr;
       return false;
     }
@@ -1451,6 +1485,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
     AssignError(error_msg, "rollback outside the pending speculative batch");
     return false;
   }
+  session.InvalidateStride();
   // A chained verification's state rows stay pending: the chain drops the
   // rejected ones below.
   if (!MaterializeGdn(session, error_msg, false))
@@ -1643,6 +1678,8 @@ struct SnapshotHeader {
   std::uint32_t mtp_residual_valid;
   std::uint32_t hidden_rows;
   std::uint32_t image_count;
+  std::uint32_t kv_int8;
+  std::uint32_t kv_row_bytes;
   // Rotated K depends on the rope scaling at every position.
   float rope_factor;
   std::uint32_t rope_original_context;
@@ -1652,13 +1689,15 @@ struct SnapshotHeader {
   std::uint64_t payload_bytes;
 };
 static_assert(std::is_trivially_copyable_v<SnapshotHeader>);
-// The four rope fields must not push payload_bytes off its 8-byte alignment.
-static_assert(offsetof(SnapshotHeader, payload_bytes) == 104);
+// The kv layout and four rope fields must not push payload_bytes off its
+// 8-byte alignment.
+static_assert(offsetof(SnapshotHeader, payload_bytes) == 112);
 
 namespace {
 
 SnapshotHeader MakeSnapshotHeader(const Config& c, const MixerHeads& heads,
-                                  bool has_mtp, const Session& session) {
+                                  bool has_mtp, const Session& session,
+                                  bool kv_int8) {
   SnapshotHeader h{};
   h.magic = kSnapshotMagic;
   h.num_layers = c.num_layers;
@@ -1666,6 +1705,8 @@ SnapshotHeader MakeSnapshotHeader(const Config& c, const MixerHeads& heads,
   h.conv_elems = (c.ssm_conv_kernel - 1) * heads.SsmConvChannels();
   h.state_elems = heads.ssm_v * heads.ssm_dim * heads.ssm_dim;
   h.kv_row = heads.AttentionKvDim();
+  h.kv_int8 = kv_int8 ? 1 : 0;
+  h.kv_row_bytes = KvCacheRowBytes(heads.attn_kv, heads.attn_dim, kv_int8);
   h.indexer_head_dim = c.indexer_head_dim;
   h.compress_ratio = c.compress_ratio;
   h.hc_dim = c.HcDim();
@@ -1694,7 +1735,8 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
   return h.magic == mine.magic && h.num_layers == mine.num_layers &&
          h.full_attention_interval == mine.full_attention_interval &&
          h.conv_elems == mine.conv_elems && h.state_elems == mine.state_elems &&
-         h.kv_row == mine.kv_row &&
+         h.kv_row == mine.kv_row && h.kv_int8 == mine.kv_int8 &&
+         h.kv_row_bytes == mine.kv_row_bytes &&
          h.indexer_head_dim == mine.indexer_head_dim &&
          h.compress_ratio == mine.compress_ratio && h.hc_dim == mine.hc_dim &&
          h.ple_elems == mine.ple_elems && h.has_mtp == mine.has_mtp &&
@@ -1744,7 +1786,7 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
     return 0;
   }
   const std::uint64_t kv_bytes =
-      std::uint64_t{h.position} * h.kv_row * sizeof(__half);
+      std::uint64_t{h.position} * h.kv_row_bytes;
   const std::uint64_t index_row_bytes =
       std::uint64_t{h.indexer_head_dim} * sizeof(float);
   const std::uint32_t index_begin = h.blocks * h.compress_ratio;
@@ -1755,9 +1797,9 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
     if (((il + 1) % h.full_attention_interval) == 0) {
       const auto* at = attention(il);
       if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes, "K cache",
-                  std::uint64_t{h.kv_row} * sizeof(__half)) ||
+                  h.kv_row_bytes) ||
           !region(at != nullptr ? at->v_cache : nullptr, kv_bytes, "V cache",
-                  std::uint64_t{h.kv_row} * sizeof(__half))) {
+                  h.kv_row_bytes)) {
         return 0;
       }
       // Serialize only unpooled rows, in chronological order. The physical
@@ -1805,13 +1847,11 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
             std::uint64_t{h.indexer_head_dim} * sizeof(__half), true, true))
       return 0;
     const std::uint64_t mtp_kv_bytes =
-        std::uint64_t{h.mtp_position} * h.kv_row * sizeof(__half);
+        std::uint64_t{h.mtp_position} * h.kv_row_bytes;
     if (!region(mtp != nullptr ? mtp->k_cache : nullptr, mtp_kv_bytes,
-                "draft K cache", std::uint64_t{h.kv_row} * sizeof(__half),
-                true) ||
+                "draft K cache", h.kv_row_bytes, true) ||
         !region(mtp != nullptr ? mtp->v_cache : nullptr, mtp_kv_bytes,
-                "draft V cache", std::uint64_t{h.kv_row} * sizeof(__half),
-                true) ||
+                "draft V cache", h.kv_row_bytes, true) ||
         !region(
             mtp != nullptr ? mtp->h : nullptr,
             h.mtp_residual_valid ? std::uint64_t{h.hc_dim} * sizeof(float) : 0,
@@ -1829,7 +1869,8 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
 std::uint64_t Executor::SnapshotBytes(const Session& session,
                                       std::uint32_t hidden_rows) const {
   SnapshotHeader h = MakeSnapshotHeader(config(), model_->trunk_heads(),
-                                        session.mtp_enabled_, session);
+                                        session.mtp_enabled_, session,
+                                        options_.kv_int8);
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -1862,7 +1903,8 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     return false;
   }
   SnapshotHeader h = MakeSnapshotHeader(config(), model_->trunk_heads(),
-                                        session.mtp_enabled_, session);
+                                        session.mtp_enabled_, session,
+                                        options_.kv_int8);
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -1997,7 +2039,7 @@ std::uint64_t Executor::PrefillCheckpointBytes(const Session& session,
                                                std::uint32_t position) const {
   const auto& c = config();
   auto h = MakeSnapshotHeader(c, model_->trunk_heads(), session.mtp_enabled_,
-                              session);
+                              session, options_.kv_int8);
   h.position = position;
   h.blocks =
       c.compress_ratio > 0 ? position / c.compress_ratio : session.blocks_;
@@ -2022,6 +2064,7 @@ bool Executor::RestoreSnapshot(Session& session,
     AssignError(error_msg, "session belongs to another executor");
     return false;
   }
+  session.InvalidateStride();
   if (!MaterializeGdn(session, error_msg))
     return false;
   if (payload.size() < sizeof(SnapshotHeader)) {
@@ -2031,7 +2074,8 @@ bool Executor::RestoreSnapshot(Session& session,
   SnapshotHeader h{};
   std::memcpy(&h, payload.data(), sizeof(h));
   const SnapshotHeader mine = MakeSnapshotHeader(
-      config(), model_->trunk_heads(), session.mtp_enabled_, session);
+      config(), model_->trunk_heads(), session.mtp_enabled_, session,
+      options_.kv_int8);
   if (!SameGeometry(h, mine)) {
     AssignError(error_msg, "snapshot was taken with another model geometry");
     return false;
@@ -2666,13 +2710,28 @@ bool Executor::MtpForward(Session& session,
   control_host_->gdn_keep = 0;
   control_host_->mtp_blocks = session.mtp_.blocks;
   const auto& c = config();
-  const bool sparse = pos + n > c.indexer_top_k;
+  const bool sparse = pos + n > SparseTopK();
   const auto complete = (pos + n) / c.compress_ratio;
   const auto pool = complete - session.mtp_.blocks;
   const auto graph_pool = n / c.compress_ratio + 1;
   const bool graph = output.trace == nullptr && hidden_source == nullptr &&
                      n <= kVecBatch && pool <= graph_pool &&
                      pos + 1 >= session.VisionLayout().PrefixLength();
+  const bool stride_eligible =
+      options_.fast_mode && options_.kv_stride > 1 && sparse &&
+      !prefill_phase && n <= kVecBatch && default_stages_ &&
+      hidden_source == nullptr && !output.kv_only &&
+      session.mtp_.stride_mask != nullptr;
+  bool stride_reuse = false;
+  if (stride_eligible) {
+    const bool refresh = !session.mtp_stride_valid_ ||
+                         session.mtp_stride_since_ >= options_.kv_stride - 1;
+    stride_reuse = !refresh;
+    session.mtp_stride_valid_ = false;
+  } else {
+    session.mtp_stride_valid_ = false;
+    session.mtp_stride_since_ = 0;
+  }
   // Captured graphs bake in the head; key on the one this draft reads and on
   // the draft table's extension groups (at most 16, bits 48-63).
   const bool subset = UseDraftSubset(session, output.draft_subset) &&
@@ -2685,7 +2744,8 @@ bool Executor::MtpForward(Session& session,
       (std::uint64_t{output.token != nullptr} << 41) |
       (std::uint64_t{output.candidates != nullptr} << 43) |
       (std::uint64_t{sparse} << 44) | (std::uint64_t{output.kv_only} << 45) |
-      (std::uint64_t{subset} << 46) | (std::uint64_t{extension} << 48);
+      (std::uint64_t{subset} << 46) | (std::uint64_t{stride_reuse} << 42) |
+      (std::uint64_t{extension} << 48);
   // One predictor layer per token. On Halo, recording a separate graph
   // for every catch-up width, head and extension costs more than issuing
   // these short passes directly, even with repeated recursive drafts.
@@ -2713,13 +2773,18 @@ bool Executor::MtpForward(Session& session,
   const auto body = [&] {
     return MtpBody(session, n, pos, output, error_msg,
                    graph ? graph_pool : pool, hidden_source, subset, embedding,
-                   reuse);
+                   reuse, stride_reuse, stride_eligible && !stride_reuse);
   };
   PinnedInputGuard pinned_inputs{this, stream_};
   if (!Run(session, key, graph && !direct_draft, body, error_msg, true,
            !direct_draft))
     return false;
   pinned_inputs.completed = true;
+  if (stride_eligible) {
+    session.mtp_stride_valid_ = true;
+    session.mtp_stride_since_ =
+        stride_reuse ? session.mtp_stride_since_ + 1 : 0;
+  }
   if (tag && !reuse)
     *tag = tokens.front();
   if (output.token != nullptr) {
@@ -2740,7 +2805,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                        const MtpOutput& output, std::string* error_msg,
                        std::uint32_t pool_grid, const float* hidden_source,
                        bool draft_subset, float* embedding,
-                       bool reuse_embedding) const {
+                       bool reuse_embedding, bool stride_reuse,
+                       bool stride_store) const {
   const bool token = output.token != nullptr;
   const bool candidates = output.candidates != nullptr;
   auto* trace = output.trace;
@@ -2817,6 +2883,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   attn.v_cache = session.mtp_.v_cache;
   attn.index_k = session.mtp_.index_k;
   attn.block_k = session.mtp_.block_k;
+  attn.stride_mask = session.mtp_.stride_mask;
   // The draft block's attention runs at its own position.
   // Catch-up exports KV for every row but only carries its final residual.
   // Preserve that row's original query tile; earlier attention results
@@ -2857,7 +2924,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                           nullptr, attn.k_cache, attn.v_cache, n, 0,
                           heads.attn_kv, heads.attn_dim, c.rotary_dim,
                           &session.control_->mtp_position, c.rope_theta,
-                          c.rms_eps, stream_, attn.rope, false, yarn_)) {
+                          c.rms_eps, stream_, attn.rope, false, yarn_, {},
+                          options_.kv_int8)) {
       AssignError(error_msg, "MTP cache projection failed");
       return false;
     }
@@ -2885,8 +2953,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   if (!Attention(l, attn, s_.mixed, s_.block_out, n,
                  &session.control_->mtp_position, &session.control_->mtp_blocks,
                  pos, pool_grid, session.max_context_,
-                 pos + n > c.indexer_top_k, error_msg, last_only, true,
-                 skipped == 0)) {
+                 pos + n > SparseTopK(), error_msg, last_only, true,
+                 skipped == 0, {}, stride_reuse, stride_store)) {
     return false;
   }
   struct RestoreScratch {

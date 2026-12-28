@@ -1,5 +1,12 @@
 # Qwen4 35B-A3B experiments
 
+As of December 28, 2026.
+
+| Change | Outcome |
+| --- | --- |
+| Fast-mode quality preset and opt-in KV compression, December 28 | **Retained.** `--qwen4-fast` now defaults to the quality preset: 8 routed experts, exact artifact dense weights, Q4_K gate/up only, tuned MTP gates. GPU probes: 98.42% top-1 / KL 0.00224 (short) and 97.16% / 0.00178 (4,117 tokens); `LOWBIT=0` is 100% exact. Legacy fast4 is `GUFO_FAST_EXPERTS=4 GUFO_FAST_DENSE=1`. `GUFO_FAST_KV_INT8=1` halves KV rows (528 vs 1024 B) and StrideKV is opt-in (`GUFO_FAST_KV_STRIDE`); with `RECENT=32`, int8+stride4 gave 93.69% top-1 (KL 0.01536) on the long prompt, rising to 95.90% (KL 0.01615) after raising the default stride recent window to 128 blocks. At depth 32,768, stride 4 vs 1 MTP was level (216.42 vs 216.50 tok/s) and AR was 69.11 vs 68.12 tok/s, so KV tricks are retained for KV capacity/concurrency, not as single-stream speed defaults. |
+| NPU two-bank precision and hi/lo residual encoding, December 28 | **Hi/lo rejected.** On a 12,351-token prompt, exact NPU two-bank vs exact GPU was 96.85% top-1 / KL 0.01281; `GUFO_NPU_TB_HILO=1` was 96.53% / 0.01232 and slowed pp8192 4233 → 3283 tok/s. One-bank (`GUFO_TWO_BANK=0`) lowered KL to 0.00843 but slowed pp8192 to 3855 tok/s. Two-bank remains the default; NPU parity is an open quality target. |
+
 As of December 26, 2026.
 
 | Change | Outcome |

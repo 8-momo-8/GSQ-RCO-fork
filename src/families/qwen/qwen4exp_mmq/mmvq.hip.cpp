@@ -2629,7 +2629,8 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
     GGML_ASSERT(!dst_slots ||
                 (down_view &&
                  (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
-                  type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K)));
+                  type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+                  type == GGML_TYPE_Q4_K)));
     switch (type) {
         case GGML_TYPE_Q5_1:
           // Down projection slots have independent inputs. Wider row tiles
@@ -2669,6 +2670,12 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
                                           experts_used, input_stride, stream);
             break;
         case GGML_TYPE_Q4_K:
+          if (down_view) {
+            launch_moe<GGML_TYPE_Q4_K, 4>(weights, input, ids, output, k, rows,
+                                          tokens, experts_used, input_stride,
+                                          stream, dst_slots);
+            break;
+          }
             launch_moe<GGML_TYPE_Q4_K>(weights, input, ids, output, k, rows, tokens,
                                           experts_used, input_stride, stream);
             break;

@@ -688,10 +688,141 @@ void CheckDeep(std::uint32_t n_tokens, std::uint32_t start_pos,
     throw std::runtime_error("random deep rows were handed back");
 }
 
+// StrideKV reuse: a cached refreshed selection is masked to each row's live
+// complete blocks and ORed with its newest recent blocks; the device start
+// position lets a captured graph replay at a later position. Guards around
+// every mask row stay untouched.
+void CheckStrideKv() {
+  constexpr std::uint32_t kMaskWords = 5;
+  constexpr std::uint32_t kGuardWords = 3;
+  constexpr std::uint32_t kMaxBlocks = 137;
+  constexpr std::uint32_t kTokens = 6;
+  constexpr std::uint32_t kRecent = 8;
+  const std::uint32_t guard = 0xA5A5A5A5u;
+  std::vector<std::uint32_t> cache(kMaskWords);
+  for (std::uint32_t w = 0; w < kMaskWords; ++w)
+    cache[w] = 0x80000001u * (w + 1) ^ 0x5EED1234u;
+  // Bits past the live complete blocks must be dropped on reuse.
+  cache[kMaskWords - 1] |= 0x80000000u;
+  const auto start_host = [](std::uint32_t base, std::uint32_t t) {
+    return base + t;
+  };
+  auto* d_cache = Upload(cache);
+  std::vector<std::uint32_t> mask(std::size_t{kTokens} * kMaskWords + kGuardWords, guard);
+  auto* d_mask = Upload(mask);
+  auto* d_start = Upload(std::vector<std::uint32_t>{300});
+  const auto check_update = [&](std::uint32_t base) {
+    CheckHip(hipMemcpy(d_start, &base, sizeof(base), hipMemcpyHostToDevice),
+             "stride start");
+    q::StrideMaskUpdate(d_mask, d_cache, d_start, kTokens, kRatio, kMaskWords,
+                        kMaxBlocks, kRecent, nullptr);
+    CheckHip(hipDeviceSynchronize(), "stride update");
+    mask = Download(d_mask, mask.size());
+    for (std::uint32_t t = 0; t < kTokens; ++t) {
+      const std::uint32_t pos = start_host(base, t);
+      const std::uint32_t complete =
+          std::min((pos + 1) / kRatio, kMaxBlocks);
+      const std::uint32_t recent_start =
+          complete > kRecent ? complete - kRecent : 0;
+      for (std::uint32_t w = 0; w < kMaskWords; ++w) {
+        std::uint32_t want = 0;
+        for (std::uint32_t b = w * 32; b < (w + 1) * 32; ++b) {
+          bool bit = b < complete && ((cache[w] >> (b % 32)) & 1u) != 0;
+          if (b >= recent_start && b < complete)
+            bit = true;
+          if (bit)
+            want |= 1u << (b % 32);
+        }
+        const auto got = mask[std::size_t{t} * kMaskWords + w];
+        if (got != want)
+          throw std::runtime_error("StrideMaskUpdate word mismatch");
+      }
+    }
+    for (std::uint32_t w = std::size_t{kTokens} * kMaskWords;
+         w < mask.size(); ++w)
+      if (mask[w] != guard)
+        throw std::runtime_error("StrideMaskUpdate wrote a guard word");
+  };
+  check_update(300);
+  check_update(500);  // clamped at kMaxBlocks, recent window moves past 128
+  // Store copies one refreshed row into the per-session cache.
+  std::vector<std::uint32_t> source_row(kMaskWords);
+  for (std::uint32_t w = 0; w < kMaskWords; ++w)
+    source_row[w] = 0x13579BDFu * (w + 5);
+  auto* d_source = Upload(source_row);
+  auto* d_cache2 = Upload(std::vector<std::uint32_t>(kMaskWords, 0));
+  q::StrideMaskStore(d_cache2, d_source, kMaskWords, nullptr);
+  CheckHip(hipDeviceSynchronize(), "stride store");
+  if (Download(d_cache2, kMaskWords) != source_row)
+    throw std::runtime_error("StrideMaskStore changed the selection");
+  if (Download(d_source, kMaskWords) != source_row)
+    throw std::runtime_error("StrideMaskStore modified its source");
+  // AddRecent only sets bits: prior selections outside the recent window
+  // survive, and the window follows the device start position.
+  std::vector<std::uint32_t> existing(std::size_t{kTokens} * kMaskWords, 0u);
+  for (std::uint32_t t = 0; t < kTokens; ++t)
+    for (std::uint32_t w = 0; w < kMaskWords; ++w)
+      existing[std::size_t{t} * kMaskWords + w] =
+          w == 0 ? 0x00000003u | (t & 1u) : (w == 1 ? 0x00000400u : 0u);
+  auto* d_existing = Upload(existing);
+  const auto check_recent = [&](std::uint32_t base) {
+    CheckHip(hipMemcpy(d_start, &base, sizeof(base), hipMemcpyHostToDevice),
+             "stride recent start");
+    q::StrideMaskAddRecent(d_existing, d_start, kTokens, kRatio, kMaskWords,
+                           kMaxBlocks, kRecent, nullptr);
+    CheckHip(hipDeviceSynchronize(), "stride add recent");
+    const auto got = Download(d_existing, existing.size());
+    for (std::uint32_t t = 0; t < kTokens; ++t) {
+      const std::uint32_t pos = start_host(base, t);
+      const std::uint32_t complete =
+          std::min((pos + 1) / kRatio, kMaxBlocks);
+      const std::uint32_t recent_start =
+          complete > kRecent ? complete - kRecent : 0;
+      for (std::uint32_t w = 0; w < kMaskWords; ++w) {
+        std::uint32_t want = existing[std::size_t{t} * kMaskWords + w];
+        for (std::uint32_t b = recent_start; b < complete; ++b) {
+          if (b / 32 == w)
+            want |= 1u << (b % 32);
+        }
+        if (got[std::size_t{t} * kMaskWords + w] != want)
+          throw std::runtime_error("StrideMaskAddRecent word mismatch");
+      }
+    }
+    // Reset for the next position pass; OR is idempotent.
+    CheckHip(hipMemcpy(d_existing, existing.data(), existing.size() * 4,
+                       hipMemcpyHostToDevice),
+             "stride recent reset");
+  };
+  check_recent(100);
+  check_recent(500);
+  // recent_blocks larger than the live complete count selects all of them.
+  const std::uint32_t full_start = kMaxBlocks * kRatio;
+  CheckHip(hipMemcpy(d_start, &full_start, sizeof(full_start),
+                     hipMemcpyHostToDevice),
+           "stride full start");
+  auto* d_all = Upload(std::vector<std::uint32_t>(kMaskWords, 0u));
+  q::StrideMaskUpdate(d_all, d_cache, d_start, 1, kRatio, kMaskWords,
+                      kMaxBlocks, 1000, nullptr);
+  CheckHip(hipDeviceSynchronize(), "stride all recent");
+  const auto all = Download(d_all, kMaskWords);
+  for (std::uint32_t b = 0; b < kMaxBlocks; ++b)
+    if (((all[b / 32] >> (b % 32)) & 1u) == 0)
+      throw std::runtime_error("StrideMaskUpdate dropped a recent block");
+  CheckHip(hipFree(d_cache), "free stride cache");
+  CheckHip(hipFree(d_cache2), "free stride cache2");
+  CheckHip(hipFree(d_mask), "free stride mask");
+  CheckHip(hipFree(d_start), "free stride start");
+  CheckHip(hipFree(d_source), "free stride source");
+  CheckHip(hipFree(d_existing), "free stride existing");
+  CheckHip(hipFree(d_all), "free stride all");
+  std::cout << "StrideKV mask update/store/recent: PASS\n";
+}
+
 int main() {
   try {
     CheckQueryPrecisionBoundary();
     CheckPositionPastRows();
+    CheckStrideKv();
     CheckPooling(29, 64);
     CheckPooling(29, 16);     // batch wraps the raw-key ring
     CheckPooling(65533, 16);  // many wraps; absolute rotary position retained

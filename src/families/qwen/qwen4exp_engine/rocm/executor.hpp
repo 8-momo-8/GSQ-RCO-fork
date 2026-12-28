@@ -202,6 +202,8 @@ private:
     __half* v_cache{nullptr};  ///< [max_context][kv_heads*d]
     float* index_k{nullptr};   ///< [index_capacity_][indexer_dim] raw ring
     __half* block_k{nullptr};  ///< [max_context/ratio][indexer_dim]
+    /// StrideKV: last refreshed narrow-decode selection, one bit per block.
+    std::uint32_t* stride_mask{nullptr};
   };
   /// Per-launch values the kernels read from device memory, so a captured
   /// graph replays at any position.
@@ -221,6 +223,7 @@ private:
     __half* v_cache{nullptr};
     float* index_k{nullptr};
     __half* block_k{nullptr};
+    std::uint32_t* stride_mask{nullptr};
     std::uint32_t blocks{0};
     float* h{nullptr};  ///< [hc_dim] wide residual handed to the next draft
     float* target_hidden{nullptr};  ///< last max_speculative trunk rows
@@ -239,6 +242,18 @@ private:
   };
 
   mutable bool cancelled_{false};
+  /// StrideKV refresh cadence: passes since the last selection refresh, and
+  /// whether the cached mask still matches the live cache rows.
+  bool trunk_stride_valid_{false};
+  std::uint32_t trunk_stride_since_{0};
+  bool mtp_stride_valid_{false};
+  std::uint32_t mtp_stride_since_{0};
+  void InvalidateStride() noexcept {
+    trunk_stride_valid_ = false;
+    trunk_stride_since_ = 0;
+    mtp_stride_valid_ = false;
+    mtp_stride_since_ = 0;
+  }
   std::uint64_t mutation_epoch_{0};
   const Executor* owner_{nullptr};
   /// The request adapter plan of this session's target passes (null:
@@ -356,6 +371,32 @@ public:
   /// covering its positions past it, up to the configured one; its cached
   /// keys are re-rotated when the factor changes.
   [[nodiscard]] bool DynamicYarn() const noexcept { return dynamic_yarn_; }
+  /// Optional int8 KV cache layout selected by --qwen4-fast.
+  [[nodiscard]] bool KvInt8() const noexcept { return options_.kv_int8; }
+  /// Sparse-attention token budget: the model's indexer_top_k, or fast
+  /// mode's reduced ShadowKV-style budget.
+  [[nodiscard]] std::uint32_t SparseTopK() const noexcept {
+    const Config& c = config();
+    if (options_.fast_mode && options_.sparse_top_k != 0 &&
+        options_.sparse_top_k < c.indexer_top_k &&
+        options_.sparse_top_k % c.compress_ratio == 0)
+      return options_.sparse_top_k;
+    return c.indexer_top_k;
+  }
+  [[nodiscard]] std::uint32_t SparseBudget() const noexcept {
+    const Config& c = config();
+    return c.compress_ratio == 0 ? 0 : SparseTopK() / c.compress_ratio;
+  }
+  [[nodiscard]] std::uint32_t StrideRecentBlocks() const noexcept {
+    const std::uint32_t budget = SparseBudget();
+    if (budget <= 1)
+      return 0;
+    // Keep the whole allowed recent window visible on reused masks; callers
+    // can narrow it with GUFO_FAST_KV_RECENT.
+    const std::uint32_t allowed = std::max<std::uint32_t>(1, budget / 4);
+    return options_.kv_recent != 0 ? std::min(options_.kv_recent, allowed)
+                                   : allowed;
+  }
   [[nodiscard]] float YarnLevelFor(std::size_t end_position) const noexcept;
   /// Rows, at most `cap`, from YarnLevelFor(end) on that keep its level
   /// (DynamicYarnLevelRows); `cap` without dynamic YaRN.
@@ -374,6 +415,12 @@ public:
                       std::uint32_t count, bool pooled,
                       const qwen::vision::DeviceRope* rope, __half* destination,
                       hipStream_t stream, bool draft = false) const;
+  /// As CopyNativeKeys for an int8-layout K cache (not pooled keys): the
+  /// destination receives freshly quantized int8 rows in the same layout.
+  void CopyNativeKeysInt8(const Session& s, const __half* rows,
+                          std::uint32_t first, std::uint32_t count, bool draft,
+                          const qwen::vision::DeviceRope* rope,
+                          __half* destination, hipStream_t stream) const;
 
   struct Options {
     /// The model's per-launch operator table (required).
@@ -417,6 +464,21 @@ public:
     /// Reserve a rank vector per verification row in adapter-capable slots.
     bool text_lora{false};
     bool mixed_lora{false};
+    /// The model was uploaded for fast mode. Selects the lossy KV and sparse
+    /// decoders below; exact mode leaves every path unchanged.
+    bool fast_mode{false};
+    /// Fast mode sparse-attention token budget; zero keeps the model's
+    /// indexer_top_k. Smaller values trade recall for attention latency.
+    std::uint32_t sparse_top_k{0};
+    /// Fast mode StrideKV: reuse the last query block selection for this
+    /// many narrow decode passes before refreshing (1 refreshes every pass).
+    std::uint32_t kv_stride{1};
+    /// Fast mode KV compression: int8 per-token/per-head cache with fp16
+    /// scales instead of fp16 rows.
+    bool kv_int8{false};
+    /// StrideKV recent complete blocks always kept visible on reused masks
+    /// (0 selects the default).
+    std::uint32_t kv_recent{0};
     /// TP=2: exchanges `bytes` of this rank's partial sum at `data` with the
     /// peer and adds the peer's partial in place, queued on `stream` without
     /// waiting (see gufo::distributed::MakeTpAllReduce). Required, with
@@ -959,6 +1021,10 @@ public:
           session.mtp_.blocks);
     if (session.mtp_.position != position)
       session.mtp_.residual_valid = false;
+    if (session.mtp_.position != position) {
+      session.mtp_stride_valid_ = false;
+      session.mtp_stride_since_ = 0;
+    }
     session.mtp_.position = position;
     session.mtp_.blocks =
         std::min(session.mtp_.blocks, position / config().compress_ratio);
@@ -1055,6 +1121,7 @@ private:
       gufo::mem::StateBufferId v{0};
       gufo::mem::StateBufferId index_k{0};
       gufo::mem::StateBufferId block_k{0};
+      gufo::mem::StateBufferId stride_mask{0};
     };
     explicit SessionStateLayout(std::size_t margin_tokens)
         : state(margin_tokens) {}
@@ -1339,7 +1406,8 @@ private:
                  std::uint32_t max_context, bool sparse, std::string* error_msg,
                  bool last_only = false, bool projections_ready = false,
                  bool project_output = true,
-                 PassCheckpoints checkpoints = {}) const;
+                 PassCheckpoints checkpoints = {}, bool stride_reuse = false,
+                 bool stride_store = false) const;
   bool DefaultAttention(const DeviceLayer& l, Session::AttentionState& s,
                         const float* x, float* out, std::uint32_t n_tokens,
                         const std::uint32_t* pos,
@@ -1348,7 +1416,8 @@ private:
                         std::uint32_t max_context, bool sparse,
                         std::string* error_msg, bool last_only,
                         bool projections_ready, bool project_output,
-                        PassCheckpoints checkpoints) const;
+                        PassCheckpoints checkpoints, bool stride_reuse,
+                        bool stride_store) const;
   /// Queues reads of the first `bytes` of each weight on side_stream_
   /// once the main stream reaches this point (decode passes only).
   void Prefetch(std::uint32_t n_tokens, const DeviceTensor* a,
@@ -1525,7 +1594,8 @@ private:
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                const MtpOutput& output, std::string* error_msg,
                std::uint32_t pool_grid, const float* hidden_source,
-               bool draft_subset, float* embedding, bool reuse_embedding) const;
+               bool draft_subset, float* embedding, bool reuse_embedding,
+               bool stride_reuse = false, bool stride_store = false) const;
   /// Runs `body` eagerly, or as the session's captured graph for `key`
   /// when `graph` is set. A prefix may leave its work queued so the host
   /// can wait for disk reads while the GPU computes it.
@@ -2191,6 +2261,9 @@ private:
   /// convolution already ran from the NPU streams; DefaultLinearAttention
   /// consumes it (projections_ready passes only) and clears it.
   mutable bool proj_convolved_{false};
+  /// StrideKV mode of the pass being enqueued by Forward/MtpForward.
+  mutable bool stride_reuse_{false};
+  mutable bool stride_store_{false};
   /// Set by ForwardBody's prepared attention path when it hands the staged
   /// Q/gate/K/V streams straight to PrepareAttentionStreams; consumed and
   /// cleared by DefaultAttention.
@@ -2370,6 +2443,8 @@ struct AttentionArgs {
   bool projections_ready;
   bool project_output;
   models::qwen4exp::rocm::PassCheckpoints checkpoints;
+  bool stride_reuse{false};
+  bool stride_store{false};
 };
 
 struct LinearAttentionArgs {

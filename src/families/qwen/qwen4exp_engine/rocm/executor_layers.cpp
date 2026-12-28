@@ -26,6 +26,9 @@ bool Executor::DenseNative(const DeviceTensor& w, const void* q8, float* out,
   if (w.native_type == GgmlType::kQ4_K && cols % 256 == 0) {
     rc = qwen4exp_mmq_q4_K_dense_vec_preq(w.native, q8, out, rows, tokens, cols,
                                           stream_);
+  } else if (w.native_type == GgmlType::kQ6_K && cols % 256 == 0) {
+    rc = qwen4exp_mmq_q6_K_dense_vec_preq(w.native, q8, out, rows, tokens, cols,
+                                          stream_);
   } else if (w.native_type == GgmlType::kIQ4_XS && cols % 256 == 0) {
     rc = qwen4exp_mmq_iq4_xs_dense_vec_preq(w.native, q8, out, rows, tokens,
                                             cols, stream_);
@@ -49,7 +52,8 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
   // against the Q8_0 copy's 8.5, and its own GEMV decodes it.
   const bool native_rows =
       w.native != nullptr && !MatrixRows(q.n) && w.cols == q.k &&
-      (w.native_type == GgmlType::kQ4_K || w.native_type == GgmlType::kIQ4_XS);
+      (w.native_type == GgmlType::kQ4_K || w.native_type == GgmlType::kQ6_K ||
+       w.native_type == GgmlType::kIQ4_XS);
   if (native_rows && q.data != nullptr) {
     return DenseNative(w, q.data, out, q.n, error_msg);
   }
@@ -336,6 +340,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
   }
   if (w.native != nullptr && !MatrixRows(n_tokens) && w.cols % 256 == 0 &&
       (w.native_type == GgmlType::kQ4_K ||
+       w.native_type == GgmlType::kQ6_K ||
        w.native_type == GgmlType::kIQ4_XS)) {
     Q8Input q;
     if (!Quantize(x, n_tokens, w.cols, &q, error_msg) || q.data == nullptr) {
@@ -714,7 +719,8 @@ bool Executor::FusedDownInput(const DeviceLayer& l) const {
          (g.type == GgmlType::kQ4_K || g.type == GgmlType::kQ5_K ||
           g.type == GgmlType::kQ6_K || g.type == GgmlType::kQ8_0) &&
          (d.type == GgmlType::kQ5_1 || d.type == GgmlType::kQ5_K ||
-          d.type == GgmlType::kQ6_K || d.type == GgmlType::kQ8_0);
+          d.type == GgmlType::kQ6_K || d.type == GgmlType::kQ8_0 ||
+          d.type == GgmlType::kQ4_K);
 }
 
 bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
@@ -1532,7 +1538,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                          std::uint32_t max_context, bool sparse,
                          std::string* error_msg, bool last_only,
                          bool projections_ready, bool project_output,
-                         PassCheckpoints checkpoints) const {
+                         PassCheckpoints checkpoints, bool stride_reuse,
+                         bool stride_store) const {
   const ext::qwen::qwen4exp::AttentionArgs args{s,
                                                 n_tokens,
                                                 pos,
@@ -1544,7 +1551,9 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                                                 last_only,
                                                 projections_ready,
                                                 project_output,
-                                                checkpoints};
+                                                checkpoints,
+                                                stride_reuse,
+                                                stride_store};
   if (!stages_->Attention(StageCtx(&l, n_tokens, error_msg), args, x, out))
     return false;
   if (project_output && l.mixer_split && !AllReduce(out, n_tokens, error_msg))
@@ -1622,7 +1631,8 @@ bool Executor::DefaultAttention(
     const std::uint32_t* first_block, std::uint32_t start_pos,
     std::uint32_t pool_grid, std::uint32_t max_context, bool sparse,
     std::string* error_msg, bool last_only, bool projections_ready,
-    bool project_output, PassCheckpoints checkpoints) const {
+    bool project_output, PassCheckpoints checkpoints, bool stride_reuse,
+    bool stride_store) const {
   const Config& c = config();
   const MixerHeads& heads = l.heads;
   // GSQ-RCO: projection (0), indexer and selection (1), causal tiles (2),
@@ -1650,6 +1660,14 @@ bool Executor::DefaultAttention(
     attn_mark = std::chrono::steady_clock::now();
   }
   const std::uint32_t kv_row = heads.AttentionKvDim();
+  const std::uint32_t sparse_top_k = SparseTopK();
+  const std::uint32_t sparse_budget = SparseBudget();
+  const std::uint32_t stride_recent = StrideRecentBlocks();
+  const bool stride_ok = sparse && s.stride_mask != nullptr &&
+                         s.block_k != nullptr && !MatrixRows(n_tokens) &&
+                         checkpoints.count == 0 && default_stages_;
+  const bool reuse_stride = stride_ok && stride_reuse;
+  const bool store_stride = stride_ok && stride_store && !stride_reuse;
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
   // A sparse decode pass runs its whole indexer in one launch (see
@@ -1827,7 +1845,7 @@ bool Executor::DefaultAttention(
           l.attn_q_norm.f32(), l.attn_k_norm.f32(), s_.q, s_.attn_gate,
           s.k_cache, s.v_cache, n_tokens, heads.attn, heads.attn_kv,
           heads.attn_dim, c.rotary_dim, pos, c.rope_theta, c.rms_eps, stream_,
-          s.rope, yarn_);
+          s.rope, yarn_, options_.kv_int8);
       if (!prepared) {
         AssignError(error_msg, "streamed attention preparation failed");
         return false;
@@ -1837,7 +1855,8 @@ bool Executor::DefaultAttention(
           s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
           s_.q, s_.attn_gate, s.k_cache, s.v_cache, n_tokens, heads.attn,
           heads.attn_kv, heads.attn_dim, c.rotary_dim, pos, c.rope_theta,
-          c.rms_eps, stream_, s.rope, prefill_phase, yarn_);
+          c.rms_eps, stream_, s.rope, prefill_phase, yarn_, {},
+          options_.kv_int8);
       if (!prepared) {
         UnpackQGate(s_.qg, l.attn_qkv.rows, s_.q, s_.attn_gate, s_.k, s_.v,
                     n_tokens, heads.attn, heads.attn_dim, kv_row, stream_);
@@ -1849,7 +1868,8 @@ bool Executor::DefaultAttention(
           static_cast<const __half*>(s_.x_half), l.attn_q_norm.f32(),
           l.attn_k_norm.f32(), s_.q, s_.attn_gate, s.k_cache, s.v_cache,
           n_tokens, pos, c.rope_theta, c.rms_eps, heads.attn, c.hidden_size,
-          stream_, s.rope, yarn_, heads.attn_kv, HalfStride(c.hidden_size));
+          stream_, s.rope, yarn_, heads.attn_kv, HalfStride(c.hidden_size),
+          options_.kv_int8);
       if (!prepared) {
         AssignError(error_msg, "fused attention projection failed");
         return false;
@@ -1879,7 +1899,8 @@ bool Executor::DefaultAttention(
           s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
           s_.q, s_.attn_gate, s.k_cache, s.v_cache, n_tokens, heads.attn,
           heads.attn_kv, heads.attn_dim, c.rotary_dim, pos, c.rope_theta,
-          c.rms_eps, stream_, s.rope, prefill_phase, yarn_, raw_keys);
+          c.rms_eps, stream_, s.rope, prefill_phase, yarn_, raw_keys,
+          options_.kv_int8);
       if (!prepared) {
         UnpackQGate(s_.qg, l.attn_qkv.rows, s_.q, s_.attn_gate, s_.k, s_.v,
                     n_tokens, heads.attn, heads.attn_dim, kv_row, stream_);
@@ -1923,8 +1944,15 @@ bool Executor::DefaultAttention(
          c.rope_theta, stream_, s.rope, yarn_);
     Rope(s_.k, n_tokens, heads.attn_kv, heads.attn_dim, c.rotary_dim, pos,
          c.rope_theta, stream_, s.rope, yarn_);
-    StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_);
-    StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
+    if (options_.kv_int8) {
+      StoreKvInt8(s_.k, s.k_cache, n_tokens, heads.attn_kv, heads.attn_dim,
+                  pos, stream_);
+      StoreKvInt8(s_.v, s.v_cache, n_tokens, heads.attn_kv, heads.attn_dim,
+                  pos, stream_);
+    } else {
+      StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_);
+      StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
+    }
   }
   if (side_qkv && !Check(side.Finish(), "QKV completion", error_msg))
     return false;
@@ -1958,14 +1986,16 @@ bool Executor::DefaultAttention(
   bool lists_ready = false;
   if (sparse) {
     if (!indexed) {
-      if (!Dense(l.indexer_q, x, s_.iq, n_tokens, error_msg)) {
-        return false;
+      if (!reuse_stride) {
+        if (!Dense(l.indexer_q, x, s_.iq, n_tokens, error_msg)) {
+          return false;
+        }
+        RmsNormRows(s_.iq, l.indexer_q_norm.f32(), s_.iq,
+                    n_tokens * c.indexer_heads, c.indexer_head_dim, 1,
+                    c.rms_eps, stream_);
+        Rope(s_.iq, n_tokens, c.indexer_heads, c.indexer_head_dim, c.rotary_dim,
+             pos, c.rope_theta, stream_, s.rope, yarn_);
       }
-      RmsNormRows(s_.iq, l.indexer_q_norm.f32(), s_.iq,
-                  n_tokens * c.indexer_heads, c.indexer_head_dim, 1, c.rms_eps,
-                  stream_);
-      Rope(s_.iq, n_tokens, c.indexer_heads, c.indexer_head_dim, c.rotary_dim,
-           pos, c.rope_theta, stream_, s.rope, yarn_);
       PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k,
                         first_block, pos, n_tokens, pool_grid, c.compress_ratio,
                         c.indexer_head_dim, c.rotary_dim, c.rope_theta,
@@ -1989,56 +2019,76 @@ bool Executor::DefaultAttention(
     const auto first_query = last_only && n_tokens > 16 ? n_tokens - 16 : 0U;
     // Only a single narrow selection covers exactly the rows consumed by
     // split attention. A short tail of a deep sweep is not a narrow pass.
-    lists_ready = n_tokens <= 8 && n_tokens <= select_chunk && halo_wave32_ &&
-                  default_stages_ && !MatrixRows(n_tokens) &&
-                  checkpoints.count == 0 && c.indexer_heads == 4 &&
-                  c.indexer_head_dim == 128 && c.compress_ratio == 4 &&
-                  c.indexer_top_k == 2048 && s_.attn_lists && s_.attn_counts;
-    const auto select = [&](std::uint32_t first, std::uint32_t rows,
-                            const SelectDeepScratch* deep) {
-      for (std::uint32_t t0 = first; t0 < first + rows; t0 += select_chunk) {
-        const std::uint32_t n = std::min(select_chunk, first + rows - t0);
-        // Batches wider than kVecBatch are never captured, so the host
-        // position bounds the scored range (a replayed graph must cover
-        // max_blocks).
-        const std::uint32_t live =
-            n_tokens > kVecBatch ? (start_pos + t0 + n) / c.compress_ratio : 0;
-        SelectBlocks(s_.iq + static_cast<std::size_t>(t0) * c.indexer_heads *
-                                 c.indexer_head_dim,
-                     s.block_k,
-                     s_.mask + static_cast<std::size_t>(t0) * mask_words_,
-                     s_.scores, n, pos, t0, c.indexer_heads, c.indexer_head_dim,
-                     c.compress_ratio, c.indexer_top_k / c.compress_ratio,
-                     mask_words_, max_blocks, stream_, live,
-                     deep != nullptr ? deep->rows + (t0 - first) : nullptr,
-                     deep != nullptr ? deep->key_max : nullptr,
-                     lists_ready ? s_.attn_lists : nullptr,
-                     lists_ready ? s_.attn_counts : nullptr);
+    if (reuse_stride) {
+      StrideMaskUpdate(s_.mask, s.stride_mask, pos, n_tokens, c.compress_ratio,
+                       mask_words_, max_blocks, stride_recent, stream_);
+      lists_ready = false;
+      mask = s_.mask;
+    } else {
+      const std::uint32_t selection_budget =
+          store_stride && sparse_budget > stride_recent
+              ? sparse_budget - stride_recent
+              : sparse_budget;
+      lists_ready = n_tokens <= 8 && n_tokens <= select_chunk && halo_wave32_ &&
+                    default_stages_ && !MatrixRows(n_tokens) &&
+                    checkpoints.count == 0 && c.indexer_heads == 4 &&
+                    c.indexer_head_dim == 128 && c.compress_ratio == 4 &&
+                    selection_budget != 0 && s_.attn_lists && s_.attn_counts &&
+                    !store_stride;
+      const auto select = [&](std::uint32_t first, std::uint32_t rows,
+                              const SelectDeepScratch* deep) {
+        for (std::uint32_t t0 = first; t0 < first + rows; t0 += select_chunk) {
+          const std::uint32_t n = std::min(select_chunk, first + rows - t0);
+          // Batches wider than kVecBatch are never captured, so the host
+          // position bounds the scored range (a replayed graph must cover
+          // max_blocks).
+          const std::uint32_t live =
+              n_tokens > kVecBatch ? (start_pos + t0 + n) / c.compress_ratio
+                                   : 0;
+          SelectBlocks(s_.iq + static_cast<std::size_t>(t0) * c.indexer_heads *
+                                   c.indexer_head_dim,
+                       s.block_k,
+                       s_.mask + static_cast<std::size_t>(t0) * mask_words_,
+                       s_.scores, n, pos, t0, c.indexer_heads,
+                       c.indexer_head_dim, c.compress_ratio, selection_budget,
+                       mask_words_, max_blocks, stream_, live,
+                       deep != nullptr ? deep->rows + (t0 - first) : nullptr,
+                       deep != nullptr ? deep->key_max : nullptr,
+                       lists_ready ? s_.attn_lists : nullptr,
+                       lists_ready ? s_.attn_counts : nullptr);
+        }
+      };
+      // Deep prompt rows select without the score matrix, a sweep over the
+      // keys per kSelectDeepRows rows instead of per score-scratch chunk;
+      // the rows it hands back finish on the ordinary path.
+      const bool deep =
+          s_.select_deep != nullptr && n_tokens > kVecBatch &&
+          (start_pos + n_tokens) / c.compress_ratio >= kSelectDeepMinBlocks &&
+          c.indexer_heads == 4 && c.indexer_head_dim == 128;
+      for (std::uint32_t d0 = first_query; deep && d0 < n_tokens;
+           d0 += kSelectDeepRows) {
+        const std::uint32_t rows = std::min(kSelectDeepRows, n_tokens - d0);
+        const SelectDeepScratch scratch = SelectDeepLayout(s_.select_deep, rows);
+        SelectBlocksDeep(
+            s_.iq + static_cast<std::size_t>(d0) * c.indexer_heads *
+                        c.indexer_head_dim,
+            s.block_k, s_.mask + static_cast<std::size_t>(d0) * mask_words_,
+            scratch, rows, pos, d0, c.compress_ratio, selection_budget,
+            mask_words_, max_blocks, (start_pos + d0 + rows) / c.compress_ratio,
+            stream_);
+        select(d0, rows, &scratch);
       }
-    };
-    // Deep prompt rows select without the score matrix, a sweep over the
-    // keys per kSelectDeepRows rows instead of per score-scratch chunk;
-    // the rows it hands back finish on the ordinary path.
-    const bool deep =
-        s_.select_deep != nullptr && n_tokens > kVecBatch &&
-        (start_pos + n_tokens) / c.compress_ratio >= kSelectDeepMinBlocks &&
-        c.indexer_heads == 4 && c.indexer_head_dim == 128;
-    for (std::uint32_t d0 = first_query; deep && d0 < n_tokens;
-         d0 += kSelectDeepRows) {
-      const std::uint32_t rows = std::min(kSelectDeepRows, n_tokens - d0);
-      const SelectDeepScratch scratch = SelectDeepLayout(s_.select_deep, rows);
-      SelectBlocksDeep(
-          s_.iq + static_cast<std::size_t>(d0) * c.indexer_heads *
-                      c.indexer_head_dim,
-          s.block_k, s_.mask + static_cast<std::size_t>(d0) * mask_words_,
-          scratch, rows, pos, d0, c.compress_ratio,
-          c.indexer_top_k / c.compress_ratio, mask_words_, max_blocks,
-          (start_pos + d0 + rows) / c.compress_ratio, stream_);
-      select(d0, rows, &scratch);
+      if (!deep)
+        select(first_query, n_tokens - first_query, nullptr);
+      if (store_stride) {
+        StrideMaskStore(s.stride_mask,
+                        s_.mask + std::size_t{n_tokens - 1} * mask_words_,
+                        mask_words_, stream_);
+        StrideMaskAddRecent(s_.mask, pos, n_tokens, c.compress_ratio,
+                            mask_words_, max_blocks, stride_recent, stream_);
+      }
+      mask = s_.mask;
     }
-    if (!deep)
-      select(first_query, n_tokens - first_query, nullptr);
-    mask = s_.mask;
   }
   if (side_qkv && !JoinSide(error_msg))
     return false;
@@ -2064,9 +2114,10 @@ bool Executor::DefaultAttention(
   // first: it is the launch that can be refused.
   const auto attend = [&](std::uint32_t first, std::uint32_t rows, bool last) {
     const std::uint32_t pos = start_pos + first;
-    const std::uint32_t dense_rows = mask != nullptr && pos < c.indexer_top_k
-                                         ? std::min(rows, c.indexer_top_k - pos)
-                                         : 0;
+    const std::uint32_t dense_rows =
+        mask != nullptr && pos < sparse_top_k
+            ? std::min(rows, sparse_top_k - pos)
+            : 0;
     const auto at = [&](std::uint32_t row) {
       return std::size_t{first + row} * heads.AttentionQDim();
     };
@@ -2078,13 +2129,13 @@ bool Executor::DefaultAttention(
                      : nullptr,
                 mask_words_, s_.ctx + at(dense_rows), rows - dense_rows,
                 pos + dense_rows, heads.attn, heads.attn_kv, heads.attn_dim,
-                c.compress_ratio, stream_, last)) &&
+                c.compress_ratio, stream_, last, options_.kv_int8)) &&
            (dense_rows == 0 || (last && dense_rows != rows) ||
             WmmaCausalAttention(s_.q + at(0), s_.attn_gate + at(0), s.k_cache,
                                 s.v_cache, nullptr, mask_words_, s_.ctx + at(0),
                                 dense_rows, pos, heads.attn, heads.attn_kv,
                                 heads.attn_dim, c.compress_ratio, stream_,
-                                last));
+                                last, options_.kv_int8));
   };
   // One launch groups the sparse queries in fours from the first one past
   // the dense rows; a checkpoint there or a multiple of four after it (or
@@ -2092,8 +2143,8 @@ bool Executor::DefaultAttention(
   // the segments below are not needed (four launches per layer at 8K cost
   // their tails).
   const std::uint32_t sparse_first =
-      mask != nullptr && start_pos < c.indexer_top_k
-          ? std::min(n_tokens, c.indexer_top_k - start_pos)
+      mask != nullptr && start_pos < sparse_top_k
+          ? std::min(n_tokens, sparse_top_k - start_pos)
           : 0;
   bool aligned_checkpoints = true;
   for (std::uint32_t i = 0; i < checkpoints.count; ++i) {
@@ -2169,9 +2220,9 @@ bool Executor::DefaultAttention(
       split ? s_.attn_partials : nullptr, kAttnSplits, n_tokens, pos,
       heads.attn, heads.attn_kv, heads.attn_dim, c.compress_ratio, stream_,
       split ? s_.attn_lists : nullptr, split ? s_.attn_counts : nullptr,
-      c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
-      c.indexer_top_k, lists_ready, merge_gate ? s_.attn_gate : nullptr,
-      merge_gate ? s_.ctx_q8_1 : nullptr);
+      sparse_budget, sparse_top_k, lists_ready,
+      merge_gate ? s_.attn_gate : nullptr,
+      merge_gate ? s_.ctx_q8_1 : nullptr, options_.kv_int8);
   attn_lap(2);
   const std::size_t ctx_count = static_cast<std::size_t>(n_tokens) * q_dim;
   // A decode batch's output projection reads the gate's Q8_1 rows.
@@ -2200,8 +2251,7 @@ Executor::AttentionBytes Executor::BatchAttentionSize() const {
                                                  sizeof(AttentionBatchSession),
           rows * c.num_heads * kAttnSplits * (c.head_dim + 2) * sizeof(float),
           c.compress_ratio == 0 ? 0
-                                : rows * (c.indexer_top_k / c.compress_ratio) *
-                                      sizeof(std::uint32_t),
+                                : rows * SparseBudget() * sizeof(std::uint32_t),
           rows * sizeof(std::uint32_t)};
 }
 
@@ -2288,7 +2338,8 @@ void Executor::BatchAttention(const DeviceLayer& l, std::uint32_t il,
   (void)PrepareAttentionBatch(
       base.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
       base.q, base.attn_gate, rows, heads.attn, heads.attn_kv, heads.attn_dim,
-      c.rotary_dim, c.rope_theta, c.rms_eps, table, stream_);
+      c.rotary_dim, c.rope_theta, c.rms_eps, table, stream_,
+      options_.kv_int8);
   (void)SmallGemmWholeRows(l.indexer_k.data, SmallType(l.indexer_k.type),
                            base.mixed, base.ik, rows, l.indexer_k.rows,
                            l.indexer_k.cols, stream_);
@@ -2301,8 +2352,8 @@ void Executor::BatchAttention(const DeviceLayer& l, std::uint32_t il,
                            c.rope_theta, c.rms_eps, capacity, table, stream_);
     AttentionBatch(base.q, nullptr, mask_words_, base.ctx, attn_batch_partials_,
                    kAttnSplits, rows, heads.attn, heads.attn_kv, heads.attn_dim,
-                   c.compress_ratio, nullptr, nullptr, 0, c.indexer_top_k,
-                   table, stream_);
+                   c.compress_ratio, nullptr, nullptr, 0, SparseTopK(),
+                   table, stream_, options_.kv_int8);
     SigmoidMul(base.ctx, base.attn_gate,
                std::size_t{rows} * heads.AttentionQDim(), stream_);
     return;
@@ -2321,14 +2372,15 @@ void Executor::BatchAttention(const DeviceLayer& l, std::uint32_t il,
   const std::uint32_t blocks =
       (max_context + c.compress_ratio - 1) / c.compress_ratio;
   const std::uint32_t max_blocks = (blocks + 31) / 32 * 32;
-  const std::uint32_t budget = c.indexer_top_k / c.compress_ratio;
+  const std::uint32_t budget = SparseBudget();
+  const std::uint32_t top_k = SparseTopK();
   SelectBlocksBatch(base.iq, base.mask, s_.scores, rows, c.indexer_heads,
                     c.indexer_head_dim, c.compress_ratio, budget, mask_words_,
                     max_blocks, table, stream_);
   AttentionBatch(base.q, base.mask, mask_words_, base.ctx, attn_batch_partials_,
                  kAttnSplits, rows, heads.attn, heads.attn_kv, heads.attn_dim,
                  c.compress_ratio, attn_batch_lists_, attn_batch_counts_,
-                 budget, c.indexer_top_k, table, stream_);
+                 budget, top_k, table, stream_, options_.kv_int8);
   SigmoidMul(base.ctx, base.attn_gate,
              std::size_t{rows} * heads.AttentionQDim(), stream_);
 }

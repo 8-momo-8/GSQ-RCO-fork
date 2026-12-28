@@ -201,10 +201,11 @@ std::shared_ptr<Model> Model::Load(
       setenv("GUFO_MTP_ALONE_GATE", "0.50", 1);
     if (std::getenv("GUFO_MTP_SAMPLED_GATE") == nullptr)
       setenv("GUFO_MTP_SAMPLED_GATE", "0.50", 1);
-    std::uint32_t used = 4;
+    std::uint32_t used = m->weights_->config.num_experts_used;
     if (const char* forced = std::getenv("GUFO_FAST_EXPERTS")) {
       const int value = std::atoi(forced);
-      if (value > 0 && static_cast<std::uint32_t>(value) <= m->weights_->config.num_experts)
+      if (value > 0 &&
+          static_cast<std::uint32_t>(value) <= m->weights_->config.num_experts)
         used = static_cast<std::uint32_t>(value);
     }
     if (used < m->weights_->config.num_experts_used) {
@@ -397,6 +398,24 @@ Model::ExecutorSetup Model::SetUpExecutor() const {
   exec.text_lora = SupportsTextLora();
   exec.mixed_lora = exec.text_lora && builtin_traversal_ &&
                     options_.traits->TextLoraSites().mixed_decode;
+  if (options_.fast_mode) {
+    exec.fast_mode = true;
+    const auto env_u32 = [](const char* name, std::uint32_t fallback) {
+      const char* value = std::getenv(name);
+      if (value == nullptr || *value == '\0')
+        return fallback;
+      const long parsed = std::strtol(value, nullptr, 10);
+      return parsed > 0 && parsed <= 1048576
+                 ? static_cast<std::uint32_t>(parsed)
+                 : fallback;
+    };
+    exec.sparse_top_k = env_u32("GUFO_FAST_SPARSE_TOPK", 0);
+    exec.kv_stride = std::max<std::uint32_t>(
+        1, env_u32("GUFO_FAST_KV_STRIDE", exec.kv_stride));
+    const char* kv8 = std::getenv("GUFO_FAST_KV_INT8");
+    exec.kv_int8 = kv8 != nullptr && kv8[0] != '0' && kv8[0] != '\0';
+    exec.kv_recent = env_u32("GUFO_FAST_KV_RECENT", 0);
+  }
   return setup;
 }
 

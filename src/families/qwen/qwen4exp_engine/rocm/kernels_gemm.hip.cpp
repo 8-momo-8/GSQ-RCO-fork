@@ -862,6 +862,7 @@ struct AttentionProjectionOutput {
   YarnRope yarn;
   /// KV heads of the projection: both, or a TP2 rank's one.
   unsigned kv_heads = 2;
+  bool kv_int8 = false;
 };
 
 /// Dense F16 WMMA GEMM over Q8_0 or F16 weights: block = BM rows x BN tokens,
@@ -1459,20 +1460,51 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
             v[0] = lo;
             v[1] = hi;
           }
+          if (attention.kv_int8 && !query && !gate) {
+            constexpr unsigned blocks = KvI8Blocks(dim);
+            const std::size_t row_stride =
+                KvI8RowBytes(attention.kv_heads, dim);
+            auto* rows = reinterpret_cast<std::uint8_t*>(
+                key ? attention.keys : attention.values);
+            auto* row = rows + std::size_t{*attention.position + tok} *
+                                  row_stride;
+            __half hs[blocks];
 #pragma unroll
-          for (unsigned c = 0; c < 8; ++c) {
-            const unsigned col = c * 32 + lane_id;
-            if (query)
-              attention.query[tok * width + head * dim + col] = v[c];
-            else if (gate)
-              attention.gate[tok * width + head * dim + col] = v[c];
-            else if (key)
-              attention.keys[std::size_t(*attention.position + tok) * kvwidth +
-                             head * dim + col] = __float2half_rn(v[c]);
-            else
-              attention
-                  .values[std::size_t(*attention.position + tok) * kvwidth +
-                          head * dim + col] = __float2half_rn(v[c]);
+            for (unsigned b = 0; b < blocks; ++b) {
+              float amax = fmaxf(fabsf(v[2 * b]), fabsf(v[2 * b + 1]));
+#pragma unroll
+              for (int offset = 16; offset > 0; offset >>= 1)
+                amax = fmaxf(amax, XorLane(amax, offset));
+              hs[b] = KvI8ScaleHalf(amax);
+            }
+            if (lane_id == 0) {
+#pragma unroll
+              for (unsigned b = 0; b < blocks; ++b)
+                *reinterpret_cast<__half*>(
+                    row + kvwidth + (head * blocks + b) * 2) = hs[b];
+            }
+#pragma unroll
+            for (unsigned c = 0; c < 8; ++c) {
+              const unsigned col = c * 32 + lane_id;
+              row[head * dim + col] = static_cast<std::uint8_t>(
+                  KvI8Quant(v[c], __half2float(hs[c >> 1])));
+            }
+          } else {
+#pragma unroll
+            for (unsigned c = 0; c < 8; ++c) {
+              const unsigned col = c * 32 + lane_id;
+              if (query)
+                attention.query[tok * width + head * dim + col] = v[c];
+              else if (gate)
+                attention.gate[tok * width + head * dim + col] = v[c];
+              else if (key)
+                attention.keys[std::size_t(*attention.position + tok) * kvwidth +
+                               head * dim + col] = __float2half_rn(v[c]);
+              else
+                attention
+                    .values[std::size_t(*attention.position + tok) * kvwidth +
+                            head * dim + col] = __float2half_rn(v[c]);
+            }
           }
         }
       }
@@ -1760,7 +1792,8 @@ bool AttentionF16GemmImpl(
     __half* values, std::uint32_t n_tokens, const std::uint32_t* position,
     float theta, float eps, std::uint32_t heads, std::uint32_t hidden,
     hipStream_t stream, const qwen::vision::DeviceRope* rope,
-    const YarnRope& yarn, std::uint32_t kv_heads, std::size_t input_stride) {
+    const YarnRope& yarn, std::uint32_t kv_heads, std::size_t input_stride,
+    bool kv_int8) {
   // Every query head with both KV heads, or a TP2 rank's half with one.
   if (!AnyKnownGeometry([&](const Geometry& g) {
         return (kv_heads == 2 && heads == g.heads) ||
@@ -1773,7 +1806,8 @@ bool AttentionF16GemmImpl(
     return false;
   const AttentionProjectionOutput output{q_gamma, k_gamma, query,    gate,
                                          keys,    values,  position, theta,
-                                         eps,     rope,    yarn,     kv_heads};
+                                         eps,     rope,    yarn,     kv_heads,
+                                         kv_int8};
   // One 256-row tile per query, gate, key or value head (52; 26 on a TP2
   // rank). Row tiles of one token tile are grouped in launch order to share
   // each activation tile's read: six rows for 36-tile Qwen4, otherwise four
@@ -1841,11 +1875,11 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       std::uint32_t hidden, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope,
                       const YarnRope& yarn, std::uint32_t kv_heads,
-                      std::size_t input_stride) {
+                      std::size_t input_stride, bool kv_int8) {
   return AttentionF16GemmImpl<0>(weights, input, q_gamma, k_gamma, query, gate,
                                  keys, values, n_tokens, position, theta, eps,
                                  heads, hidden, stream, rope, yarn, kv_heads,
-                                 input_stride);
+                                 input_stride, kv_int8);
 }
 
 bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
@@ -1856,12 +1890,12 @@ bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
                       std::uint32_t heads, std::uint32_t hidden,
                       hipStream_t stream, const qwen::vision::DeviceRope* rope,
                       const YarnRope& yarn, std::uint32_t kv_heads,
-                      std::size_t input_stride) {
+                      std::size_t input_stride, bool kv_int8) {
   return WithDenseWeights(weights_format, [&]<int kW>() {
     return AttentionF16GemmImpl<kW>(weights, input, q_gamma, k_gamma, query,
                                     gate, keys, values, n_tokens, position,
                                     theta, eps, heads, hidden, stream, rope,
-                                    yarn, kv_heads, input_stride);
+                                    yarn, kv_heads, input_stride, kv_int8);
   });
 }
 

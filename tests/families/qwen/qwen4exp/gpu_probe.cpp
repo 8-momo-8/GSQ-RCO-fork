@@ -372,7 +372,7 @@ int main(int argc, char** argv) {
     weights->config.rope_scaling = scaling;
   }
   if (fast_mode) {
-    std::uint32_t used = 4;
+    std::uint32_t used = weights->config.num_experts_used;
     if (const char* forced = std::getenv("GUFO_FAST_EXPERTS")) {
       const int value = std::atoi(forced);
       if (value > 0 &&
@@ -457,6 +457,24 @@ int main(int argc, char** argv) {
   options.ops = &QWEN4EXP_PROBE_MODEL_NS::rocm::Ops();
   options.bf16_prefill_residual =
       QWEN4EXP_PROBE_MODEL_NS::Traits().bf16_prefill_residual();
+  if (fast_mode) {
+    options.fast_mode = true;
+    const auto env_u32 = [](const char* name, std::uint32_t fallback) {
+      const char* value = std::getenv(name);
+      if (value == nullptr || *value == '\0')
+        return fallback;
+      const long parsed = std::strtol(value, nullptr, 10);
+      return parsed > 0 && parsed <= 1048576
+                 ? static_cast<std::uint32_t>(parsed)
+                 : fallback;
+    };
+    options.sparse_top_k = env_u32("GUFO_FAST_SPARSE_TOPK", 0);
+    options.kv_stride =
+        std::max<std::uint32_t>(1, env_u32("GUFO_FAST_KV_STRIDE", 1));
+    const char* kv8 = std::getenv("GUFO_FAST_KV_INT8");
+    options.kv_int8 = kv8 != nullptr && kv8[0] != '0' && kv8[0] != '\0';
+    options.kv_recent = env_u32("GUFO_FAST_KV_RECENT", 0);
+  }
   auto executor =
       q::rocm::Executor::Create(*device, ngram.get(), options, &error);
   if (!executor) {

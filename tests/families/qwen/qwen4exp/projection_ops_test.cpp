@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -358,6 +359,121 @@ void CheckAttentionProjection(
             "attention fusion changed rounding, cache boundaries or replay");
     }
   }
+  // Int8 cache layout: the fused projection and PrepareAttention must agree
+  // on queries/gates and stay within quantization error of the fp16 cache.
+  {
+    const std::uint32_t i8_stride = q::KvInt8RowBytes(kv_heads, 256);
+    const std::size_t i8_rows = std::size_t(start) + batch;
+    const std::size_t i8_bytes = 16 + i8_rows * i8_stride + 16;
+    void* expected8[2] = {buffers.Make(i8_bytes), buffers.Make(i8_bytes)};
+    void* actual8[2] = {buffers.Make(i8_bytes), buffers.Make(i8_bytes)};
+    const auto row_ptr = [](void* base) {
+      return reinterpret_cast<__half*>(static_cast<std::uint8_t*>(base) + 16);
+    };
+    if (!q::PrepareAttention(
+            projected, rows, device_gamma, device_gamma + 256,
+            static_cast<float*>(expected[0]) + 8,
+            static_cast<float*>(expected[1]) + 8, row_ptr(expected8[0]),
+            row_ptr(expected8[1]), batch, heads, kv_heads, 256, 64, position,
+            1e7F, 1e-6F, nullptr, nullptr, false, yarn, {}, true))
+      throw std::runtime_error(
+          "int8 attention preparation rejected the model shape");
+    if (!q::AttentionF16Gemm(
+            weights, input, device_gamma, device_gamma + 256,
+            static_cast<float*>(actual[0]) + 8,
+            static_cast<float*>(actual[1]) + 8, row_ptr(actual8[0]),
+            row_ptr(actual8[1]), batch, position, 1e7F, 1e-6F, heads, 2560,
+            nullptr, nullptr, yarn, kv_heads, 0, true))
+      throw std::runtime_error(
+          "int8 attention fusion rejected the model shape");
+    CheckHip(hipDeviceSynchronize(), "int8 attention fusion wait");
+    for (unsigned i = 0; i < 2; ++i) {
+      std::vector<std::byte> a(query_bytes), b(query_bytes);
+      CheckHip(hipMemcpy(a.data(), expected[i], query_bytes,
+                         hipMemcpyDeviceToHost),
+               "int8 attention reference download");
+      CheckHip(hipMemcpy(b.data(), actual[i], query_bytes,
+                         hipMemcpyDeviceToHost),
+               "int8 attention output download");
+      if (a != b)
+        throw std::runtime_error(
+            "int8 attention fusion changed queries or gates");
+    }
+    const std::uint32_t blocks = q::KvInt8Blocks(256);
+    const auto dequant = [&](void* base) {
+      void* row0 = row_ptr(base);
+      std::vector<std::uint8_t> raw(i8_rows * i8_stride);
+      CheckHip(hipMemcpy(raw.data(), row0, raw.size(), hipMemcpyDeviceToHost),
+               "int8 cache download");
+      std::vector<float> out(i8_rows * kv_heads * 256, 0.0F);
+      for (std::size_t r = 0; r < i8_rows; ++r) {
+        const auto* row = raw.data() + r * i8_stride;
+        for (std::uint32_t h = 0; h < kv_heads; ++h) {
+          for (std::uint32_t c = 0; c < 256; ++c) {
+            const std::uint32_t blk = c / 64;
+            __half scale;
+            std::memcpy(&scale,
+                        row + kv_heads * 256 + (h * blocks + blk) * 2, 2);
+            const auto qv = static_cast<std::int8_t>(row[h * 256 + c]);
+            out[r * kv_heads * 256 + h * 256 + c] =
+                float(qv) * __half2float(scale);
+          }
+        }
+      }
+      return out;
+    };
+    const auto exp_k = dequant(expected8[0]);
+    const auto exp_v = dequant(expected8[1]);
+    const auto act_k = dequant(actual8[0]);
+    const auto act_v = dequant(actual8[1]);
+    std::vector<__half> ref_k(i8_rows * kv_heads * 256),
+        ref_v(i8_rows * kv_heads * 256);
+    CheckHip(hipMemcpy(ref_k.data(), static_cast<__half*>(expected[2]) + 8,
+                       ref_k.size() * sizeof(__half), hipMemcpyDeviceToHost),
+             "fp16 reference k download");
+    CheckHip(hipMemcpy(ref_v.data(), static_cast<__half*>(expected[3]) + 8,
+                       ref_v.size() * sizeof(__half), hipMemcpyDeviceToHost),
+             "fp16 reference v download");
+    double gap_exp = 0.0, gap_act = 0.0, magnitude = 0.0;
+    const std::size_t first = std::size_t(start) * kv_heads * 256;
+    for (std::size_t i = first; i < ref_k.size(); ++i) {
+      const double rk = __half2float(ref_k[i]);
+      const double rv = __half2float(ref_v[i]);
+      magnitude = std::max({magnitude, std::abs(rk), std::abs(rv)});
+      gap_exp = std::max({gap_exp, std::abs(double(exp_k[i]) - rk),
+                          std::abs(double(exp_v[i]) - rv)});
+      gap_act = std::max({gap_act, std::abs(double(act_k[i]) - rk),
+                          std::abs(double(act_v[i]) - rv)});
+    }
+    const double tolerance = 0.006 * magnitude + 1e-3;
+    if (gap_exp > tolerance || gap_act > tolerance)
+      throw std::runtime_error("int8 attention cache diverged from reference");
+    for (unsigned i = 0; i < 2; ++i) {
+      for (void* buffer : {expected8[i], actual8[i]}) {
+        std::array<std::uint8_t, 16> before{}, after{};
+        before.fill(0xA5);
+        after.fill(0xA5);
+        std::array<std::uint8_t, 16> got_before{}, got_after{};
+        const auto bytes = static_cast<std::uint8_t*>(buffer);
+        CheckHip(hipMemcpy(got_before.data(), bytes, 16,
+                           hipMemcpyDeviceToHost),
+                 "int8 guard head download");
+        CheckHip(hipMemcpy(got_after.data(), bytes + i8_bytes - 16, 16,
+                           hipMemcpyDeviceToHost),
+                 "int8 guard tail download");
+        if (got_before != before || got_after != after)
+          throw std::runtime_error("int8 attention cache overwrote its guard");
+      }
+    }
+    if (q::AttentionF16Gemm(weights, input, device_gamma, device_gamma + 256,
+                            static_cast<float*>(actual[0]) + 8,
+                            static_cast<float*>(actual[1]) + 8,
+                            row_ptr(actual8[0]), row_ptr(actual8[1]), 0,
+                            position, 1e7F, 1e-6F, heads, 2560, nullptr,
+                            nullptr, yarn, kv_heads, 0, true))
+      throw std::runtime_error(
+          "int8 attention fusion accepted an empty batch");
+  }
   if (q::AttentionF16Gemm(weights, input, device_gamma, device_gamma + 256,
                           static_cast<float*>(actual[0]) + 8,
                           static_cast<float*>(actual[1]) + 8,
@@ -370,7 +486,8 @@ void CheckAttentionProjection(
   CheckHip(hipGraphDestroy(graph), "attention graph definition free");
   CheckHip(hipStreamDestroy(stream), "attention stream free");
   std::cout << "fused attention projection yarn=" << yarn.enabled
-            << ": exact against PrepareAttention, including replay\n";
+            << ": exact against PrepareAttention, including replay"
+            << ", int8 cache verified\n";
 }
 
 void CheckHcDownProjection(const void* w, const void* tiled,

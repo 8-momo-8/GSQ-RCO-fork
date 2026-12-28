@@ -29,7 +29,48 @@ All measurements below are on **Ryzen AI MAX+ 395 + Radeon 8060S (`gfx1151`)**, 
 
 ---
 
-## Latest results — fast mode (2026-12-21)
+## Fast-mode quality preset and KV compression (2026-12-28)
+
+`--qwen4-fast` now defaults to the **quality preset**: all routed experts (8), the artifact's exact dense weights, Q4_K routed-expert gate/up only, and the tuned MTP gates. Q4_K/Q6_K dense decode copies are opt-in with `GUFO_FAST_DENSE=1`. The older 4-expert fast4 campaign below is still reachable with `GUFO_FAST_EXPERTS=4 GUFO_FAST_DENSE=1 GUFO_FAST_LOWBIT=1`.
+
+**Quality against exact GPU (317 decode steps):**
+
+| Config | Short probe (344 prompt tokens) | Long probe (4,117 prompt tokens) |
+|---|---:|---:|
+| Quality preset (`EXPERTS=8 DENSE=0 LOWBIT=1`) | 98.42% top-1, KL 0.00224 | 97.16% top-1, KL 0.00178 |
+| Quality preset + exact gate/up (`LOWBIT=0`) | 100.00% top-1, KL 0 | 100.00% top-1, KL 0 |
+| Quality preset + int8 KV | 95.58% top-1, KL 0.01181 | 95.27% top-1, KL 0.01405 |
+| Quality preset + StrideKV 4 | — | 95.27% top-1, KL 0.01170 |
+| Quality preset + int8 KV + StrideKV 4 (recent 128 blocks default) | — | 95.90% top-1, KL 0.01615 |
+| Quality preset + int8 KV + StrideKV 4 (`RECENT=32`) | — | 93.69% top-1, KL 0.01536 |
+
+The 128-block recent window is 512 tokens at Qwen4's compress ratio 4. StrideKV/int8 KV are opt-in; on the long probe they do not show a meaningful single-stream speed gain (at depth 32,768 MTP: 216.50 vs 216.42 t/s, AR: 68.12 vs 69.11 t/s), so their main value is KV memory capacity and the code remains available for indexer-bound or long-context concurrency cases.
+
+**NPU prefill (two-bank, pp8192, MTP decode):**
+
+| Mode | pp8192 | MTP tg128 | AR tg128 |
+|---|---:|---:|---:|
+| Exact | 4233 t/s | 101.7 t/s | — |
+| Quality preset | 4240 t/s | 106.1 t/s | 67.0 t/s |
+| Quality preset + int8 KV + StrideKV 4 | 4109 t/s | 151.0 t/s* | — |
+
+\* Includes prompt lookup (67/67 accepted) and a different generated token sequence; not a clean isolated speedup.
+
+**NPU prefill quality on a 12,351-token prompt (first 8,192 tokens through NPU two-bank, 317 decode steps, vs GPU exact):**
+
+| Comparison | Top-1 | KL mean |
+|---|---:|---:|
+| Exact NPU vs exact GPU | 96.85% | 0.01281 |
+| Quality preset GPU vs exact GPU | 99.37% | 0.00157 |
+| Quality preset NPU vs exact GPU | 96.53% | 0.01366 |
+| Quality preset NPU vs exact NPU | 97.79% | 0.00169 |
+| Quality + int8 + StrideKV 4 NPU vs quality NPU (`RECENT=32`) | 95.27% | 0.01601 |
+
+NPU two-bank block-float activations account for most of the GPU-vs-NPU logit difference; one-bank (`GUFO_TWO_BANK=0`) lowers KL mean to 0.00843 at 3855 t/s pp8192. `GUFO_NPU_TB_HILO=1` was tested and rejected: no quality gain (96.53% top-1 vs exact GPU) and pp8192 fell to 3283 t/s.
+
+---
+
+## Historical results — fast4 campaign (2026-12-21)
 
 ### Headline performance
 
@@ -94,7 +135,7 @@ Fast2       ██████████████████████�
 
 ### Full exact vs fast4 validation (2026-12-21)
 
-Full campaign: `gufo bench` in-process, the [Strix Halo benchmark suite](https://strix.jreb.nl/) (matched HTTP speed, C2/C4/C8/C16 concurrency, long-context C8, complete-task trials, and KLD v1), HumanEval/GSM8K/MATH-500/MMLU, and real OpenCode tool-use tasks. Fast mode here means `--qwen4-fast` with its default 4 routed experts. NPU prefill was enabled (whole two-bank).
+Full campaign: `gufo bench` in-process, the [Strix Halo benchmark suite](https://strix.jreb.nl/) (matched HTTP speed, C2/C4/C8/C16 concurrency, long-context C8, complete-task trials, and KLD v1), HumanEval/GSM8K/MATH-500/MMLU, and real OpenCode tool-use tasks. Fast mode here means the legacy fast4 preset (`--qwen4-fast` with 4 routed experts and Q4_K dense copies, now `GUFO_FAST_EXPERTS=4 GUFO_FAST_DENSE=1`). NPU prefill was enabled (whole two-bank).
 
 **In-process `gufo bench` (NPU on; pp AR / tg MTP, tok/s):**
 
@@ -177,17 +218,20 @@ Short-prompt fast-mode request (37 prompt tokens, 128 generated, temp 1): **104.
 
 Opt-in flag; exact behavior is unchanged when omitted.
 
-What it enables:
-- Q4_K dense projections for narrow decode/verification rows
-- Q4_K routed-expert gate/up re-encodes
-- Reduced routed-expert count: default **4** (exact top-8 reference mass preserved)
-- MTP greedy and sampled gates lowered to `0.50`
-- Keeps the full Q8 output head for better quality
+What it enables by default (quality preset):
+- All routed experts from the artifact (currently 8 for Qwen4; no routing loss)
+- Exact artifact dense weights (the optional Q4_K/Q6_K dense decode copy is off by default)
+- Q4_K routed-expert gate/up re-encodes; routed down stays at its artifact encoding
+- Tuned MTP greedy/sampled gates (`0.50`) and the full Q8 output head
 
 Tuning:
-- `GUFO_FAST_EXPERTS=N` — routed experts per token (default 4; 3 trades decode speed/quality for pp16384 >5000; 2 is low quality)
-- `GUFO_NPU_SHEXP=1` — optional shared-expert NPU offload (small prefill effect)
-- `GUFO_NPU_DIR=tools/npu` — enables NPU whole-projection two-bank prefill
+- `GUFO_FAST_EXPERTS=N` — routed experts per token (default: artifact count, 8; set 4 with `GUFO_FAST_DENSE=1` for the legacy fast4 speed preset; 3/2 lower quality further)
+- `GUFO_FAST_DENSE=1` — enable Q4_K dense decode copies (`GUFO_FAST_DENSE_TYPE=Q6_K` selects Q6_K; `_INCLUDE`/`_EXCLUDE` filter tensor names); off by default for quality and lower RAM
+- `GUFO_FAST_LOWBIT=0` — keep expert gate/up exact (100% top-1 vs exact GPU, slightly slower); `GUFO_FAST_LOWBIT_DOWN=1` re-enables the lossy Q4_K down experiment
+- `GUFO_FAST_KV_INT8=1` — per-64-block scale int8 KV cache rows (528 B vs 1024 B for 2×256 heads); halves KV capacity
+- `GUFO_FAST_KV_STRIDE=N` / `GUFO_FAST_KV_RECENT=N` — StrideKV narrow-decode selection refresh cadence and recent-block window (default stride 1 = off; with stride > 1 the recent window defaults to the allowed maximum, 128 blocks = 512 tokens)
+- `GUFO_FAST_SPARSE_TOPK=N` — override the sparse selection token budget (must be a multiple of compress ratio 4)
+- `GUFO_NPU_DIR=tools/npu` — enables NPU whole-projection two-bank prefill; `GUFO_TWO_BANK=0` uses the slower, lower-KL one-bank path; `GUFO_NPU_SHEXP=1` enables optional shared-expert NPU offload
 
 `--qwen4-fast` replaces the earlier `--qwen4-lowbit-dense` option, which has been removed.
 
@@ -242,7 +286,7 @@ export GUFO_NPU_DIR=$PWD/../tools/npu
   --served-model-name PLATO-Q4
 ```
 
-Export `GUFO_FAST_EXPERTS=3` before starting to trade decode speed/quality for >5000 pp16384 prefill. Omit `--qwen4-fast` for exact/default behavior.
+The default fast mode keeps all 8 routed experts and exact dense weights. To trade quality for prefill speed, set `GUFO_FAST_EXPERTS=4 GUFO_FAST_DENSE=1` (legacy fast4) or `GUFO_FAST_EXPERTS=3`; enable `GUFO_FAST_KV_INT8=1` when KV capacity is the limit. Omit `--qwen4-fast` for exact/default behavior.
 
 ---
 
@@ -273,7 +317,8 @@ Export `GUFO_FAST_EXPERTS=3` before starting to trade decode speed/quality for >
 
 ## Known limitations
 
-- Fast mode is lossy: 4-expert default costs +3.5% prefill PPL and measurable decode KL; going to 3/2 experts reaches higher prefill but degrades quality more.
+- Fast mode is lossy when `GUFO_FAST_LOWBIT=1` (the default); on the local probes it keeps 98.42% short / 97.16% long top-1 versus exact. `GUFO_FAST_LOWBIT=0` restores exact GPU logits. Going to 3/2 experts or int8 KV + StrideKV KV compression lowers quality further.
+- NPU two-bank prefill uses block-float activations and differs from GPU exact logits (96.85% top-1 on a 12,351-token probe); `GUFO_TWO_BANK=0` or GPU-only prefill gives stricter parity.
 - Depth-0 sampled decode remains ~107 t/s in-process (~105 served on short prompts), below the 200 t/s target; ~329 t/s is reached only at depth 32k with lookup/DFlash-style working sets.
 - Two-bank NPU prefill uses block-float activations and can differ slightly from GPU-only logits; use `GUFO_TWO_BANK=0` for strict GPU parity.
 - Cold n-gram table reads are storage-IOPS bound; warm page cache is needed for headline prefill rates on large tables.

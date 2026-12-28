@@ -63,7 +63,8 @@ public:
   ContinuationLayout(const Config&, bool mtp, std::uint32_t context,
                      std::uint32_t kept_rows,
                      std::size_t draft_window_bytes = 0,
-                     std::uint32_t trunk_shards = 1);
+                     std::uint32_t trunk_shards = 1,
+                     bool kv_int8 = false);
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;
   }

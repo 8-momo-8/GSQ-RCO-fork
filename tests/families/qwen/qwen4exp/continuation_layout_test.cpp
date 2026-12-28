@@ -147,6 +147,49 @@ void CheckExtendedContext(bool mtp) {
     Reject([&] { (void)layout.Positions(context + 1, 0, context / 4, 0); });
   }
 }
+void CheckInt8Layout(bool mtp) {
+  const auto c = ProductionGeometry();
+  const qfn::ContinuationLayout layout(c, mtp, 100000, 8, 0, 1, true);
+  Require(layout.Components().size() == (mtp ? 130 : 124),
+          "int8 layout changed the component inventory");
+  Require(layout.PrivateBytes() == (mtp ? 119420576 : 119050400),
+          "int8 layout changed private state bytes");
+  for (const auto& component : layout.Components()) {
+    if (component.part == qfn::ContinuationPart::kKey ||
+        component.part == qfn::ContinuationPart::kValue ||
+        component.part == qfn::ContinuationPart::kDraftKey ||
+        component.part == qfn::ContinuationPart::kDraftValue)
+      Require(component.descriptor.row_bytes == 528,
+              "int8 K/V row is not 512 codes plus 16 scale bytes");
+    if (component.part == qfn::ContinuationPart::kPooledKeys ||
+        component.part == qfn::ContinuationPart::kDraftPooledKeys)
+      Require(component.descriptor.row_bytes == 256,
+              "int8 layout changed pooled fp16 key rows");
+  }
+  for (const auto target : {32768U, 100000U}) {
+    const auto draft = mtp ? target - 1 : 0;
+    const auto expected =
+        std::size_t{target} * 12676 + std::size_t{target / 4} * 3072 +
+        (mtp ? std::size_t{draft} * 1056 + std::size_t{draft / 4} * 256 : 0);
+    Require(layout.RowBytes(target, draft, target / 4, draft / 4) == expected,
+            "int8 continuation row byte claim mismatch");
+  }
+  const qfn::ContinuationLayout half(c, mtp, 100000, 8, 0, 2, true);
+  Require(half.Components().size() == layout.Components().size(),
+          "int8 TP layout changed components");
+  for (std::size_t i = 0; i < layout.Components().size(); ++i) {
+    const auto& a = layout.Components()[i];
+    const auto& b = half.Components()[i];
+    const bool split = a.part == qfn::ContinuationPart::kKey ||
+                       a.part == qfn::ContinuationPart::kValue;
+    if (split)
+      Require(b.descriptor.row_bytes == 272,
+              "int8 TP rank K/V row is not 256 codes plus 16 scale bytes");
+    else
+      Require(b.descriptor.row_bytes == a.descriptor.row_bytes,
+              "int8 TP changed a whole component");
+  }
+}
 void CheckBacking(bool mtp, std::uint32_t context, std::uint32_t concurrency,
                   std::size_t ram, std::size_t checkpoints,
                   std::size_t independent_rows) {
@@ -203,6 +246,7 @@ int main() {
     Check(true);
     for (const auto mtp : {false, true}) {
       CheckExtendedContext(mtp);
+      CheckInt8Layout(mtp);
       CheckBacking(mtp, 32768, 2, 8ULL << 30, 32, 2 * 32768);
       CheckBacking(mtp, 32768, 2, 2ULL << 30, 8, 2 * 4096);
       CheckBacking(mtp, 4096, 8, 8ULL << 30, 8, 8 * 4096);

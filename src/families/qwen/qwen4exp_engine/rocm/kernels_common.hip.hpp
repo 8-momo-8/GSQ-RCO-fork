@@ -170,6 +170,81 @@ __device__ __forceinline__ void QuantizeQ8_1Lane(float v, void* y,
   }
 }
 
+/// Int8 KV row layout (mirrors KvInt8HeaderBytes in kernels.hpp): the KV
+/// values occupy kv_heads*d bytes at the row start, followed by one F16 scale
+/// per 64-element block of each KV head padded to 16 bytes.
+__device__ __forceinline__ constexpr std::uint32_t KvI8Blocks(
+    std::uint32_t d) {
+  return (d + 63u) / 64u;
+}
+__device__ __forceinline__ constexpr std::uint32_t KvI8HeaderBytes(
+    std::uint32_t kv_heads, std::uint32_t d) {
+  return (kv_heads * KvI8Blocks(d) * 2u + 15u) & ~15u;
+}
+__device__ __forceinline__ constexpr std::uint32_t KvI8RowBytes(
+    std::uint32_t kv_heads, std::uint32_t d) {
+  return kv_heads * d + KvI8HeaderBytes(kv_heads, d);
+}
+/// Byte offset of a block's F16 scale within an int8 KV row.
+__device__ __forceinline__ constexpr std::uint32_t KvI8ScaleOffset(
+    std::uint32_t kv_heads, std::uint32_t d, std::uint32_t head,
+    std::uint32_t block) {
+  return kv_heads * d +
+         (head * KvI8Blocks(d) + block) * 2u;
+}
+
+__device__ __forceinline__ __half KvI8ScaleHalf(float amax) {
+  return __float2half_rn(amax / 127.0f);
+}
+
+__device__ __forceinline__ std::int8_t KvI8Quant(float v, float scale) {
+  if (scale <= 0.0f)
+    return 0;
+  const float q = rintf(v / scale);
+  return static_cast<std::int8_t>(
+      q > 127.0f ? 127 : (q < -127.0f ? -127 : q));
+}
+
+__device__ __forceinline__ float KvI8Dequant(std::int8_t q, __half scale) {
+  return static_cast<float>(q) * __half2float(scale);
+}
+
+/// Converts eight int8 values from one packed 8-byte load to eight F16
+/// values (one uint4) after applying the head's scale.
+__device__ __forceinline__ uint4 KvI8ToHalf8(uint2 packed, __half scale) {
+  const float s = __half2float(scale);
+  const auto* q = reinterpret_cast<const std::int8_t*>(&packed);
+  uint4 out;
+  out.x = __builtin_bit_cast(
+      std::uint32_t,
+      __floats2half2_rn(static_cast<float>(q[0]) * s,
+                        static_cast<float>(q[1]) * s));
+  out.y = __builtin_bit_cast(
+      std::uint32_t,
+      __floats2half2_rn(static_cast<float>(q[2]) * s,
+                        static_cast<float>(q[3]) * s));
+  out.z = __builtin_bit_cast(
+      std::uint32_t,
+      __floats2half2_rn(static_cast<float>(q[4]) * s,
+                        static_cast<float>(q[5]) * s));
+  out.w = __builtin_bit_cast(
+      std::uint32_t,
+      __floats2half2_rn(static_cast<float>(q[6]) * s,
+                        static_cast<float>(q[7]) * s));
+  return out;
+}
+
+/// Unpacks eight int8 values to floats with a head scale, matching
+/// KvI8ToHalf8's order.
+__device__ __forceinline__ void KvI8Unpack8(uint2 packed, __half scale,
+                                            float* out8) {
+  const float s = __half2float(scale);
+  const auto* q = reinterpret_cast<const std::int8_t*>(&packed);
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    out8[i] = static_cast<float>(q[i]) * s;
+}
+
 __device__ __forceinline__ float Bf16ToF32(std::uint16_t h) {
   return __uint_as_float(static_cast<std::uint32_t>(h) << 16);
 }

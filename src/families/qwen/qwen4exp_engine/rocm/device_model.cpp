@@ -41,6 +41,87 @@ namespace {
 /// activation padding and contribute nothing).
 constexpr std::size_t kTailMargin = 4096;
 
+/// Whether a dense tensor takes fast mode's optional native low-bit decode
+/// copy. It stays off by default so the quality preset keeps the artifact's
+/// exact dense weights and lower RAM use; GUFO_FAST_DENSE=1 enables the copy.
+/// GUFO_FAST_DENSE_INCLUDE / GUFO_FAST_DENSE_EXCLUDE filter it by tensor-name
+/// substring (comma lists).
+bool FastDenseFor(std::string_view name) {
+  const char* all = std::getenv("GUFO_FAST_DENSE");
+  if (all == nullptr || all[0] == '0' || all[0] == '\0')
+    return false;
+  const auto matches = [&](const char* env) {
+    const char* list = std::getenv(env);
+    if (list == nullptr || *list == '\0')
+      return false;
+    std::string_view rest(list);
+    while (!rest.empty()) {
+      const std::size_t comma = rest.find(',');
+      const std::string_view pat = rest.substr(0, comma);
+      if (!pat.empty() && name.find(pat) != std::string_view::npos)
+        return true;
+      if (comma == std::string_view::npos)
+        break;
+      rest.remove_prefix(comma + 1);
+    }
+    return false;
+  };
+  if (const char* incl = std::getenv("GUFO_FAST_DENSE_INCLUDE");
+      incl != nullptr && *incl != '\0' && !matches("GUFO_FAST_DENSE_INCLUDE"))
+    return false;
+  if (matches("GUFO_FAST_DENSE_EXCLUDE"))
+    return false;
+  return true;
+}
+
+/// Encoding of fast mode's optional narrow-decode copy (GUFO_FAST_DENSE=1):
+/// Q4_K by default, or Q6_K when GUFO_FAST_DENSE_TYPE selects it (higher
+/// quality, 23% fewer bytes than Q8_0).
+core::GgmlType FastDenseType() {
+  const char* type = std::getenv("GUFO_FAST_DENSE_TYPE");
+  if (type != nullptr &&
+      (std::string_view(type) == "Q6_K" || std::string_view(type) == "q6_k" ||
+       std::string_view(type) == "q6" || std::string_view(type) == "6"))
+    return core::GgmlType::kQ6_K;
+  return core::GgmlType::kQ4_K;
+}
+
+/// Routed-expert down projections stay at their artifact encoding by default:
+/// requantizing them to Q4_K drops the matched decode probe below 95% top-1.
+/// GUFO_FAST_LOWBIT_DOWN=1 re-enables the Q4_K down copy for experiments.
+bool FastLowbitDown() {
+  const char* value = std::getenv("GUFO_FAST_LOWBIT_DOWN");
+  return value != nullptr && value[0] != '0' && value[0] != '\0';
+}
+
+bool FastLowbitFor(std::string_view name) {
+  const char* all = std::getenv("GUFO_FAST_LOWBIT");
+  if (all != nullptr && (all[0] == '0' || all[0] == '\0'))
+    return false;
+  const auto matches = [&](const char* env) {
+    const char* list = std::getenv(env);
+    if (list == nullptr || *list == '\0')
+      return false;
+    std::string_view rest(list);
+    while (!rest.empty()) {
+      const std::size_t comma = rest.find(',');
+      const std::string_view pat = rest.substr(0, comma);
+      if (!pat.empty() && name.find(pat) != std::string_view::npos)
+        return true;
+      if (comma == std::string_view::npos)
+        break;
+      rest.remove_prefix(comma + 1);
+    }
+    return false;
+  };
+  if (const char* incl = std::getenv("GUFO_FAST_LOWBIT_INCLUDE");
+      incl != nullptr && *incl != '\0' && !matches("GUFO_FAST_LOWBIT_INCLUDE"))
+    return false;
+  if (matches("GUFO_FAST_LOWBIT_EXCLUDE"))
+    return false;
+  return true;
+}
+
 struct Conversion {
   void* source;
   void* destination;
@@ -66,6 +147,13 @@ struct Q4Job {
   std::uint32_t rows;
   std::uint32_t cols;
   core::GgmlType src_type;
+};
+
+struct Q6Job {
+  const void* src;
+  void* native;
+  std::uint32_t rows;
+  std::uint32_t cols;
 };
 
 struct Q4ReplaceJob {
@@ -110,6 +198,7 @@ struct Uploader {
   const Config* config{nullptr};
   bool fast_mode{false};
   std::vector<Q4Job> q4_jobs;
+  std::vector<Q6Job> q6_jobs;
   std::vector<Q4ReplaceJob> q4_replace_jobs;
 
   [[nodiscard]] bool Measuring() const noexcept { return weights == nullptr; }
@@ -244,17 +333,21 @@ struct Uploader {
     return weights->Allocate(pointer, size);
   }
 
-  /// Queue a narrow-decode Q4_K requantization of a Q8_0 dense tensor.
+  /// Queue a narrow-decode low-bit requantization of a Q8_0 dense tensor
+  /// (Q4_K or Q6_K; FastDenseType).
   void AddQ4Native(const TensorRef& t, DeviceTensor& d) {
     const std::string_view name(t.name);
     if (!fast_mode || t.experts != 1 || d.type != core::GgmlType::kQ8_0 ||
         d.cols % 256 != 0 || d.rows == 0 || d.data == nullptr ||
         name.find("ffn_gate_shexp") != std::string_view::npos ||
-        name.find("ffn_up_shexp") != std::string_view::npos) {
+        name.find("ffn_up_shexp") != std::string_view::npos ||
+        !FastDenseFor(name)) {
       return;
     }
+    const bool q6 = FastDenseType() == core::GgmlType::kQ6_K;
+    const std::size_t row_bytes = q6 ? 210 : 144;
     const std::size_t size =
-        static_cast<std::size_t>(d.rows) * (d.cols / 256) * 144;
+        static_cast<std::size_t>(d.rows) * (d.cols / 256) * row_bytes;
     void* ptr = nullptr;
     if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
       FailAllocation(t.name, size + kTailMargin);
@@ -265,9 +358,15 @@ struct Uploader {
     }
     allocations.push_back(ptr);
     bytes += size + kTailMargin;
-    q4_jobs.push_back({d.data, ptr, d.rows, d.cols, core::GgmlType::kQ8_0});
-    d.native = ptr;
-    d.native_type = core::GgmlType::kQ4_K;
+    if (q6) {
+      q6_jobs.push_back({d.data, ptr, d.rows, d.cols});
+      d.native = ptr;
+      d.native_type = core::GgmlType::kQ6_K;
+    } else {
+      q4_jobs.push_back({d.data, ptr, d.rows, d.cols, core::GgmlType::kQ8_0});
+      d.native = ptr;
+      d.native_type = core::GgmlType::kQ4_K;
+    }
   }
 
   /// Replace a routed-expert Q5_K / Q6_K tensor with a Q4_K copy (opt-in
@@ -360,10 +459,13 @@ struct Uploader {
     if (t.type == core::GgmlType::kIQ1_M && t.experts > 1)
       return CopyAsQ8_0(t);
     const std::string_view tensor_name(t.name);
+    const bool gate_up =
+        tensor_name.find("ffn_gate_exps") != std::string_view::npos ||
+        tensor_name.find("ffn_up_exps") != std::string_view::npos;
+    const bool down = tensor_name.find("ffn_down_exps") != std::string_view::npos;
     if (fast_mode && t.experts > 1 && t.cols % 256 == 0 &&
         (t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ6_K) &&
-        (tensor_name.find("ffn_gate_exps") != std::string_view::npos ||
-         tensor_name.find("ffn_up_exps") != std::string_view::npos))
+        (gate_up || (down && FastLowbitDown())) && FastLowbitFor(tensor_name))
       return LowbitExpert(t);
     DeviceTensor d = Copy(t);
     // Wide BF16 projections (the PLE key and value rows) also keep a
@@ -1046,7 +1148,8 @@ struct Uploader {
     if (keep_q8) {
       max_q8_cols = std::max<std::size_t>(max_q8_cols, cols);
       void* q4 = nullptr;
-      const bool want_q4 = fast_mode && cols % 256 == 0;
+      const bool want_q4 =
+          fast_mode && cols % 256 == 0 && FastDenseFor("stacked");
       const std::size_t q4_size =
           static_cast<std::size_t>(rows) * (cols / 256) * 144;
       if (want_q4 &&
@@ -2353,6 +2456,8 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   [[maybe_unused]] const std::size_t kept = up.requested - up.released;
   for (const auto& job : up.q4_jobs)
     QuantizeQ8_0ToQ4K(job.src, job.native, job.rows, job.cols, nullptr);
+  for (const auto& job : up.q6_jobs)
+    QuantizeQ8_0ToQ6K(job.src, job.native, job.rows, job.cols, nullptr);
   for (const auto& job : up.q4_replace_jobs) {
     if (job.src_type == core::GgmlType::kQ5_K)
       QuantizeQ5_KToQ4K(job.src, job.native, job.rows, job.cols, nullptr);

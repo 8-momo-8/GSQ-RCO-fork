@@ -268,7 +268,7 @@ bool Executor::ForwardPair(Session& session,
   auto compute = [&](std::uint32_t start, std::uint32_t count,
                      std::uint32_t prev_blocks, bool* sparse,
                      std::uint32_t* complete, std::uint32_t* pool_grid) {
-    *sparse = c.compress_ratio > 0 && start + count > c.indexer_top_k;
+    *sparse = c.compress_ratio > 0 && start + count > SparseTopK();
     *complete = c.compress_ratio > 0 ? (start + count) / c.compress_ratio : 0;
     *pool_grid =
         *sparse && *complete > prev_blocks ? *complete - prev_blocks : 0;

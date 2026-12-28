@@ -319,6 +319,8 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     return MtpForward(*item.session, item.tokens, item.hidden_row,
                       {.kv_only = item.kv_only, .batch_member = true}, error);
   }
+  for (const auto& item : items)
+    item.session->InvalidateStride();
   for (const auto& item : items) {
     auto& session = *item.session;
     if (!session.Cancelled() && session.continuation_hooks_) {
@@ -429,7 +431,8 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                 l.attn_k_norm.f32(), nullptr, nullptr, session.mtp_.k_cache,
                 session.mtp_.v_cache, n, 0, heads.attn_kv, heads.attn_dim,
                 c.rotary_dim, &session.control_->mtp_position, c.rope_theta,
-                c.rms_eps, stream_, session.vision_input_.rope(), false, yarn_))
+                c.rms_eps, stream_, session.vision_input_.rope(), false, yarn_,
+                {}, options_.kv_int8))
           return Fail(error, "batched MTP cache projection failed");
         StoreRows(base.ik + std::size_t{offsets[i]} * c.indexer_head_dim,
                   session.mtp_.index_k, n, c.indexer_head_dim,
@@ -478,7 +481,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       attention.v_cache = session.mtp_.v_cache;
       attention.index_k = session.mtp_.index_k;
       attention.block_k = session.mtp_.block_k;
-      const bool sparse = session.mtp_.position + n > c.indexer_top_k;
+      const bool sparse = session.mtp_.position + n > SparseTopK();
       const auto complete = (session.mtp_.position + n) / c.compress_ratio;
       const auto pool = complete - session.mtp_.blocks;
       UseYarn(session);
@@ -1379,13 +1382,15 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     max_tokens =
         std::max(max_tokens, static_cast<std::uint32_t>(item.tokens.size()));
     const auto end = item.session->position_ + item.tokens.size();
-    sparse[i] = c.compress_ratio > 0 && end > c.indexer_top_k;
+    sparse[i] = c.compress_ratio > 0 && end > SparseTopK();
     complete[i] = c.compress_ratio > 0 ? end / c.compress_ratio : 0;
   }
   if (rows > scratch_rows_ || rows > BatchLogitRows() ||
       (dflash2() && rows > kWideRows)) {
     return Fail(error, "decode batch exceeds executor capacity");
   }
+  for (const auto& item : items)
+    item.session->InvalidateStride();
   // Up to kScreenRows rows take the head's decode route, which screens
   // (Forward's `screen`).
   std::vector<ScreenItem> screens;
@@ -1458,7 +1463,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       const auto count = std::min(kDecodeRows, n - first);
       const auto start = session.position_ + first;
       const auto end = start + count;
-      const bool seg_sparse = c.compress_ratio > 0 && end > c.indexer_top_k;
+      const bool seg_sparse = c.compress_ratio > 0 && end > SparseTopK();
       const auto seg_complete =
           c.compress_ratio > 0 ? end / c.compress_ratio : 0;
       auto* control = s == 0 ? session.control_ : wide_controls_ + s;

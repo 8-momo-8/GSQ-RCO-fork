@@ -124,7 +124,7 @@ bool DefaultStages::Attention(const StageContext& ctx, const AttentionArgs& a,
       LayerAccess::Device(ctx.layer), a.state, x, out, a.n_tokens, a.pos,
       a.first_block, a.start_pos, a.pool_grid, a.max_context, a.sparse,
       ctx.error, a.last_only, a.projections_ready, a.project_output,
-      a.checkpoints);
+      a.checkpoints, a.stride_reuse, a.stride_store);
 }
 
 bool DefaultStages::LinearAttention(const StageContext& ctx,

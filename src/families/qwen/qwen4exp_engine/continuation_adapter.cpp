@@ -257,7 +257,8 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
                   model_->HasDflash2()
               ? model_->dflash_->WindowBytes()
               : 0,
-          model_ ? model_->device_->tp_world_size() : 1),
+          model_ ? model_->device_->tp_world_size() : 1,
+          model_ ? model_->executor_->KvInt8() : false),
       identity_(std::move(identity)) {
   if ((mode != core::SessionMode::kAutoregressive &&
        mode != core::SessionMode::kSpeculative) ||
@@ -271,6 +272,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   };
   put(2);  // Private components attest the target checkpoint boundary.
   put(Session::kSnapshotPayloadVersion);
+  put(model_ && model_->executor_->KvInt8() ? 1 : 0);
   put(context);
   // (a DFlash2 session's components are the autoregressive ones and its
   // drafter window)
@@ -944,11 +946,20 @@ void ContinuationAdapter::CopyNativeKeys(
                                                       : native.mtp_.block_k);
   const auto* rope = draft ? native.vision_input_.rope()
                            : native.attention_[component.layer].rope;
+  const bool int8 = model_->executor_->KvInt8() &&
+                    (component.part == ContinuationPart::kKey ||
+                     component.part == ContinuationPart::kDraftKey);
   const auto copy = [&](__half* destination) {
-    model_->executor_->CopyNativeKeys(
-        native, rows, static_cast<std::uint32_t>(first),
-        static_cast<std::uint32_t>(end - first), Pool(component.part), rope,
-        destination, stream, draft);
+    if (int8)
+      model_->executor_->CopyNativeKeysInt8(
+          native, rows, static_cast<std::uint32_t>(first),
+          static_cast<std::uint32_t>(end - first), draft, rope, destination,
+          stream);
+    else
+      model_->executor_->CopyNativeKeys(
+          native, rows, static_cast<std::uint32_t>(first),
+          static_cast<std::uint32_t>(end - first), Pool(component.part), rope,
+          destination, stream, draft);
   };
   void* mapped{};
   if (hipHostGetDevicePointer(&mapped, bytes.data(), 0) == hipSuccess &&
@@ -1104,6 +1115,7 @@ bool ContinuationAdapter::Validate(
   native.mtp_.position = metadata.draft;
   native.mtp_.blocks = metadata.draft_blocks;
   native.mtp_.residual_valid = metadata.residual_valid;
+  native.InvalidateStride();
   native.ngram_ = metadata.ngram;
   native.spec_base_ = metadata.target;
   native.spec_tokens_ = 0;

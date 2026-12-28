@@ -611,7 +611,8 @@ static int moe_vector_projection(int weight_type, const void* W,
   const bool by_expert =
       !gated && !W_b && !X_q8 &&
       (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
-       type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
+       type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+       type == GGML_TYPE_Q4_K) &&
       qwen4exp_mmq_moe_down_view(K) && n_expert_used == 1 && n_tokens > 1;
   // Over MMVQ_MAX_BATCH_SIZE tokens, gate/up keeps two counters (multi- and
   // single-token expert groups) and room for every slot in each list.
@@ -930,7 +931,8 @@ extern "C" int qwen4exp_mmq_moe_gated_down_vec(
       (gtype != GGML_TYPE_Q4_K && gtype != GGML_TYPE_Q5_K &&
        gtype != GGML_TYPE_Q6_K && gtype != GGML_TYPE_Q8_0) ||
       (dtype != GGML_TYPE_Q5_1 && dtype != GGML_TYPE_Q8_0 &&
-       dtype != GGML_TYPE_Q5_K && dtype != GGML_TYPE_Q6_K)) {
+       dtype != GGML_TYPE_Q5_K && dtype != GGML_TYPE_Q6_K &&
+       dtype != GGML_TYPE_Q4_K)) {
     fprintf(stderr, "%s: unsupported arguments\n", tag);
     return -1;
   }

@@ -588,6 +588,16 @@ std::int32_t Argmax(std::span<const float> row) {
                                    row.begin());
 }
 
+std::uint32_t EnvU32(const char* name, std::uint32_t fallback) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || *value == '\0')
+    return fallback;
+  const long parsed = std::strtol(value, nullptr, 10);
+  return parsed > 0 && parsed <= 1048576
+             ? static_cast<std::uint32_t>(parsed)
+             : fallback;
+}
+
 void RequireExact(std::span<const float> expected,
                   std::span<const float> actual, const std::string& what) {
   const auto finite = [](float v) { return std::isfinite(v); };
@@ -606,6 +616,9 @@ void DecodeGraphChecks(const Executor& exec) {
   using Access = rocm::ExecutorTestAccess;
   const auto& c = exec.config();
   std::string error;
+  const bool strided =
+      std::getenv("GUFO_TEST_FAST") != nullptr &&
+      EnvU32("GUFO_TEST_KV_STRIDE", 1) > 1;
   // Both decode layouts must replay exactly, whichever one Create picked.
   const bool calibrated = Access::SetDecodeOverlap(exec, false);
   std::cout << "calibrated decode overlap=" << calibrated << '\n';
@@ -650,9 +663,14 @@ void DecodeGraphChecks(const Executor& exec) {
               "eager/replay logits differ: width=" + std::to_string(width) +
                   " pass=" + std::to_string(pass));
           const auto count = Access::Graphs(*replay);
-          if ((pass == 0 && count != 0) || (pass == 1 && count == 0) ||
-              (pass > 1 && count != graphs))
-            throw std::runtime_error("fixture did not warm/capture/replay");
+          if (!strided) {
+            if ((pass == 0 && count != 0) || (pass == 1 && count == 0) ||
+                (pass > 1 && count != graphs))
+              throw std::runtime_error("fixture did not warm/capture/replay");
+          } else if (pass == 3 && count == 0) {
+            throw std::runtime_error(
+                "strided fixture did not capture a decode graph");
+          }
           graphs = count;
         }
         std::cout << "decode graph width=" << width
@@ -1384,7 +1402,111 @@ void RankExpertChecks(const Executor& exec, bool fused) {
   }
 }
 
+void DynamicYarnKvChecks() {
+  auto config = SyntheticConfig();
+  config.context_length = 64;
+  config.rope_scaling = {.factor = 4.0F, .original_context = 64};
+  config.ple_layer = -1;
+  auto model = rocm::DeviceModelTestAccess::Build(config);
+  std::string error;
+  const auto make_exec = [&](bool int8) {
+    return Executor::Create(
+        *model, nullptr,
+        {.ops = &gufo::models::qwen4exp::rocm::testing::OpsForHidden(
+             config.hidden_size),
+         .max_batch = 128U,
+         .max_logit_rows = 1U,
+         .max_speculative = 1U,
+         .max_context = 256U,
+         .kv_int8 = int8},
+        &error);
+  };
+  auto ref = make_exec(false), i8 = make_exec(true);
+  if (!ref || !i8)
+    Throw("dynamic yarn executor", error);
+  const auto vocab = config.vocab_size;
+  std::vector<std::int32_t> tokens(145);
+  for (std::size_t i = 0; i < tokens.size(); ++i)
+    tokens[i] = static_cast<std::int32_t>((i * 37 + 11) % (vocab - 2));
+  const std::array<std::uint32_t, 4> chunks{56U, 8U, 8U, 72U};
+  const auto run = [&](Executor& exec, Session& session,
+                       std::vector<float>* out) {
+    std::size_t offset = 0;
+    for (const auto count : chunks) {
+      const auto end = offset + count;
+      if (!exec.SetYarnFactor(session, exec.YarnLevelFor(end), &error))
+        Throw("dynamic yarn factor", error);
+      if (!exec.Forward(session,
+                        std::span(tokens).subspan(offset, count), 1,
+                        out->data(), Executor::ForwardMode::kPrefill, &error))
+        Throw("dynamic yarn forward", error);
+      offset = end;
+    }
+  };
+  auto ref_session = ref->CreateSession(gufo::core::SessionMode::kAutoregressive,
+                                        256, &error);
+  auto i8_session = i8->CreateSession(gufo::core::SessionMode::kAutoregressive,
+                                      256, &error);
+  if (!ref_session || !i8_session)
+    Throw("dynamic yarn session", error);
+  std::vector<float> ref_logits(vocab), i8_logits(vocab);
+  run(*ref, *ref_session, &ref_logits);
+  run(*i8, *i8_session, &i8_logits);
+  if (!std::all_of(i8_logits.begin(), i8_logits.end(),
+                   [](float v) { return std::isfinite(v); }))
+    throw std::runtime_error("dynamic yarn int8 produced non-finite logits");
+  if (Argmax(ref_logits) != Argmax(i8_logits))
+    throw std::runtime_error("dynamic yarn int8 changed the top token");
+  double worst = 0.0;
+  for (std::size_t i = 0; i < vocab; ++i)
+    worst = std::max(worst, std::abs(double(ref_logits[i] - i8_logits[i])));
+  std::cout << "dynamic YaRN int8: top token exact, logit maxdiff " << worst
+            << "\n";
+  if (worst > 4.0)
+    throw std::runtime_error("dynamic yarn int8 logits diverged");
+  // Snapshot at factor 3, restore into a fresh session, adopt its saved
+  // rotation, and continue identically to the live session.
+  for (auto* exec : {ref.get(), i8.get()}) {
+    auto& live = exec == ref.get() ? *ref_session : *i8_session;
+    auto restored = exec->CreateSession(
+        gufo::core::SessionMode::kAutoregressive, 256, &error);
+    if (!restored)
+      Throw("dynamic yarn restore session", error);
+    const auto factor = exec->YarnFactor(live);
+    std::vector<std::uint8_t> snapshot(exec->SnapshotBytes(live, 0));
+    if (!exec->SaveSnapshot(live, 0, snapshot, &error))
+      Throw("dynamic yarn snapshot", error);
+    if (!exec->RestoreSnapshot(*restored, snapshot, nullptr, &error))
+      Throw("dynamic yarn restore", error);
+    exec->AdoptYarnFactor(*restored, factor);
+    std::array<std::int32_t, 1> next{tokens.back()};
+    std::vector<float> a(vocab), b(vocab);
+    if (!exec->SetYarnFactor(live, exec->YarnLevelFor(146), &error) ||
+        !exec->Forward(live, next, 1, a.data(),
+                       Executor::ForwardMode::kDecode, &error) ||
+        !exec->SetYarnFactor(*restored, exec->YarnLevelFor(146), &error) ||
+        !exec->Forward(*restored, next, 1, b.data(),
+                       Executor::ForwardMode::kDecode, &error))
+      Throw("dynamic yarn continuation", error);
+    if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0)
+      throw std::runtime_error(
+          "dynamic yarn int8 snapshot continuation changed logits");
+  }
+  std::cout << "dynamic YaRN int8 snapshot continuation: exact\n";
+}
+
 int main(int argc, char** argv) {
+  const bool yarn_only =
+      argc == 2 && std::string_view(argv[1]) == "--kv-yarn-only";
+  if (yarn_only) {
+    try {
+      DynamicYarnKvChecks();
+      return 0;
+    } catch (const std::exception& e) {
+      std::cerr << e.what() << '\n';
+      return 1;
+    }
+  }
   const bool graph_only =
       argc == 2 && std::string_view(argv[1]) == "--decode-graph-only";
   const bool router_only =
@@ -1448,7 +1570,12 @@ int main(int argc, char** argv) {
              config.hidden_size),
          .max_batch = focused ? 128U : 2048U,
          .max_logit_rows = 8,
-         .max_speculative = 8},
+         .max_speculative = 8,
+         .fast_mode = std::getenv("GUFO_TEST_FAST") != nullptr,
+         .sparse_top_k = EnvU32("GUFO_TEST_SPARSE_TOPK", 0),
+         .kv_stride = std::max<std::uint32_t>(1, EnvU32("GUFO_TEST_KV_STRIDE", 1)),
+         .kv_int8 = std::getenv("GUFO_TEST_KV_INT8") != nullptr,
+         .kv_recent = EnvU32("GUFO_TEST_KV_RECENT", 0)},
         &error);
     if (!exec)
       Throw("executor", error);

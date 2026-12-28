@@ -1522,4 +1522,101 @@ void SelectBlocksTree(const float* q, const __half* live_blocks,
 }
 
 
+namespace {
+
+/// Block-mask bits of word w inside absolute block range [lo, hi).
+__device__ __forceinline__ std::uint32_t StrideWordBits(std::uint32_t w,
+                                                        std::uint32_t lo,
+                                                        std::uint32_t hi) {
+  const std::uint32_t base = w * 32;
+  if (hi <= base || lo >= base + 32)
+    return 0;
+  const std::uint32_t a = max(lo, base) - base;
+  const std::uint32_t b = min(hi, base + 32) - base;
+  const std::uint32_t len = b - a;
+  const std::uint32_t mask =
+      len == 32 ? 0xFFFFFFFFu : ((std::uint32_t{1} << len) - 1u);
+  return mask << a;
+}
+
+__global__ void StrideMaskUpdateKernel(std::uint32_t* __restrict__ mask,
+                                       const std::uint32_t* __restrict__ cache,
+                                       const std::uint32_t* __restrict__ start_pos,
+                                       std::uint32_t ratio,
+                                       std::uint32_t mask_words,
+                                       std::uint32_t max_blocks,
+                                       std::uint32_t recent_blocks) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t pos = *start_pos + t;
+  const std::uint32_t complete = min((pos + 1u) / ratio, max_blocks);
+  const std::uint32_t recent_start =
+      complete > recent_blocks ? complete - recent_blocks : 0u;
+  std::uint32_t* row = mask + std::size_t{t} * mask_words;
+  for (std::uint32_t w = threadIdx.x; w < mask_words; w += blockDim.x) {
+    std::uint32_t bits = cache[w];
+    bits &= StrideWordBits(w, 0, complete);
+    bits |= StrideWordBits(w, recent_start, complete);
+    row[w] = bits;
+  }
+}
+
+__global__ void StrideMaskStoreKernel(std::uint32_t* __restrict__ cache,
+                                      const std::uint32_t* __restrict__ row,
+                                      std::uint32_t mask_words) {
+  for (std::uint32_t w = threadIdx.x; w < mask_words; w += blockDim.x)
+    cache[w] = row[w];
+}
+
+__global__ void StrideMaskRecentKernel(std::uint32_t* __restrict__ mask,
+                                       const std::uint32_t* __restrict__ start_pos,
+                                       std::uint32_t ratio,
+                                       std::uint32_t mask_words,
+                                       std::uint32_t max_blocks,
+                                       std::uint32_t recent_blocks) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t pos = *start_pos + t;
+  const std::uint32_t complete = min((pos + 1u) / ratio, max_blocks);
+  const std::uint32_t recent_start =
+      complete > recent_blocks ? complete - recent_blocks : 0u;
+  std::uint32_t* row = mask + std::size_t{t} * mask_words;
+  for (std::uint32_t w = threadIdx.x; w < mask_words; w += blockDim.x) {
+    const std::uint32_t add = StrideWordBits(w, recent_start, complete);
+    if (add != 0u)
+      row[w] |= add;
+  }
+}
+
+}  // namespace
+
+void StrideMaskUpdate(std::uint32_t* mask, const std::uint32_t* cache,
+                      const std::uint32_t* start_pos, std::uint32_t n_tokens,
+                      std::uint32_t ratio, std::uint32_t mask_words,
+                      std::uint32_t max_blocks, std::uint32_t recent_blocks,
+                      hipStream_t stream) {
+  if (n_tokens == 0 || mask_words == 0 || ratio == 0)
+    return;
+  hipLaunchKernelGGL(StrideMaskUpdateKernel, dim3(n_tokens), dim3(kThreads), 0,
+                     stream, mask, cache, start_pos, ratio, mask_words,
+                     max_blocks, recent_blocks);
+}
+
+void StrideMaskStore(std::uint32_t* cache, const std::uint32_t* mask_row,
+                     std::uint32_t mask_words, hipStream_t stream) {
+  if (mask_words == 0)
+    return;
+  hipLaunchKernelGGL(StrideMaskStoreKernel, dim3(1), dim3(kThreads), 0, stream,
+                     cache, mask_row, mask_words);
+}
+
+void StrideMaskAddRecent(std::uint32_t* mask, const std::uint32_t* start_pos,
+                         std::uint32_t n_tokens, std::uint32_t ratio,
+                         std::uint32_t mask_words, std::uint32_t max_blocks,
+                         std::uint32_t recent_blocks, hipStream_t stream) {
+  if (n_tokens == 0 || mask_words == 0 || ratio == 0)
+    return;
+  hipLaunchKernelGGL(StrideMaskRecentKernel, dim3(n_tokens), dim3(kThreads), 0,
+                     stream, mask, start_pos, ratio, mask_words, max_blocks,
+                     recent_blocks);
+}
+
 }  // namespace gufo::models::qwen4exp::rocm

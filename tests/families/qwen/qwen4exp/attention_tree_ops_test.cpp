@@ -1078,6 +1078,163 @@ void CheckSiblingExclusion() {
 
 }  // namespace
 
+/// Int8 live-cache rows must match the F16 path within quantization error
+/// across dense/sparse attention and split reduction, without touching guards.
+void CheckInt8Tree() {
+  const std::uint32_t base = 513;
+  const std::vector<std::uint32_t> depth{0, 1, 2, 3, 3, 1, 2, 3};
+  const std::vector<std::int32_t> parent{-1, 0, 1, 2, 2, 0, 5, 6};
+  const TreeSpec spec = MakeTree(depth, parent);
+  const std::uint32_t width = spec.count;
+  TreeTables tbl(spec, base);
+  TreeInputs in(width, 0x1818U);
+  PreparedTree prep(width);
+  CheckPrepareTree(spec, base, in, tbl, &prep, qfn::YarnRope{});
+
+  const std::uint32_t first_block = base / kRatio;
+  const std::uint32_t overlay_blocks =
+      (base + spec.max_depth + 1) / kRatio - first_block;
+  const std::uint32_t overlay_stride = std::max(1U, overlay_blocks);
+  HipBuffer<__half> live_blocks(kMaxBlocks * kIndexerDim);
+  HipBuffer<__half> overlay(static_cast<std::size_t>(width) * overlay_stride *
+                            kIndexerDim);
+  Upload(&live_blocks, MakeHalves(kMaxBlocks * kIndexerDim, 0x123U, 1.0F));
+  Upload(&overlay, MakeHalves(overlay.size(), 0x456U, 1.0F));
+  HipBuffer<float> iq(static_cast<std::size_t>(width) * kIndexerHeads *
+                      kIndexerDim);
+  Upload(&iq, MakeValues(iq.size(), 0x789U, 4.0F));
+  HipBuffer<std::uint32_t> mask(width * kMaskWords);
+  HipBuffer<float> scores(width * kMaxBlocks);
+  q::SelectBlocksTree(iq.get(), live_blocks.get(), overlay.get(), mask.get(),
+                      scores.get(), tbl.positions.get(), width, first_block,
+                      overlay_stride, kIndexerHeads, kIndexerDim, kRatio, 9,
+                      kMaskWords, kMaxBlocks, nullptr, 0);
+  CheckHip(hipDeviceSynchronize(), "int8 tree select");
+
+  const auto live_k_host =
+      MakeHalves(static_cast<std::size_t>(base) * kKvWidth, 0xAAA, 1.0F);
+  const auto live_v_host =
+      MakeHalves(static_cast<std::size_t>(base) * kKvWidth, 0xBBB, 1.0F);
+  HipBuffer<__half> live_k(static_cast<std::size_t>(base) * kKvWidth);
+  HipBuffer<__half> live_v(static_cast<std::size_t>(base) * kKvWidth);
+  Upload(&live_k, live_k_host);
+  Upload(&live_v, live_v_host);
+
+  const std::uint32_t i8_stride = q::KvInt8RowBytes(kKvHeads, kDim);
+  const std::size_t i8_total = 16 + std::size_t{base} * i8_stride + 16;
+  HipBuffer<std::uint8_t> live_k_i8(i8_total), live_v_i8(i8_total);
+  CheckHip(hipMemset(live_k_i8.get(), 0xA5, live_k_i8.bytes()),
+           "int8 tree k guard");
+  CheckHip(hipMemset(live_v_i8.get(), 0xA5, live_v_i8.bytes()),
+           "int8 tree v guard");
+  const auto to_float = [](const std::vector<__half>& halves) {
+    std::vector<float> floats(halves.size());
+    for (std::size_t i = 0; i < halves.size(); ++i)
+      floats[i] = __half2float(halves[i]);
+    return floats;
+  };
+  const auto kf_host = to_float(live_k_host);
+  const auto vf_host = to_float(live_v_host);
+  HipBuffer<float> live_k_f(kf_host.size()), live_v_f(vf_host.size());
+  Upload(&live_k_f, kf_host);
+  Upload(&live_v_f, vf_host);
+  HipBuffer<std::uint32_t> start_zero(1);
+  Upload(&start_zero, {0U});
+  q::StoreKvInt8(live_k_f.get(),
+                 reinterpret_cast<__half*>(live_k_i8.get() + 16), base,
+                 kKvHeads, kDim, start_zero.get(), nullptr);
+  q::StoreKvInt8(live_v_f.get(),
+                 reinterpret_cast<__half*>(live_v_i8.get() + 16), base,
+                 kKvHeads, kDim, start_zero.get(), nullptr);
+  CheckHip(hipDeviceSynchronize(), "int8 tree store");
+
+  const std::size_t out_count = static_cast<std::size_t>(width) * kQWidth;
+  const std::size_t partial_stride =
+      static_cast<std::size_t>(kHeads) * (kDim + 2);
+  HipBuffer<float> out_f16(out_count), out_i8(out_count);
+  HipBuffer<float> partials_f16(static_cast<std::size_t>(width) * 8 *
+                                partial_stride);
+  HipBuffer<float> partials_i8(partials_f16.bytes() / sizeof(float));
+  struct Config {
+    const char* name;
+    bool sparse;
+    std::uint32_t splits;
+  };
+  for (const Config& cfg :
+       std::initializer_list<Config>{{"dense s0", false, 0},
+                                     {"dense s8", false, 8},
+                                     {"sparse s0", true, 0},
+                                     {"sparse s8", true, 8}}) {
+    CheckHip(hipMemset(out_f16.get(), 0, out_f16.bytes()), "int8 tree out");
+    CheckHip(hipMemset(out_i8.get(), 0, out_i8.bytes()), "int8 tree out8");
+    if (cfg.splits != 0) {
+      CheckHip(hipMemset(partials_f16.get(), 0, partials_f16.bytes()),
+               "int8 tree partials");
+      CheckHip(hipMemset(partials_i8.get(), 0, partials_i8.bytes()),
+               "int8 tree partials8");
+    }
+    const std::uint32_t* mask_ptr = cfg.sparse ? mask.get() : nullptr;
+    q::AttentionTree(prep.q.get(), live_k.get(), live_v.get(), prep.k.get(),
+                     prep.v.get(), mask_ptr, kMaskWords, out_f16.get(),
+                     cfg.splits == 0 ? nullptr : partials_f16.get(),
+                     cfg.splits, width, tbl.positions.get(), tbl.path.get(),
+                     tbl.ancestors.get(), base, kHeads, kKvHeads, kDim, kRatio,
+                     nullptr, nullptr, nullptr, 0, 0, false);
+    q::AttentionTree(
+        prep.q.get(), reinterpret_cast<const __half*>(live_k_i8.get() + 16),
+        reinterpret_cast<const __half*>(live_v_i8.get() + 16), prep.k.get(),
+        prep.v.get(), mask_ptr, kMaskWords, out_i8.get(),
+        cfg.splits == 0 ? nullptr : partials_i8.get(), cfg.splits, width,
+        tbl.positions.get(), tbl.path.get(), tbl.ancestors.get(), base, kHeads,
+        kKvHeads, kDim, kRatio, nullptr, nullptr, nullptr, 0, 0, true);
+    CheckHip(hipDeviceSynchronize(), "int8 tree attention");
+    const auto a = Download(out_f16, out_count);
+    const auto b = Download(out_i8, out_count);
+    double worst = 0.0, magnitude = 0.0, total = 0.0;
+    for (std::size_t i = 0; i < out_count; ++i) {
+      worst = std::max(worst, std::abs(double(a[i]) - double(b[i])));
+      magnitude = std::max(magnitude, std::abs(double(a[i])));
+      total += std::abs(double(a[i]) - double(b[i]));
+    }
+    const double mean = total / std::max<std::size_t>(1, out_count);
+    std::cout << "int8 tree " << cfg.name << ": maxdiff " << worst
+              << " mean " << mean << " magnitude " << magnitude << '\n';
+    if (!(worst <= 0.02 * magnitude + 5e-3) ||
+        !(mean <= 0.002 * magnitude + 5e-4))
+      throw std::runtime_error(std::string("int8 tree attention diverged ") +
+                               cfg.name);
+    if (cfg.splits != 0) {
+      const auto pa = Download(partials_f16,
+                               static_cast<std::size_t>(width) * cfg.splits *
+                                   partial_stride);
+      const auto pb = Download(partials_i8, pa.size());
+      double pw = 0.0, pm = 0.0;
+      for (std::size_t i = 0; i < pa.size(); ++i) {
+        pw = std::max(pw, std::abs(double(pa[i]) - double(pb[i])));
+        pm = std::max(pm, std::abs(double(pa[i])));
+      }
+      if (!(pw <= 0.02 * pm + 5e-3))
+        throw std::runtime_error(
+            std::string("int8 tree partials diverged ") + cfg.name);
+    }
+  }
+  const std::array<std::uint8_t, 16> a5 = [] {
+    std::array<std::uint8_t, 16> v{};
+    v.fill(0xA5);
+    return v;
+  }();
+  for (const auto* buffer : {&live_k_i8, &live_v_i8}) {
+    std::array<std::uint8_t, 16> head{}, tail{};
+    CheckHip(hipMemcpy(head.data(), buffer->get(), 16, hipMemcpyDeviceToHost),
+             "int8 tree guard head");
+    CheckHip(hipMemcpy(tail.data(), buffer->get() + i8_total - 16, 16,
+                       hipMemcpyDeviceToHost),
+             "int8 tree guard tail");
+    if (head != a5 || tail != a5)
+      throw std::runtime_error("int8 tree cache overwrote its guard");
+  }
+}
+
 int main() {
   try {
     std::uint32_t seed = 0x7EE00000U;
@@ -1112,6 +1269,7 @@ int main() {
       CheckBranchCase(fork7, base, seed++);
     }
     CheckSiblingExclusion();
+    CheckInt8Tree();
     std::cout << "tree attention/QSA ops: all byte-exact checks passed\n";
     return 0;
   } catch (const std::exception& error) {
