@@ -167,12 +167,14 @@ void HcMixEpilogueVec4(const float* xn, const float* gate,
 /// The vec4 epilogue over an F16 `xn` (the F16 mixer input route); the
 /// four-stream geometry is the caller's contract. Non-null `mixed_half` /
 /// `mixed_q8` also receive the mixed rows as F16 and in the W8A8 tiled Q8
-/// layout (K = hidden).
+/// layout (K = hidden). `half_stride` halves separate mixed_half's rows (0:
+/// hidden).
 void HcMixEpilogueVec4F16(const __half* xn, const float* gate,
                           const float* inject_w, float* mixed,
                           __half* mixed_half, void* mixed_q8, float* inject,
                           std::uint32_t n_tokens, std::uint32_t hidden,
-                          hipStream_t stream);
+                          hipStream_t stream, std::size_t half_stride = 0,
+                          std::size_t xn_pad = 0);
 
 /// res[t][s][i] += block_out[t][i] * 2*sigmoid(inject[t][s] / streams), and
 /// when `gamma` is non-null also the next mixer's grouped RMSNorm of the
@@ -209,7 +211,9 @@ bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
 /// The combines above take an optional `steer`: the steering term of the
 /// block output's write, applied to the row as the combine reads it. A
 /// deferring HcCombineF16 also stores the steered row over block_out for
-/// the combine that settles the update.
+/// the combine that settles the update. The F16 combines and the mixers that
+/// read their rows leave `xn_pad` halves after each token's norm row (four
+/// streams of whole 128-wide chunks only).
 bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   std::uint32_t inject_parts, const float* gamma, __half* xn,
                   void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
@@ -217,7 +221,7 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   float* defer_w = nullptr, float* inject_out = nullptr,
                   const float* inject_w = nullptr,
                   const std::uint16_t* res16 = nullptr,
-                  const hip::SteeringTerm& steer = {});
+                  const hip::SteeringTerm& steer = {}, std::size_t xn_pad = 0);
 /// res16 (BF16 bits of `count` residual values, count % 4 == 0) as F32.
 void ExpandRes16(const std::uint16_t* src, float* dst, std::size_t count,
                  hipStream_t stream);
@@ -238,7 +242,8 @@ void HcApplyDeferred(float* res, const float* block_out, const float* w,
 /// to `inject_out`, as HcMixF16Gemm would from the F16 norm; they may
 /// replace this combine's own `inject` logits. A non-null `res16` takes the
 /// updated residual as BF16 (wide prefill); it is read from res16 when
-/// `res16_in`, else from res.
+/// `res16_in`, else from res. The expert rows are `expert_stride` halves
+/// apart (0: hidden).
 bool HcCombineMoeF16(
     float* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
@@ -248,7 +253,8 @@ bool HcCombineMoeF16(
     const float* prior_out = nullptr, const float* prior_w = nullptr,
     float* inject_out = nullptr, const float* inject_w = nullptr,
     std::uint16_t* res16 = nullptr, bool res16_in = false,
-    const hip::SteeringTerm& steer = {});
+    const hip::SteeringTerm& steer = {}, std::size_t xn_pad = 0,
+    std::size_t expert_stride = 0);
 /// HcCombineMoeF16 over F32 routed expert rows: the block output is
 /// MoeEpilogueVec4's result over `expert_out` ([tokens][used][hidden] F32
 /// rows), `weights` and the gated shared expert, formed in registers. The
@@ -363,7 +369,8 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       float theta, float eps, std::uint32_t heads,
                       std::uint32_t hidden, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
-                      const YarnRope& yarn = {}, std::uint32_t kv_heads = 2);
+                      const YarnRope& yarn = {}, std::uint32_t kv_heads = 2,
+                      std::size_t input_stride = 0);
 bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
                       const __half* input, const float* q_gamma,
                       const float* k_gamma, float* query, float* gate,
@@ -372,20 +379,23 @@ bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
                       std::uint32_t heads, std::uint32_t hidden,
                       hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
-                      const YarnRope& yarn = {}, std::uint32_t kv_heads = 2);
+                      const YarnRope& yarn = {}, std::uint32_t kv_heads = 2,
+                      std::size_t input_stride = 0);
 
 /// Exact Q8_0 HC up projection and F16-input mixer (hidden a multiple of
 /// 64, rank of 32). Returns false below 96 tokens or for other shapes. low_rank
-/// must not overlap mixed_half; side outputs are optional.
+/// must not overlap mixed_half, whose rows are `half_stride` halves apart (0:
+/// hidden); side outputs are optional.
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
-                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream);
+                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
+                  std::size_t half_stride = 0, std::size_t xn_pad = 0);
 /// F16 activation rows [batch][k], Q8_0 weights dequantized to F16 in LDS,
 /// F32 accumulation. out is [batch][m]. Unsupported shapes launch nothing.
 bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
                         std::size_t batch, std::size_t m, std::size_t k,
-                        hipStream_t stream);
+                        hipStream_t stream, std::size_t input_stride = 0);
 /// input_stride is in half elements; zero means k. Padded rows are supported
 /// by the wide output projections (DenseF16PaddedStride).
 bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
@@ -437,7 +447,8 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      std::uint32_t channels, std::uint32_t kernel,
                      hipStream_t stream, PassCheckpoints checkpoints = {},
                      hipStream_t z_stream = nullptr,
-                     hipEvent_t z_start = nullptr, std::uint32_t gpu_rows = 0);
+                     hipEvent_t z_start = nullptr, std::size_t input_stride = 0,
+                     std::uint32_t gpu_rows = 0);
 bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
                      const __half* x, const float* conv_w, const float* history,
                      float* qkvz, float* convolved, std::uint32_t n_tokens,
@@ -445,7 +456,8 @@ bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
                      std::uint32_t kernel, hipStream_t stream,
                      PassCheckpoints checkpoints = {},
                      hipStream_t z_stream = nullptr,
-                     hipEvent_t z_start = nullptr, std::uint32_t gpu_rows = 0);
+                     hipEvent_t z_start = nullptr, std::size_t input_stride = 0,
+                     std::uint32_t gpu_rows = 0);
 
 /// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
 /// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,
@@ -472,25 +484,32 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
 /// bits.
 /// Q4_K and Q5_K need k % 256 == 0, Q5_1, Q8_0 and native F16 weights
 /// k % 64 == 0 (a stage is two K32 blocks; F16 stages its stored halves
-/// unchanged); other types and tile widths return false.
+/// unchanged); other types and tile widths return false. `x_stride` halves
+/// separate x's rows (0: k). 128-row tiles without `rows_in` read the rows
+/// RoutedGatedF16Gemm left in place; they also take an `out_stride` in halves
+/// (0: m).
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* tiles, std::uint32_t n_tiles,
                    std::uint32_t tile_rows, const std::int32_t* pad_bounds,
                    const std::int32_t* rows_in, const std::int32_t* rows_out,
                    const float* swiglu_gate, float* out, __half* out_half,
-                   std::size_t m, std::size_t k, hipStream_t stream);
+                   std::size_t m, std::size_t k, hipStream_t stream,
+                   std::size_t x_stride = 0, std::size_t out_stride = 0);
 
 /// Paired Q4_K/Q5_K/Q8_0/native-F16 gate/up GEMM with SwiGLU and F16
 /// output. Uses the same routing layout as RoutedF16Gemm, with 128 token
 /// rows per tile. The two projections share one launch and never
 /// materialize the gate output;
 /// every row equals the separate gate and up launches bit for bit.
+/// Without `rows_out` (m % 64 == 0) the rows stay in the buckets' order, each
+/// tile as 64-column panels (RoutedPanelAt), RoutedCompactRows rows in all.
 bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const __half* x, const std::int32_t* tiles,
                         std::uint32_t n_tiles, const std::int32_t* pad_bounds,
                         const std::int32_t* rows_in,
                         const std::int32_t* rows_out, __half* out,
-                        std::size_t m, std::size_t k, hipStream_t stream);
+                        std::size_t m, std::size_t k, hipStream_t stream,
+                        std::size_t x_stride = 0);
 
 /// Grouped F16 routed gate/up GEMM with SwiGLU for native F16 expert
 /// tensors on passes too narrow for the routed tile maps (the WMMA routes
@@ -1403,12 +1422,14 @@ void MoeEpilogueVec4(const float* expert_out, const float* weights,
                      std::uint32_t gate_stride, float* out,
                      std::uint32_t n_tokens, std::uint32_t k, std::uint32_t dim,
                      hipStream_t stream);
-/// MoeEpilogueVec4 over F16 expert rows.
+/// MoeEpilogueVec4 over F16 expert rows `expert_stride` halves apart
+/// (0: dim).
 void MoeEpilogueVec4F16(const __half* expert_out, const float* weights,
                         const float* shared, const float* gate,
                         std::uint32_t gate_stride, float* out,
                         std::uint32_t n_tokens, std::uint32_t k,
-                        std::uint32_t dim, hipStream_t stream);
+                        std::uint32_t dim, hipStream_t stream,
+                        std::size_t expert_stride = 0);
 
 /// dst[t] = *row < 0 ? alt[t] : base[*row + t] (rows of `width` floats).
 void MtpHidden(const float* base, const float* alt, const std::int32_t* row,

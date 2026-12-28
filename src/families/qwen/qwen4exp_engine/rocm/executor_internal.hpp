@@ -529,13 +529,17 @@ constexpr std::uint32_t kNpuWholeMinRows = 8192;
 /// end of a partial group, so the NPU never reads stale data.
 inline void ZeroNpuPadding(void* x_half, const NpuGroupPlan& plan,
                            std::uint32_t group_tokens, std::uint32_t n,
-                           std::uint32_t cols, hipStream_t stream) {
+                           std::uint32_t cols, hipStream_t stream,
+                           std::size_t stride = 0) {
   const std::uint32_t end = plan.full * group_tokens + plan.last_run;
   if (plan.last_rows == 0 || end <= n) {
     return;
   }
-  (void)hipMemsetAsync(static_cast<__half*>(x_half) + std::size_t{n} * cols, 0,
-                       std::size_t{end - n} * cols * sizeof(__half), stream);
+  if (stride == 0)
+    stride = cols;
+  (void)hipMemsetAsync(static_cast<__half*>(x_half) + std::size_t{n} * stride,
+                       0, std::size_t{end - n} * stride * sizeof(__half),
+                       stream);
 }
 
 inline bool PlanNpuGroups(const DeviceModel& model, const NpuGemm& npu,
@@ -666,11 +670,15 @@ inline bool PlanNpuWhole(const DeviceModel& model, const NpuGemm& npu,
 
 /// Zeroes the F16 activation rows past the last valid row up to `end`.
 inline void ZeroNpuPaddingRows(void* x_half, std::uint32_t n, std::uint32_t end,
-                               std::uint32_t cols, hipStream_t stream) {
+                               std::uint32_t cols, hipStream_t stream,
+                               std::size_t stride = 0) {
   if (end <= n)
     return;
-  (void)hipMemsetAsync(static_cast<__half*>(x_half) + std::size_t{n} * cols, 0,
-                       std::size_t{end - n} * cols * sizeof(__half), stream);
+  if (stride == 0)
+    stride = cols;
+  (void)hipMemsetAsync(static_cast<__half*>(x_half) + std::size_t{n} * stride,
+                       0, std::size_t{end - n} * stride * sizeof(__half),
+                       stream);
 }
 
 /// A configured NPU enables whole-projection prefill offload by default;

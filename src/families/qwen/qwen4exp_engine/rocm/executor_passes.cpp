@@ -866,7 +866,9 @@ bool Executor::ForwardPair(Session& session,
     const float* half_src{nullptr};
     std::uint32_t half_rows{0};
     std::size_t half_cols{0};
+    std::size_t half_stride{0};
     bool half_bf16{false};
+    std::size_t expert_stride{0};
   };
   BankState banks[2];
   BankState entry_state;
@@ -898,7 +900,9 @@ bool Executor::ForwardPair(Session& session,
     st.half_src = half_src_;
     st.half_rows = half_rows_;
     st.half_cols = half_cols_;
+    st.half_stride = half_stride_;
     st.half_bf16 = half_bf16_;
+    st.expert_stride = expert_stride_;
   };
   auto load_state = [&](const BankState& st) {
     xn_half_ = st.xn_half;
@@ -928,7 +932,9 @@ bool Executor::ForwardPair(Session& session,
     half_src_ = st.half_src;
     half_rows_ = st.half_rows;
     half_cols_ = st.half_cols;
+    half_stride_ = st.half_stride;
     half_bf16_ = st.half_bf16;
+    expert_stride_ = st.expert_stride;
   };
   save_state(entry_state);
   struct RestoreBank {
@@ -970,7 +976,9 @@ bool Executor::ForwardPair(Session& session,
       executor->half_src_ = entry->half_src;
       executor->half_rows_ = entry->half_rows;
       executor->half_cols_ = entry->half_cols;
+      executor->half_stride_ = entry->half_stride;
       executor->half_bf16_ = entry->half_bf16;
+      executor->expert_stride_ = entry->expert_stride;
     }
   } restore{this,         saved_scratch, saved_control,
             saved_tokens, saved_rows,    &entry_state};
@@ -1076,7 +1084,9 @@ bool Executor::ForwardPair(Session& session,
                     &dflash_pair_plans_[bank], bank == 0 ? 0 : nA);
     }
     PrepareHalfInput(s_.mixed, rows, w.cols);
-    ZeroNpuPadding(s_.x_half, plan, group_tokens, rows, w.cols, stream_);
+    const std::size_t half_stride = HalfStride(w.cols);
+    ZeroNpuPadding(s_.x_half, plan, group_tokens, rows, w.cols, stream_,
+                   half_stride);
     const std::uint32_t slices =
         linear ? l.npu_ssm_all.size() : l.npu_qkv_all.size();
     const int* weight_ids =
@@ -1086,9 +1096,9 @@ bool Executor::ForwardPair(Session& session,
     const std::vector<int>& c_lo_ids = bank == 0 ? npu_pair_c_lo_ : npu_b_c_lo_;
     const bool hilo = TbHiLoEnabled() && c_lo_ids.size() >= c_ids.size();
     for (std::uint32_t g = 0; g < groups; ++g) {
-      const __half* src = x_half + std::size_t{g} * group_tokens * w.cols;
+      const __half* src = x_half + std::size_t{g} * group_tokens * half_stride;
       const std::uint32_t run = plan.Run(g, group_tokens);
-      NpuEncodeActivations(src, w.cols, run, npu->k(), 0, npu->k(),
+      NpuEncodeActivations(src, half_stride, run, npu->k(), 0, npu->k(),
                            npu->Device(a_ids[g]), stream_);
       if (!npu->Submit(stream_, a_ids[g], weight_ids,
                        c_ids.data() + std::size_t{g} * 12,
@@ -1097,7 +1107,7 @@ bool Executor::ForwardPair(Session& session,
         return false;
       }
       if (hilo) {
-        NpuEncodeActivations(src, w.cols, run, npu->k(), 0, npu->k(),
+        NpuEncodeActivations(src, half_stride, run, npu->k(), 0, npu->k(),
                              npu->Device(a_lo_ids[g]), stream_, true);
         if (!npu->Submit(stream_, a_lo_ids[g], weight_ids,
                          c_lo_ids.data() + std::size_t{g} * 12,
@@ -1241,7 +1251,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
       {s_.inject,
        kParked * c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float)}};
   if (xn_half) {
-    parked.push_back({s_.xn_half, kParked * c.HcDim() * sizeof(__half)});
+    parked.push_back({s_.xn_half, kParked * XnHalfStride() * sizeof(__half)});
     parked.push_back({s_.xn_q8t, Q8TiledBytes(kParked, c.HcDim())});
   } else {
     parked.push_back({s_.xn, kParked * c.HcDim() * sizeof(float)});
@@ -1252,7 +1262,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   }
   if (hook_park_ == nullptr) {
     const std::size_t most =
-        kParked * (c.HcDim() * (sizeof(float) + sizeof(__half)) +
+        kParked * (c.HcDim() * sizeof(float) + XnHalfStride() * sizeof(__half) +
                    c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float) +
                    c.hidden_size * sizeof(float) + c.hc_count * sizeof(float)) +
         Q8TiledBytes(kParked, c.HcDim());
