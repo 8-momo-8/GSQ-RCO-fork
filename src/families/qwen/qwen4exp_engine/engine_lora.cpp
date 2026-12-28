@@ -79,7 +79,8 @@ ext::TextLoraRegistration Model::RegisterLora(const std::string& path) {
       declare(rocm::Executor::kLoraSharedGate, layer.shexp_gate);
       declare(rocm::Executor::kLoraSharedUp, layer.shexp_up);
     }
-    if (enabled.alpha_beta && layer.linear && !layer.ssm_alpha.name.empty()) {
+    if (enabled.alpha_beta && layer.linear &&
+        !layer.ssm_alpha.name.empty()) {
       // Alpha and beta are row views of the one GGUF tensor the adapter
       // targets fused (rows = alpha + beta).
       auto ab = layer.ssm_alpha;

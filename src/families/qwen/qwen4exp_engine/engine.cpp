@@ -17,8 +17,8 @@
 #include <utility>
 
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
-#include "src/families/qwen/qwen4exp_engine/dflash2_tree.hpp"
 #include "src/families/qwen/qwen4exp_engine/distributed/tp_partition.hpp"
+#include "src/families/qwen/qwen4exp_engine/dflash2_tree.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
@@ -39,6 +39,26 @@
 namespace gufo::models::qwen4exp {
 namespace {
 
+// The narrow prompt pass is the weight source's PreferredPrefillChunk():
+// 4096 rows for GGUF. gfx1151, served repository prompts: 4096-token chunks
+// prefill 24K-102K tokens 6-11% faster than 2048 (pp4096 +5% at d0, +6% at
+// d32K). Each chunk's n-gram gather grows with it; next-chunk prefetch
+// overlaps that read. Prefill logits do not depend on the chunk size
+// (pre-budget queries always take the dense attention tiles).
+// A prompt pass the scheduler leaves unbounded (no session decoding beside
+// it, none free to admit an arrival) takes up to this many rows when the
+// host has the memory: served prompts of 28K-85K tokens
+// prefill 2-7% faster than in 4096-row passes (#952). Those passes run on a
+// second set of the row buffers (4.6 GiB), mapped only while they run and
+// freed at the next decode step, so loading costs no more memory than
+// before. Passes beside decoders stay narrow: a decoder would wait for every
+// layer group of a wider pass (1.4 s instead of 0.6 s between tokens).
+// Qwen4 takes 16,384-row wide chunks: with the tail rows, 16K and 32K
+// prompts prefill in exact 16,384-row passes (one and two) without a smaller
+// tail pass (pp16384 +3%, pp32768 +2.5% GPU-only gfx1151; smaller prompts
+// unchanged within run variance). The indexer ring's power-of-two capacity
+// grows from 16,384 to 32,768 rows. Flash-Next keeps 14,208 rows, whose
+// widest pass plus the indexer's top-k rows fills a 16,384-row ring.
 constexpr std::uint32_t kWidePrefillChunkTokens = 16384;
 constexpr std::uint32_t kFlashNextWidePrefillChunkTokens = 14208;
 /// Rows an autoregressive session verifies at once: the anchor and the
@@ -214,8 +234,7 @@ std::shared_ptr<Model> Model::Load(
     std::uint32_t used = 4;
     if (const char* forced = std::getenv("GUFO_FAST_EXPERTS")) {
       const int value = std::atoi(forced);
-      if (value > 0 &&
-          static_cast<std::uint32_t>(value) <= m->weights_->config.num_experts)
+      if (value > 0 && static_cast<std::uint32_t>(value) <= m->weights_->config.num_experts)
         used = static_cast<std::uint32_t>(value);
     }
     if (used < m->weights_->config.num_experts_used) {
@@ -344,7 +363,8 @@ std::shared_ptr<Model> Model::Load(
             *error_msg = "too many draft extension groups";
           return nullptr;
         }
-        const auto vocab = static_cast<std::size_t>(m->device_->output().rows);
+        const auto vocab =
+            static_cast<std::size_t>(m->device_->output().rows);
         m->draft_extension_group_.assign(vocab, 0);
         m->draft_extension_widens_.assign(vocab, 0);
         std::vector<std::vector<std::int32_t>> groups;
@@ -2079,10 +2099,10 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // usually stop after one draft, while a fixed two-draft verification pays
   // on the target's lower verification cost. The length controller still
   // backs off to fewer drafts or AR when acceptance is poor.
-  const bool exact_greedy_alone = !model_->options_.fast_mode && MtpEnabled() &&
-                                  !D2Enabled() && !batch_drafts &&
-                                  occupancy <= 1 &&
-                                  !sampler.config().uses_random_sampling();
+  const bool exact_greedy_alone =
+      !model_->options_.fast_mode && MtpEnabled() && !D2Enabled() &&
+      !batch_drafts && occupancy <= 1 &&
+      !sampler.config().uses_random_sampling();
   // `--speculative auto`: both drafters attached; pick per request by
   // committed tokens/sec (sampled requests stay on DFlash2, whose
   // rejection-sampling proposals are already batched). Unmeasured
@@ -2181,7 +2201,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   if (pending->alone && session_->pinned_frontier_ && !request.drafts &&
       !sampler.HasConstraint() && sampler.config().can_use_unmodified_argmax())
     pending->backoff_mode = MtpBackoff::kSoloGreedy;
-  pending->gate = pending->alone ? MtpAloneGate() : kMtpGateProbability;
+  pending->gate =
+      pending->alone ? MtpAloneGate() : kMtpGateProbability;
   // A seeded request stops by the same rule in any batch. Fast mode keeps
   // its own tuned gates and pacing: the survival fit is calibrated for
   // exact-mode verification costs, where a wider chain is much more
@@ -3078,11 +3099,11 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
       if (p.speculative && p.gpu_verification && !p.gpu_greedy &&
           compact_verify(p)) {
         sampled_request.push_back(i);
-        sampled_rows.push_back(
-            {p.batch_offset, static_cast<std::uint32_t>(p.chain.size() - 1),
-             r.sampler, p.chain.front(),
-             std::span<const std::int32_t>(p.chain).subspan(1),
-             &p.batch_candidates, &p.batch_candidate_offsets});
+        sampled_rows.push_back({p.batch_offset,
+                                static_cast<std::uint32_t>(p.chain.size() - 1),
+                                r.sampler, p.chain.front(),
+                                std::span<const std::int32_t>(p.chain).subspan(1),
+                                &p.batch_candidates, &p.batch_candidate_offsets});
       }
     }
   }

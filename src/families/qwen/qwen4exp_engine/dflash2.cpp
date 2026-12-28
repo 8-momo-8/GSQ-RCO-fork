@@ -642,7 +642,8 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_in), 2 * S * sizeof(int),
                         kShared),
           "pinned");
-    D.h_out_bytes = R * (3 * sizeof(int) + D.top_k * 2 * sizeof(int));
+    D.h_out_bytes =
+        R * (3 * sizeof(int) + D.top_k * 2 * sizeof(int));
     Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_out), D.h_out_bytes,
                         kShared),
           "pinned");
@@ -1085,7 +1086,8 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
   float* out_conf = reinterpret_cast<float*>(out_tok + hr);
   float* out_head = out_conf + hr;
   int* out_ids = reinterpret_cast<int*>(out_head + hr);
-  unsigned* out_mass = reinterpret_cast<unsigned*>(out_ids + hr * D.top_k);
+  unsigned* out_mass =
+      reinterpret_cast<unsigned*>(out_ids + hr * D.top_k);
   d2::SelectBatch sb{};
   sb.count = 0;
   sb.top_k = D.top_k;
@@ -1128,7 +1130,8 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
         return v != nullptr && std::atoi(v) != 0;
       }();
       if (rq.sampled || rq.constrained || tree_candidates) {
-        std::memcpy(rq.ids[j].data(), out_ids + (o + j) * D.top_k, D.top_k * 4);
+        std::memcpy(rq.ids[j].data(), out_ids + (o + j) * D.top_k,
+                    D.top_k * 4);
         std::memcpy(rq.mass[j].data(), out_mass + (o + j) * D.top_k,
                     D.top_k * 4);
       }

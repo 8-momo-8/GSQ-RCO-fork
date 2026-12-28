@@ -155,26 +155,6 @@ public:
   }
   [[nodiscard]] bool IsStopToken(std::int32_t token) const noexcept;
   [[nodiscard]] std::uint32_t VocabSize() const noexcept;
-  // The narrow prompt pass is the weight source's PreferredPrefillChunk():
-  // 4096 rows for GGUF. gfx1151, served repository prompts: 4096-token chunks
-  // prefill 24K-102K tokens 6-11% faster than 2048 (pp4096 +5% at d0, +6% at
-  // d32K). Each chunk's n-gram gather grows with it; next-chunk prefetch
-  // overlaps that read. Prefill logits do not depend on the chunk size
-  // (pre-budget queries always take the dense attention tiles).
-  // A prompt pass the scheduler leaves unbounded (no session decoding beside
-  // it, none free to admit an arrival) takes up to this many rows when the
-  // host has the memory: served prompts of 28K-85K tokens
-  // prefill 2-7% faster than in 4096-row passes (#952). Those passes run on a
-  // second set of the row buffers (4.6 GiB), mapped only while they run and
-  // freed at the next decode step, so loading costs no more memory than
-  // before. Passes beside decoders stay narrow: a decoder would wait for every
-  // layer group of a wider pass (1.4 s instead of 0.6 s between tokens).
-  // Qwen4 takes 16,384-row wide chunks: with the tail rows, 16K and 32K
-  // prompts prefill in exact 16,384-row passes (one and two) without a smaller
-  // tail pass (pp16384 +3%, pp32768 +2.5% GPU-only gfx1151; smaller prompts
-  // unchanged within run variance). The indexer ring's power-of-two capacity
-  // grows from 16,384 to 32,768 rows. Flash-Next keeps 14,208 rows, whose
-  // widest pass plus the indexer's top-k rows fills a 16,384-row ring.
   [[nodiscard]] std::uint32_t PrefillCapacity() const noexcept;
   [[nodiscard]] std::uint32_t PrefillThroughCapacity() const noexcept;
   /// Rows the next prompt step over `remaining` tokens may take under a

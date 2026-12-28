@@ -177,7 +177,7 @@ __device__ __forceinline__ float Bf16ToF32(std::uint16_t h) {
 /// IQ4_NL codebook (mirrors ggml_dequant.hpp's kValuesIq4Nl).
 __device__ __forceinline__ constexpr float Iq4NlCodebook(int code) {
   constexpr int8_t kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                  1,    13,   25,  38,  53,  69,  89,  113};
+                                  1,   13,   25,  38,  53,  69,  89,  113};
   return static_cast<float>(kValues[code & 15]);
 }
 
