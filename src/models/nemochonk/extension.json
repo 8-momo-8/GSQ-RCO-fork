@@ -129,5 +129,6 @@
   ],
   "test_labels": [
     "nemochonk"
-  ]
+  ],
+  "functional": "functional/"
 }

@@ -20,6 +20,8 @@ benchmark/tuning executables; Python tools run from this source tree.
 | `ci/` | Repository, dependency, and documentation checks |
 | `llama_parity/` | Regenerates the llama.cpp tool-grammar verdicts `json_constraint_test` replays |
 | `loom/` | Loom package XDNA (NPU) program sets: card generator, provider census gate and merge, see [INTEGRATION.md](../docs/internal/design/qwen4-npu/INTEGRATION.md) |
+| `npu/` | XDNA NPU runtime-M/K matmul program generators and fabric clock helper, see [runtime_mk/README.md](npu/runtime_mk/README.md) |
+| `gsq/` | GSQ-RCO fork update wrapper for rebasing, rebuilding and smoke-testing; see [the fork notes](../docs/internal/fork/README.md) |
 | `gufo/` | Shared Python helpers and model-specific reference implementations |
 
 `gufo/gguf.py` reads metadata and decodes existing GGUF tensors for independent

@@ -1,8 +1,54 @@
-# GSQ-RCO fork of Gufo
+# Gufo: The ***Open Source*** AMD Ryzen AI engine
 
-Downstream fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) tuned for AMD Strix Halo unified-memory systems (`gfx1151`, 40 CU, 128 GiB). This fork adds NPU prefill offload, native low-bit expert/head decode, adaptive speculative decoding, and the opt-in `--qwen4-fast` mode.
+<p align="center">
+  <img src="assets/gufo-logo.jpg" alt="Gufo logo" width="180">
+</p>
 
-All measurements below are on **Ryzen AI MAX+ 395 + Radeon 8060S (`gfx1151`)**, ROCm 10.2 / HIP 7.17, `RelWithDebInfo`, model **Plato-v5-Heretic UD-Q4_K_M** unless noted otherwise.
+<p align="center">
+  <a href="https://github.com/gufo-org/gufo/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/gufo-org/gufo?label=release&amp;logo=github&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
+  <a href="https://gufo.blog/docs"><img alt="Documentation" src="https://img.shields.io/badge/docs-gufo.blog-2f5d3a?logo=readthedocs&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
+  <a href="docs/extension-api.md#versions"><img alt="Extension API series" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgufo-org%2Fgufo%2Fmain%2Finclude%2Fgufo%2Fext%2Fapi-series.json&amp;query=%24.minor&amp;prefix=0.&amp;label=extension%20API&amp;logo=cplusplus&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/gufo-org/gufo?logo=opensourceinitiative&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
+</p>
+
+<p align="center">
+  <a href="https://gufo.blog/blog"><img alt="Blog" src="https://img.shields.io/badge/blog-gufo.blog-2f5d3a?logo=rss&amp;logoColor=white&amp;style=flat&amp;labelColor=141714"></a>
+  <a href="https://huggingface.co/gufo-org"><img alt="Hugging Face" src="https://img.shields.io/badge/hugging%20face-gufo--org-2f5d3a?logo=huggingface&amp;style=flat&amp;labelColor=141714"></a>
+  <a href="https://x.com/gufoengine"><img alt="Follow on X" src="https://img.shields.io/badge/follow-%40gufoengine-2f5d3a?logo=x&amp;logoColor=white&amp;style=flat&amp;labelColor=141714"></a>
+</p>
+
+Gufo is an open-source inference engine for AMD Ryzen AI machines with
+unified memory: Strix Halo, Gorgon Halo, Strix Point and Gorgon Point, from
+32 GiB to 192 GiB. It serves language and vision, embedding, reranking, speech
+recognition, speech synthesis, image, video and music models over
+OpenAI-compatible APIs, from a single binary with kernels tuned
+for RDNA 3.5. It runs on Linux, where releases are built and tested, and
+natively on Windows.
+
+Gufo supports at most two models per slot of each class, the best that fit,
+and checks each one against the original before optimizing it. Its cache is built for coding agents that
+resend long conversations, and extensions let you bring your own model. Large
+models can also run across [two machines](docs/two-machines/README.md) joined by USB4.
+
+## Choose a model
+
+<p align="center">
+  <img src="docs/figures/model-classes.svg" alt="Gufo runs on five AMD machines with 32 to 192 GiB of memory; its models fall into classes, each class has slots of at most two models, and the class decides what one machine can run at once." width="760">
+</p>
+
+<p align="center"><em>The machine sets the memory; the class sets what fits in it.</em></p>
+
+A model's **class** is its size and architecture: dense models read every
+weight for every token, mixtures of experts (MoE) only a few billion. The class
+decides its speed and how much memory it leaves for other models, such as a
+**companion** that adds voice or search to a text model. Each class has slots
+of at most two models: one for a text class, one per task for companions
+(embedding, reranking, speech to text, text to speech, and decision, which is
+in progress) and studio models
+(image, video, music, and 3D, which is in progress).
+
+[Models](docs/models/README.md#choose-a-model) defines each class and what fits
+beside it; the table below gives each model's peak memory.
 
 ## Models
 
@@ -10,271 +56,131 @@ All measurements below are on **Ryzen AI MAX+ 395 + Radeon 8060S (`gfx1151`)**, 
 | Model | Class | Memory | What it does | Weights license |
 | --- | --- | ---: | --- | --- |
 | [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1-flash.md) | Frontier | 123 GiB | Text and images, experts streamed from SSD | MIT |
-| [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md) | Large MoE | 91-96 GiB | Text and images | [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
-| [NemoChonk Nano 95B-A7B](docs/models/nemochonk-nano.md) | Large MoE | 61-70 GiB | Text and images | [Mistral 5 Ecosystem Open Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md); model-as-a-service providers and companies over $1B in revenue need a separate license |
-| [Qwen3.8 27B](docs/models/qwen3.8-27b.md) | Medium dense | 35-38 GiB | Text and images | Apache 2.0 |
-| [Qwen4 35B-A3B](docs/models/qwen4-35b-a3b.md) | Medium MoE | 35-39 GiB | Text and images | Apache 2.0 |
-| [Inkling 2 Mini](docs/models/inkling-2-mini.md) | Medium MoE | 32-34 GiB | Text and images | Apache 2.0 |
-| [EmbeddingGemma 2](docs/models/embeddinggemma-2.md) | Embedding | 1.1 GiB | Embeddings for text, images, audio and video | Apache 2.0 |
+| [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md) | Large MoE | 86-91 GiB | Text and images | [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
+| [NemoChonk Nano 95B-A7B](docs/models/nemochonk-nano.md) | Large MoE | 60-70 GiB | Text and images | [Mistral 5 Ecosystem Open Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md); model-as-a-service providers and companies over $1B in revenue need a separate license |
+| [Qwen3.8 27B](docs/models/qwen3.8-27b.md) | Medium dense | 36-39 GiB | Text and images | Apache 2.0 |
+| [Qwen4 35B-A3B](docs/models/qwen4-35b-a3b.md) | Medium MoE | 36-40 GiB | Text and images | Apache 2.0 |
+| [Inkling 2 Mini](docs/models/inkling-2-mini.md) | Medium MoE | 31-32 GiB | Text and images | Apache 2.0 |
+| [EmbeddingGemma 2](docs/models/embeddinggemma-2.md) | Embedding | 0.9 GiB | Embeddings for text, images, audio and video | Apache 2.0 |
 | [Qwen3-Reranker 0.6B](docs/models/qwen3-reranker-0.6b.md) | Reranking | 3.0 GiB | Reranking search results | Apache 2.0 |
-| [Qwen3-ASR 1.7B](docs/models/qwen3-asr.md) | Speech to text | 5.1 GiB | Speech to text | Apache 2.0 |
-| [Qwen3-TTS 1.7B](docs/models/qwen3-tts.md) | Text to speech | 6.5 GiB | Text to speech and voice cloning | Apache 2.0 |
+| [Qwen3-ASR 1.7B](docs/models/qwen3-asr.md) | Speech to text | 7.1 GiB | Speech to text | Apache 2.0 |
+| [Qwen3-TTS 1.7B](docs/models/qwen3-tts.md) | Text to speech | 7.9 GiB | Text to speech and voice cloning | Apache 2.0 |
 | Work in progress | Decision | | Typed answers about text and media | |
 | [Qwen-Image-2.1](docs/models/qwen-image-2.1.md) | Image | 30-35 GiB | Image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE), non-commercial |
 | [Qwen-Image-2.1-Turbo](docs/models/qwen-image-2.1.md#qwen-image-21-turbo) | Image | 30-35 GiB | Eight-step image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE), non-commercial |
-| [MiniMax H3](docs/models/minimax-h3.md) | Video | Not measured | Video with sound | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) |
-| [YuE2 3B](docs/models/yue2.md) | Music | Not measured | Songs from a style and lyrics | CC BY-NC 4.0, non-commercial |
+| [MiniMax H3](docs/models/minimax-h3.md) | Video | 45-51 GiB | Video with sound | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) |
+| [YuE2 3B](docs/models/yue2.md) | Music | 13 GiB | Songs from a style and lyrics | CC BY-NC 4.0, non-commercial |
 | Work in progress | 3D | | 3D objects from text or images | |
 <!-- END GENERATED README MODELS -->
 
----
+Each model page lists the files to download, the modes and the measured speed.
+Gufo's own code is MIT; the weights keep their publishers' terms.
 
-## Latest results — fast mode (2026-12-21)
-
-### Headline performance
-
-| Mode | Prefill pp8192 | Prefill pp16384 | Prefill pp32768 | MTP depth-0 greedy | MTP depth-0 sampled |
-|---|---:|---:|---:|---:|---:|
-| Exact default | 4211 t/s | 4267 t/s | — | 91.4 t/s | — |
-| **`--qwen4-fast` (4 experts)** | **4828 t/s** | **4916 t/s** | **4800 t/s** | **133.7 t/s** | **107.0 t/s** |
-| `--qwen4-fast` + `GUFO_FAST_EXPERTS=3` | 4962 t/s | **5088 t/s** | — | 117.5 t/s | — |
-| `--qwen4-fast` + `GUFO_FAST_EXPERTS=2` | 4995 t/s* | 5048 t/s* | — | — | — |
-
-\* fast2 measured with `GUFO_NPU_SHEXP=1`. Sampled decode: `--temperature 1 --top-k 20 --top-p 0.95 --seed 0`.
-
-### Prefill scaling
-
-```text
-Prefill tokens/s (higher is better)
-Exact   pp8192   ██████████████████████           4211
-Fast    pp8192   ██████████████████████████       4828
-Fast    pp16384  ███████████████████████████      4916
-Fast    pp32768  ██████████████████████████       4800
-Fast3   pp16384  █████████████████████████████    5088
-```
-
-### Decode speed
-
-```text
-Depth-0 MTP greedy tokens/s
-Exact            ██████████████████                91.4
-Fast (Q8 head)   ██████████████████████████       133.7
-
-Depth-0 MTP sampled tokens/s (temp 1, top-k 20, top-p 0.95)
-Fast (Q8 head)   █████████████████████            107.0
-
-Long-context depth 32768 tokens/s
-Exact DFlash2    ███████████████████████████████  208.6–220.5
-Fast MTP         ███████████████████████████████████████████ 329.5
-Fast DFlash2     ███████████████████████████████████████████ 326–329
-```
-
-### Quality tradeoff
-
-Prefill NLL over 2,888 positions of local documentation text:
-
-| Config | Prefill NLL | ΔNLL | PPL | PPL change | Decode KL* | Top-1* |
-|---|---:|---:|---:|---:|---:|---:|
-| Exact | 1.338459 | — | 3.8132 | — | — | — |
-| Fast6 (`GUFO_FAST_EXPERTS=6`) | 1.350718 | +0.0123 | 3.8602 | +1.2% | — | — |
-| **Fast4 (default)** | 1.373215 | +0.0348 | 3.9480 | +3.5% | 0.1117 | 80.7% |
-| Fast3 | 1.409955 | +0.0715 | 4.0958 | +7.4% | — | — |
-| Fast2 | 1.504467 | +0.1660 | 4.5018 | +18.1% | — | — |
-
-\* Current fast4 with Q8 target head on the 306-position matched decode probe. Replacing the Q8 head with Q4 raised KL to `0.1274` and lowered top-1 to `77.8%`, so fast mode keeps the Q8 head.
-
-```text
-Prefill PPL increase vs exact (lower is better)
-Exact       ▏                                       0.0%
-Fast6       ███                                     1.2%
-Fast4       █████████                               3.5%
-Fast3       ███████████████████                     7.4%
-Fast2       ██████████████████████████████████████ 18.1%
-```
-
-### Full exact vs fast4 validation (2026-12-21)
-
-Full campaign: `gufo bench` in-process, the [Strix Halo benchmark suite](https://strix.jreb.nl/) (matched HTTP speed, C2/C4/C8/C16 concurrency, long-context C8, complete-task trials, and KLD v1), HumanEval/GSM8K/MATH-500/MMLU, and real OpenCode tool-use tasks. Fast mode here means `--qwen4-fast` with its default 4 routed experts. NPU prefill was enabled (whole two-bank).
-
-**In-process `gufo bench` (NPU on; pp AR / tg MTP, tok/s):**
-
-| Metric | Exact | Fast4 | Δ |
-|---|---:|---:|---:|
-| pp2048 | 3751 | 4143 | +10.4% |
-| pp4096 | 3843 | 4282 | +11.4% |
-| pp8192 | 4205 | 4733 | +12.6% |
-| pp16384 | 4294 | 4856 | +13.1% |
-| pp32768 | 4183 | 4624 | +10.5% |
-| pp65536 | 4068 | 4491 | +10.4% |
-| AR tg depth 0 | 60.9 | 76.2 | +25.1% |
-| AR tg depth 64K | 57.9 | 71.3 | +23.2% |
-| MTP tg depth 0 | 91.5 | 133.7 | +46.1% |
-| MTP tg depth 4K | 131.7 | 159.1 | +20.8% |
-| MTP tg depth 8K | 123.2 | 121.8 | −1.1% |
-| MTP tg depth 16K | 162.7 | 198.8 | +22.2% |
-| MTP tg depth 32K | 161.9 | 200.7 | +24.0% |
-| MTP tg depth 64K | 201.8 | 279.2 | +38.4% |
-
-**Strix matched HTTP speed (3 fresh launches, MTP, tok/s):**
-
-| Fixture | Exact pp | Fast4 pp | Δ pp | Exact tg | Fast4 tg | Δ tg |
-|---|---:|---:|---:|---:|---:|---:|
-| prose_4k (3669 tok) | 3630 | 4057 | +11.8% | 70.3 | 100.5 | +43.0% |
-| code_4k (5079 tok) | 3710 | 4162 | +12.2% | 157.7 | 194.0 | +23.0% |
-| prose_32k (31269 tok) | 3686 | 4134 | +12.1% | 105.6 | 109.7 | +3.9% |
-| code_32k (43441 tok) | 3845 | 4361 | +13.4% | 92.6 | 99.0 | +7.0% |
-| prose_128k (126126 tok) | 3562 | 4041 | +13.4% | 101.4 | 199.9 | +97.2% |
-| code_128k (175533 tok) | 3462 | 3922 | +13.3% | 91.4 | 195.2 | +113.6% |
-
-**Strix concurrency (C2/C4/C8/C16, MTP; decode / end-to-end tok/s and median TTFT):**
-
-| Clients | Exact tg | Fast4 tg | Exact e2e | Fast4 e2e | Exact TTFT | Fast4 TTFT |
-|---:|---:|---:|---:|---:|---:|---:|
-| C2 | 132.4 | 163.5 | 119.0 | 145.4 | 1.39 s | 1.25 s |
-| C4 | 158.7 | 196.2 | 148.8 | 182.7 | 2.45 s | 2.16 s |
-| C8 | 175.1 | 212.8 | 168.9 | 204.6 | 4.70 s | 4.10 s |
-| C16 | 182.5 | 217.5 | 179.2 | 213.3 | 9.49 s | 8.23 s |
-
-**Strix long-context C8 (8× 32,768-token input, natural EOS stop before 2,048 output, MTP):**
-
-| Mode | Completed | Total out tok | Wall | Median TTFT | Aggregate completion tok/s |
-|---|---:|---:|---:|---:|---:|
-| Exact | 8/8 | 3,136 | 93.6 s | 55.2 s | 33.5 |
-| Fast4 | 8/8 | 3,328 | 82.8 s | 48.9 s | 40.2 (+20%) |
-
-**Intelligence and complete-task suite (greedy, reasoning_effort low for code/math, none for MMLU):**
-
-| Suite | Exact | Fast4 | Exact avg task | Fast4 avg task |
-|---|---:|---:|---:|---:|
-| HumanEval (40) | 38/40 (95.0%) | 34/40 (85.0%) | 1.10 s | 1.34 s |
-| GSM8K (50) | 50/50 (100%) | 50/50 (100%) | 0.90 s | 0.88 s |
-| MATH-500 (40) | 35/40 (87.5%) | 32/40 (80.0%) | 2.91 s | 3.72 s |
-| MMLU (60) | 48/60 (80.0%) | 43/60 (71.7%) | 0.64 s | 0.50 s |
-| Strix coding C1 | 3/8 passed | 4/8 passed | 0.49 s median | 0.43 s median |
-| Strix coding C8 | 5/8 passed, 2.97 s | 4/8 passed, 2.69 s | 71.4 e2e tok/s | 86.2 e2e tok/s |
-
-Real OpenCode v2.6.6 tool-use tasks (`tools`, `edit`, `mcp`): exact passed all three in 6.0 s / 4.0 s / 5.5 s. Fast4 completed the tasks in 6.0 s / 5.0 s / 15.5 s; only `mcp` passed the strict recorder validation on the first pass because the client reset its first-turn connection on `tools` and `edit` (`tools` passed on retry; `edit` left the correct file but hit the same proxy reset).
-
-**Quality vs exact (large matched probes):**
-
-| Probe | Exact | Fast4 |
-|---|---:|---:|
-| Exact-vs-fast4 KL, 18,852 positions (20 windows, top-128 + tail) | 0 (control) | 0.1976 mean, 0.0806 median, 0.7566 p95 |
-| Top-1 agreement on same 18,852 positions | 100% | 81.58% |
-| NLL / PPL on same positions | 1.9419 / 6.97 | 2.0311 / 7.62 |
-| Strix KLD v1, 1,179 canonical positions (symmetric top-20) | 0.2186, top-1 75.06% | 0.5976, top-1 61.07% |
-| Strix decided flips (teacher lp1−lp2 ≥2 nats) | 17/368 (4.62%) | 50/368 (13.59%) |
-
-Fast4 is a clear throughput win across prefill, single-stream decode, long context and concurrency, with a measurable quality cost that is larger on the broad 18.8K-position and Strix KLD probes than on the smaller local NLL probe; use exact mode when quality is critical.
-
-### Served chat measurements
-
-Short-prompt fast-mode request (37 prompt tokens, 128 generated, temp 1): **104.5 t/s decode**, 43.6% acceptance. Longer fast-mode chat requests measured ~**129 t/s** decode; long uncached prompts (~80k new tokens) prefilled at ~**3931 t/s** over HTTP.
-
----
-
-## Fast mode (`--qwen4-fast`)
-
-Opt-in flag; exact behavior is unchanged when omitted.
-
-What it enables:
-- Q4_K dense projections for narrow decode/verification rows
-- Q4_K routed-expert gate/up re-encodes
-- Reduced routed-expert count: default **4** (exact top-8 reference mass preserved)
-- MTP greedy and sampled gates lowered to `0.50`
-- Keeps the full Q8 output head for better quality
-
-Tuning:
-- `GUFO_FAST_EXPERTS=N` — routed experts per token (default 4; 3 trades decode speed/quality for pp16384 >5000; 2 is low quality)
-- `GUFO_NPU_SHEXP=1` — optional shared-expert NPU offload (small prefill effect)
-- `GUFO_NPU_DIR=tools/npu` — enables NPU whole-projection two-bank prefill
-
-`--qwen4-fast` replaces the earlier `--qwen4-lowbit-dense` option, which has been removed.
-
----
-
-## Quick start
-
-- **Recommended model:** [Qwen4-35B-A3B-Plato-v5-Heretic-Uncensored-GGUF](https://huggingface.co/smoothovalrock/Qwen4-35B-A3B-Plato-v5-Heretic-Uncensored-GGUF) — **UD-Q4_K_M** (both shards) + `mmproj-BF16.gguf`
-- **NemoChonk uncensored model:** [8-momo-8/nemochonk-mx4i-uncensored](https://huggingface.co/8-momo-8/nemochonk-mx4i-uncensored)
-- **Alternate model:** [Chameleon GSQ](https://huggingface.co/8-momo-8/chameleon)
-- **Branch:** `gsq-rco-iq3`
-- **Detailed docs:** [`docs/internal/models/qwen4-35b-a3b/`](docs/internal/models/qwen4-35b-a3b/) · [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md)
-
-### Build from source
+Extensions add more models without changing Gufo. With `gufo` set up as in the
+[quickstart](#quickstart), install a reviewed one from the
+[extension registry](https://github.com/gufo-org/gufo-extension):
 
 ```sh
-git clone https://github.com/8-momo-8/GSQ-RCO-fork.git
-cd GSQ-RCO-fork && git checkout gsq-rco-iq3
-
-# GPU only
-cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DCMAKE_CXX_COMPILER=/usr/bin/c++ -DCMAKE_HIP_COMPILER=/usr/bin/clang++ \
-  -DGPU_TARGETS=gfx1151 -DGUFO_ENABLE_NPU=OFF
-ninja -C build/release gufo
-
-# + NPU prefill (needs XRT)
-cmake -S . -B build/npu-port -G "Unix Makefiles" \
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DCMAKE_CXX_COMPILER=/usr/bin/c++ -DCMAKE_HIP_COMPILER=/usr/bin/clang++ \
-  -DGPU_TARGETS=gfx1151 -DGUFO_ENABLE_NPU=ON \
-  -DGUFO_XRT_INCLUDE_DIR=/usr/include \
-  -DGUFO_XRT_LIB_DIR=<dir with libxrt_coreutil.so.2>
-make -C build/npu-port gufo -j16
-
+gufo extension install lfm3
 ```
 
-### Run fast mode
+[Extensions](docs/extensions.md) explains what that runs and how to trust it;
+the [catalogue](https://gufo.blog/extensions) lists the official and community
+extensions.
+
+Gufo also runs [Loom packages](docs/models/loom.md): every
+[loom-fun](https://huggingface.co/loom-fun) text package, on AMD's Loom
+kernels, served through the same APIs. Each package keeps its own model's
+license.
+
+## Quickstart
+
+This is the short form of the [quickstart](docs/quickstart.md): it runs Gufo in
+its container and serves Qwen4 35B-A3B, which needs about 40 GiB of free memory.
+
+Define `gufo` to run in the container, with the GPU and the folder that
+keeps models and extensions:
 
 ```sh
-cd GSQ-RCO-fork/build/npu-port
-export GUFO_NPU_DIR=$PWD/../tools/npu
-
-./gufo serve llm \
-  -m /path/to/Qwen4-35B-A3B-Plato-v5-Heretic-UD-Q4_K_M-00001-of-00002.gguf \
-  --mmproj /path/to/mmproj-BF16.gguf \
-  --speculative mtp \
-  --qwen4-fast \
-  --reasoning-effort xhigh \
-  --cache-disk ./cache \
-  --cache-disk-bytes 100000000000 \
-  -j 4 -i 127.0.0.1 -p 8089 \
-  --served-model-name PLATO-Q4
+mkdir -p ~/.local/share/gufo
+gufo() {
+  podman run --rm -it --network host \
+    --userns=keep-id:uid=1000,gid=1000 --group-add keep-groups \
+    --device /dev/kfd --device /dev/dri --device /dev/accel/accel0 \
+    --ulimit memlock=-1 \
+    -v ~/.local/share/gufo:/home/gufo/.local/share/gufo \
+    ghcr.io/gufo-org/toolboxes/gufo-runtime:latest gufo "$@"
+}
 ```
 
-Export `GUFO_FAST_EXPERTS=3` before starting to trade decode speed/quality for >5000 pp16384 prefill. Omit `--qwen4-fast` for exact/default behavior.
+Serve the model. The first start downloads it with its DFlash2 draft model and
+image projector, about 37 GB, and checks every file:
 
----
+```sh
+gufo serve llm --model qwen4-35b-a3b-q4 --served-model-name qwen
+```
 
-## Features
+Then ask it something from another terminal:
 
-- **NPU prefill offload:** whole `ssm_in` / `attn_qkv` XDNA projections and automatic two-bank prefill (`GUFO_TWO_BANK=0` opts out)
-- **Fast mode:** opt-in Q4_K dense decode, reduced routed experts, tuned MTP gates, Q8 head retained; quality measured with NLL/KL probes
-- **Speculative decoding:** MTP (built-in or sidecar), DFlash2 GGUF and native `.pack` drafters, adaptive width/cost policy, prompt lookup
-- **GSQ-RCO quantization:** IQ3_XXS / IQ3_S / IQ4_XS experts, native IQ4_XS/Q4_K decode copies, stacked dense linear projections
-- **Serving:** component/RAM/disk cache, long-context checkpoints, reasoning-loop guard, text and vision inputs
-- **Quality tooling:** `qwen4_35b_a3b_gpu_probe` with NLL, KL, logit dumps, MTP/DFlash audits, prefill validation
+```sh
+curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model": "qwen", "messages": [{"role": "user", "content": "Say something"}]}'
+```
 
----
+Any OpenAI client works with the base URL `http://localhost:8080/v1`: Open
+WebUI, the OpenAI SDKs, Codex and other agents. With less than 64 GiB of
+memory, pick a model that fits from [models](docs/models/README.md#memory). If
+the GPU isn't found, run `gufo diagnose` and see
+[troubleshooting](docs/troubleshooting.md#the-gpu-isnt-found). For the Debian
+or Arch Linux package, Nix, a source build or Windows, see
+[install](docs/install/README.md).
 
-## Test system
+## Documentation
 
-- Ryzen AI MAX+ 395 (16 cores / 32 threads), Radeon 8060S (`gfx1151`, 40 CU, 128 GiB unified), XDNA2 NPU
-- Linux 7.3.8-1-cachyos, ROCm 10.2.0 / HIP 7.17.0
-- GCC 16.2.1 host + clang 23.1.5 HIP, CMake/Ninja, `RelWithDebInfo`
+The documentation is on [gufo.blog/docs](https://gufo.blog/docs), one version
+per release, and in [`docs/`](docs/README.md) for the development version.
 
----
+- **Get started:** [install](docs/install/README.md), [models](docs/models/README.md),
+  [command line](docs/cli/README.md), [server API](docs/server/README.md).
+- **Run it well:** [cache](docs/cache.md),
+  [troubleshooting](docs/troubleshooting.md), [benchmarks](docs/benchmarks.md),
+  [versions](docs/versions.md).
+- **Extend it:** [extensions](docs/extensions.md),
+  [writing an extension](docs/writing-extensions.md),
+  [extension API](docs/extension-api.md).
 
-## Historical results
+The [changelog](CHANGELOG.md) and [releases](https://github.com/gufo-org/gufo/releases)
+list what changed.
 
-- **2026-12-17 — release `.8`:** Plato UD-Q4_K_M NPU two-bank pp8192 `4042 t/s` AR / `60.9 t/s` decode, MTP `3848/99.4`, DFlash2 `4019/91.5`; DFlash2 @32K depth `3274–3277 t/s` prefill / `208.6–220.5 t/s` decode. Fast-mode results above supersede in-process decode numbers.
-- **2026-12-15 — Chameleon GSQ:** HumanEval `160/164`, Frontier `19/19`, LCB-25 `13/25`; served warm decode ~`85–193 t/s` depending workload. See [`docs/chameleon-speed-results.md`](docs/chameleon-speed-results.md).
-- Earlier release and experiment notes: [`docs/internal/models/qwen4-35b-a3b/`](docs/internal/models/qwen4-35b-a3b/).
+## Principles
 
-## Known limitations
+- **Unified memory.** Every kernel is written for AMD's unified-memory APUs and
+  tuned on Strix Halo. The memory decides which classes fit; two machines
+  together serve what one can't hold.
+- **The best models per slot.** Each slot of a class holds at most two models.
+  Fewer models means less code to maintain and more time to optimize and test
+  each one. Each model keeps its own kernels, so a change to one can't break
+  another.
+- **Quality before speed.** Every model has a quality report that compares it
+  with an independent reference; an optimization that changes the output isn't
+  one.
+- **Real workloads.** Concurrent requests, cancellation and long conversations
+  are first-class, not afterthoughts.
+- **Small production footprint.** Few runtime dependencies; development and
+  reference tools stay out of the package.
 
-- Fast mode is lossy: 4-expert default costs +3.5% prefill PPL and measurable decode KL; going to 3/2 experts reaches higher prefill but degrades quality more.
-- Depth-0 sampled decode remains ~107 t/s in-process (~105 served on short prompts), below the 200 t/s target; ~329 t/s is reached only at depth 32k with lookup/DFlash-style working sets.
-- Two-bank NPU prefill uses block-float activations and can differ slightly from GPU-only logits; use `GUFO_TWO_BANK=0` for strict GPU parity.
-- Cold n-gram table reads are storage-IOPS bound; warm page cache is needed for headline prefill rates on large tables.
-- Q8_K_XL GGUF gives better baseline quality but is ~25% slower decode and ~10–15% slower prefill than Q4_K_M; fast mode's dense requantization erases much of Q8's decode quality advantage.
+## Contributing
+
+Contributions are welcome: Gufo needs the Ryzen AI community to keep
+improving. [CONTRIBUTING.md](CONTRIBUTING.md) explains what belongs in Gufo
+and what belongs in an extension. To add a model without changing Gufo,
+[write an extension](docs/writing-extensions.md).
+
+## License
+
+Gufo's original code is [MIT licensed](LICENSE). Its design builds on other
+open-source engines, listed in [reference projects](docs/reference-projects.md). Adapted code and dependencies
+keep their own notices in [NOTICE](NOTICE),
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `licenses/`, installed
+under `share/licenses/gufo`. Model weights aren't bundled and keep their
+publishers' terms.

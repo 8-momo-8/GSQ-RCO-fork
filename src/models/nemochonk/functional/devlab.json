@@ -1,0 +1,12 @@
+{
+  "rules": [
+    {
+      "id": "private-nemochonk",
+      "priority": 20,
+      "paths": [
+        "src/models/nemochonk/**"
+      ],
+      "owners": []
+    }
+  ]
+}

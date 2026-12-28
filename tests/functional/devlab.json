@@ -1443,6 +1443,14 @@
       ]
     },
     {
+      "id": "private-nemochonk",
+      "priority": 20,
+      "paths": [
+        "src/models/nemochonk/**"
+      ],
+      "owners": []
+    },
+    {
       "id": "private-nemochonk-nano",
       "priority": 20,
       "paths": [

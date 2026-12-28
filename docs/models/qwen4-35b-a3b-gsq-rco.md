@@ -41,7 +41,7 @@ gufo serve llm -m <model.gguf> --speculative dflash2 --dflash-model <drafter>
 | `rocm/executor_layers.cpp` (+318), `rocm/executor_passes.cpp` (+79) | layer/pass execution for the GSQ-RCO layout |
 | `rocm/device_model.cpp/hpp`, `rocm/executor.cpp/hpp`, `rocm/kernels.hpp` | engine wiring |
 | `rocm/dflash2_policy.hpp` | DFlash2 draft policy for this model |
-| `tools/gsq/update.ps1`, `tools/gsq/PERF.md` | patch update wrapper; kernel attribution notes |
+| `tools/gsq/update.ps1`, `docs/internal/models/qwen4-35b-a3b/PERF.md` | patch update wrapper; kernel attribution notes |
 
 ## Measured on the device
 
@@ -76,7 +76,7 @@ Prefill stays at 2,500-2,790 tok/s across the full 2K-128K depth range.
 
 Draft acceptance 65–83% on these tasks. Short prompts, one user: 80–100 tok/s.
 Autoregressive without the drafter: ~62 tok/s (tg128, `gufo bench`,
-[PERF.md](../../tools/gsq/PERF.md)). Decode speed tracks how predictable the
+[PERF.md](../internal/models/qwen4-35b-a3b/PERF.md)). Decode speed tracks how predictable the
 output is — structured tasks beat prose.
 
 ### Concurrency (shared document, one request per user, 3 slots)
@@ -94,7 +94,7 @@ questions on the same context are nearly free to re-ask.
 
 ### Where prefill time goes (gfx1151, pp2048)
 
-From [PERF.md](../../tools/gsq/PERF.md): a whole prefill pass runs ~11.2 TFLOP
+From [PERF.md](../internal/models/qwen4-35b-a3b/PERF.md): a whole prefill pass runs ~11.2 TFLOP
 in 660 ms = **17.0 TFLOPS = 29% of the 59.4 TFLOPS peak**. Region split:
 linear attention 28.6%, MoE routed+shared 33.3%, full attention 12.7%,
 FFN combine 18.3%, HC mixers 7.1%. The best kernel (SSM in-projection) reaches
