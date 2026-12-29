@@ -602,6 +602,10 @@ std::vector<cache::RestoredRows> ContinuationAdapter::BeginSharedRestore(
   if (std::string error;
       !model_->executor_->InvalidateKvSide(*state.session->session_, &error))
     throw std::runtime_error("qwen4exp side-cache reset failed: " + error);
+  // Continuation components carry packed KV rows, not the int2 side cache:
+  // read restored rows from the packed cache with side tags invalid.
+  for (auto& attention : state.session->session_->attention_)
+    attention.side_rotated = true;
   state.expected = std::move(ordered);
   state.coverage = std::move(coverage);
   state.metadata.fill(std::byte{});

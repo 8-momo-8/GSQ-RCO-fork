@@ -388,6 +388,13 @@ public:
   [[nodiscard]] bool DynamicYarn() const noexcept { return dynamic_yarn_; }
   /// Optional low-bit KV cache layout selected by --qwen4-fast.
   [[nodiscard]] KvFormat Kv() const noexcept { return options_.kv; }
+  /// Int2 side cache geometry (see KvSideCache).
+  [[nodiscard]] std::uint32_t KvSideSink() const noexcept {
+    return options_.kv_side_sink;
+  }
+  [[nodiscard]] std::uint32_t KvSideRecent() const noexcept {
+    return options_.kv_side_recent;
+  }
   /// Fast mode raw indexer ring rows use int8 storage.
   [[nodiscard]] bool IndexRawInt8() const noexcept {
     return options_.index_raw_int8;

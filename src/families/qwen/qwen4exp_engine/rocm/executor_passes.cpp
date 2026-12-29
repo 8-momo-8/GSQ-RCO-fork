@@ -355,10 +355,41 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   // bit 37 and bake the plan's terms.
   const hip::DeviceLoraPlan* const plan = session.lora_.get();
   const bool fused_steer = FusesSteering(plan) && plan->SteeringOnly();
+  // Int2's exact-prefix path dispatches F16 attention over the unrotated
+  // side cache, while the mixed path dispatches int2 attention over the
+  // packed rows. A captured graph bakes that dispatch (and its cache
+  // pointers), so the key distinguishes the two states: a session that
+  // crosses the window during a prefill rotates every layer's side cache
+  // and must not replay a graph captured below it. Layers normally rotate
+  // together; if a cancelled pass left them mixed, run eagerly until they
+  // agree again.
+  bool side_native = false;
+  bool side_consistent = true;
+  if (options_.kv == KvFormat::kInt2 && options_.kv_side_recent != 0) {
+    const std::uint64_t side_rows =
+        std::uint64_t{options_.kv_side_sink} + options_.kv_side_recent;
+    bool found = false;
+    for (const auto& attention : session.attention_) {
+      if (attention.k_side == nullptr)
+        continue;
+      const bool native =
+          !attention.side_rotated &&
+          static_cast<std::uint64_t>(start_pos) + n <= side_rows;
+      if (!found) {
+        side_native = native;
+        found = true;
+      } else if (native != side_native) {
+        side_consistent = false;
+      }
+    }
+    if (!side_consistent)
+      side_native = false;
+  }
   const std::uint32_t graph_pool_grid = n / std::max(c.compress_ratio, 1u) + 1;
   const bool graph = (plan == nullptr || fused_steer) && !prefill_phase &&
                      n <= kVecBatch && pool_grid <= graph_pool_grid &&
-                     session.position_ >= session.VisionLayout().PrefixLength();
+                     session.position_ >= session.VisionLayout().PrefixLength() &&
+                     side_consistent;
   // A decode-sized head whose rows only feed top-k selections scores the
   // head's screen (TargetHead): key bit 38. The selections reach the device
   // in the control block, so one graph serves every one, and the rows come
@@ -406,7 +437,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       (std::uint64_t{logits != nullptr} << 34) | (std::uint64_t{chain} << 36) |
       (std::uint64_t{fused_steer} << 37) | (std::uint64_t{screen} << 38) |
       (std::uint64_t{shared} << 39) |
-      (std::uint64_t{stride_reuse} << 42);
+      (std::uint64_t{stride_reuse} << 42) |
+      (std::uint64_t{side_native} << 47);
   if (fused_steer &&
       session.steer_graph_identity_ != plan->SteeringGraphIdentity()) {
     for (auto it = session.graphs_.begin(); it != session.graphs_.end();) {
@@ -2165,6 +2197,11 @@ bool Executor::RestoreSnapshot(Session& session,
   if (!Check(hipStreamSynchronize(stream_), "restore drain", error_msg)) {
     return false;
   }
+  // The snapshot carries packed KV rows, not the int2 side cache. Restored
+  // rows must be read from the packed cache (whose tags also reject any
+  // stale side slots left in this session).
+  if (!InvalidateKvSide(session, error_msg))
+    return false;
   const bool borrowed = deferred && deferred->registry_ == session.snapshots_;
   std::unique_lock<std::mutex> snapshot_lock;
   std::unique_lock<std::mutex> source_lock;
@@ -2375,6 +2412,8 @@ bool Executor::RestoreSnapshot(Session& session,
   if (fork_transfer)
     fork_transfer->Finish();
   session.RestoreVisionLayout(layout, stream_);
+  for (auto& attention : session.attention_)
+    attention.side_rotated = true;
   session.position_ = h.position;
   session.blocks_ = h.blocks;
   session.mtp_.position = h.mtp_position;

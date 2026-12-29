@@ -369,6 +369,10 @@ add_test(NAME qwen4exp.decode_graph
   COMMAND qwen4exp_wide_verification_test --decode-graph-only)
 set_tests_properties(qwen4exp.decode_graph PROPERTIES
   LABELS "qwen4exp;families;qwen;hip;gpu;rdna35;qwen4exp-kernels")
+add_test(NAME qwen4exp.fast_side
+  COMMAND qwen4exp_wide_verification_test --fast-side-only)
+set_tests_properties(qwen4exp.fast_side PROPERTIES
+  LABELS "qwen4exp;families;qwen;hip;gpu;rdna35;qwen4exp-kernels")
 add_test(NAME qwen4exp.decode_batch
   COMMAND qwen4exp_wide_verification_test --decode-batch-only)
 set_tests_properties(qwen4exp.decode_batch PROPERTIES

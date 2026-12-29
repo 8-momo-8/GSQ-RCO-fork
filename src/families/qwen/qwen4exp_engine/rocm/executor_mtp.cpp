@@ -528,6 +528,10 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
   attn.stride_mask = session.mtp_.stride_mask;
   attn.window = session.mtp_.window;
   attn.ring_mask = session.mtp_.ring_mask;
+  // MTP projections always write the rotated side basis (the cache
+  // preparation calls use native_side=false), so never take the native F16
+  // path even for a short draft cache.
+  attn.side_rotated = true;
   // The draft block's attention runs at its own position.
   // Catch-up exports KV for every row but only carries its final residual.
   // Preserve that row's original query tile; earlier attention results

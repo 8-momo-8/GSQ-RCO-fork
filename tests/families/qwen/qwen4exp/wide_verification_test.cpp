@@ -303,6 +303,23 @@ struct ExecutorTestAccess {
   static bool SetDefaultStages(const Executor& exec, bool on) {
     return std::exchange(const_cast<Executor&>(exec).default_stages_, on);
   }
+  static bool SideRotated(const Session& session) {
+    for (const auto& attention : session.attention_)
+      if (attention.k_side != nullptr && !attention.side_rotated)
+        return false;
+    return true;
+  }
+  static void MarkSideMixed(Session& session, const Executor& exec) {
+    const std::size_t rows =
+        std::size_t{exec.KvSideSink()} + exec.KvSideRecent();
+    for (auto& attention : session.attention_) {
+      attention.side_rotated = true;
+      if (attention.side_tags != nullptr &&
+          hipMemset(attention.side_tags, 0xFF,
+                    rows * sizeof(std::uint32_t)) != hipSuccess)
+        throw std::runtime_error("side tag poison failed");
+    }
+  }
   static std::uint64_t AttentionBatches(const Executor& exec) {
     return exec.attention_batches_;
   }
@@ -1495,7 +1512,162 @@ void DynamicYarnKvChecks() {
   std::cout << "dynamic YaRN int8 snapshot continuation: exact\n";
 }
 
+// Int2 fast mode's F16 side cache is exact below its window and rotated for
+// the mixed path above it. A decode graph captured below the window must
+// not replay after a prefill crosses it; a restored snapshot and a reset
+// session must never read stale side rows as native F16 context.
+void FastSideChecks() {
+  using Access = rocm::ExecutorTestAccess;
+  auto config = SyntheticConfig();
+  config.context_length = 64;
+  config.vocab_size = 256;
+  config.ple_layer = -1;
+  auto model = rocm::DeviceModelTestAccess::Build(config);
+  std::string error;
+  auto exec = Executor::Create(
+      *model, nullptr,
+      {.ops = &gufo::models::qwen4exp::rocm::testing::OpsForHidden(
+           config.hidden_size),
+       .max_batch = 64U,
+       .max_logit_rows = 8U,
+       .max_speculative = 4U,
+       .fast_mode = true,
+       .kv = rocm::KvFormat::kInt2,
+       .kv_side_sink = 4U,
+       .kv_side_recent = 8U},
+      &error);
+  if (!exec)
+    Throw("fast side executor", error);
+  const auto make_session = [&] {
+    auto session = exec->CreateSession(
+        gufo::core::SessionMode::kAutoregressive, 64, &error);
+    if (!session)
+      Throw("fast side session", error);
+    return session;
+  };
+  const auto tokens = [&](std::uint32_t first, std::uint32_t count,
+                          std::uint32_t salt) {
+    std::vector<std::int32_t> out(count);
+    for (std::uint32_t i = 0; i < count; ++i)
+      out[i] = static_cast<std::int32_t>(
+          (first + i * 29 + salt * 53) % config.vocab_size);
+    return out;
+  };
+  const auto prefill = [&](Session& session,
+                           std::span<const std::int32_t> prompt) {
+    if (!exec->Forward(session, prompt, 0, nullptr,
+                       Executor::ForwardMode::kPrefill, &error))
+      Throw("fast side prefill", error);
+  };
+  const auto decode = [&](Session& session, std::int32_t token,
+                          std::vector<float>& logits, bool eager) {
+    if (eager)
+      Access::EagerNext(session);
+    if (!exec->Forward(session, std::span(&token, 1), 1, logits.data(),
+                       Executor::ForwardMode::kDecode, &error))
+      Throw("fast side decode", error);
+  };
+  const auto require_same = [&](const std::vector<float>& a,
+                                const std::vector<float>& b,
+                                const std::string& what) {
+    RequireExact(a, b, what);
+  };
+
+  // 1. A graph captured in the exact-prefix window must not replay after a
+  //    prefill rotates the side cache.
+  {
+    auto eager = make_session();
+    auto replay = make_session();
+    const auto prompt = tokens(3, 8, 1);
+    prefill(*eager, prompt);
+    prefill(*replay, prompt);
+    std::vector<float> expected(config.vocab_size), actual(config.vocab_size);
+    const auto step = tokens(40, 3, 2);
+    for (std::uint32_t i = 0; i < step.size(); ++i) {
+      decode(*eager, step[i], expected, true);
+      decode(*replay, step[i], actual, false);
+      require_same(expected, actual, "fast side native graph replay");
+    }
+    if (Access::Graphs(*replay) == 0)
+      throw std::runtime_error("fast side native graph was not captured");
+    const auto before = Access::Graphs(*replay);
+    const auto crossing = tokens(90, 4, 3);
+    prefill(*eager, crossing);
+    prefill(*replay, crossing);
+    if (!Access::SideRotated(*replay))
+      throw std::runtime_error("crossing prefill did not rotate side cache");
+    for (std::uint32_t i = 0; i < 3; ++i) {
+      const auto token = static_cast<std::int32_t>(140 + i);
+      decode(*eager, token, expected, true);
+      decode(*replay, token, actual, false);
+      require_same(expected, actual, "fast side mixed graph replay");
+    }
+    if (Access::Graphs(*replay) <= before)
+      throw std::runtime_error(
+          "mixed decode did not capture a distinct side graph");
+  }
+
+  // 2. A snapshot omits the side cache: its restore must invalidate tags and
+  //    stay on the packed int2 path instead of reading native F16 rows.
+  {
+    auto live = make_session();
+    prefill(*live, tokens(5, 8, 4));
+    const auto bytes = exec->SnapshotBytes(*live, 0);
+    std::vector<std::uint8_t> snapshot(bytes);
+    if (!exec->SaveSnapshot(*live, 0, snapshot, &error))
+      Throw("fast side snapshot", error);
+    auto restored = make_session();
+    if (!exec->RestoreSnapshot(*restored, snapshot, nullptr, &error))
+      Throw("fast side restore", error);
+    if (!Access::SideRotated(*restored))
+      throw std::runtime_error("side restore kept the native path");
+    Access::MarkSideMixed(*live, *exec);
+    std::vector<float> expected(config.vocab_size), actual(config.vocab_size);
+    for (std::uint32_t i = 0; i < 2; ++i) {
+      const auto token = static_cast<std::int32_t>(170 + i);
+      decode(*live, token, expected, true);
+      decode(*restored, token, actual, true);
+      require_same(expected, actual, "fast side restore continuation");
+    }
+  }
+
+  // 3. Reset clears the rotated flag and tags: a fresh short prompt must
+  //    match a new session exactly, not read the previous prompt's rows.
+  {
+    auto reused = make_session();
+    prefill(*reused, tokens(7, 16, 5));
+    if (!Access::SideRotated(*reused))
+      throw std::runtime_error("long prefill did not rotate side cache");
+    reused->Reset();
+    if (Access::SideRotated(*reused))
+      throw std::runtime_error("reset kept the rotated side state");
+    auto fresh = make_session();
+    const auto prompt = tokens(9, 6, 6);
+    prefill(*reused, prompt);
+    prefill(*fresh, prompt);
+    std::vector<float> expected(config.vocab_size), actual(config.vocab_size);
+    for (std::uint32_t i = 0; i < 3; ++i) {
+      const auto token = static_cast<std::int32_t>(200 + i);
+      decode(*fresh, token, expected, true);
+      decode(*reused, token, actual, true);
+      require_same(expected, actual, "fast side reset reuse");
+    }
+  }
+  std::cout << "fast int2 side cache: graph, restore and reset exact\n";
+}
+
 int main(int argc, char** argv) {
+  const bool side_only =
+      argc == 2 && std::string_view(argv[1]) == "--fast-side-only";
+  if (side_only) {
+    try {
+      FastSideChecks();
+      return 0;
+    } catch (const std::exception& e) {
+      std::cerr << e.what() << '\n';
+      return 1;
+    }
+  }
   const bool yarn_only =
       argc == 2 && std::string_view(argv[1]) == "--kv-yarn-only";
   if (yarn_only) {

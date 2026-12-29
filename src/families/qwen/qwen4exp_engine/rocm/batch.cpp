@@ -498,6 +498,9 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       attention.stride_mask = session.mtp_.stride_mask;
       attention.window = session.mtp_.window;
       attention.ring_mask = session.mtp_.ring_mask;
+      // MTP projections always write the rotated side basis (PrepareAttention
+      // is called without native_side), so never take the native F16 path.
+      attention.side_rotated = true;
       const bool sparse = session.mtp_.ring_mask == 0 &&
                           session.mtp_.position + n > SparseTopK();
       const auto complete = (session.mtp_.position + n) / c.compress_ratio;

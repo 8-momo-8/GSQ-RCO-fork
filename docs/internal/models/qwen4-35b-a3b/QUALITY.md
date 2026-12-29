@@ -7,7 +7,10 @@ WHT-128 basis for K, Q and V (inverse WHT on attention output), an F16 side
 cache of 16,384 sink + 32,768 recent tokens, StrideKV 1 and a 4,096-token MTP
 ring. The side cache holds every context up to 49,152 tokens on the native
 exact F16 path; longer contexts keep sink+recent in F16 (rotated into the int2
-basis) and pack the middle in int2.
+basis) and pack the middle in int2. Snapshots and disk continuations store the
+packed KV rows, not the side cache: a restored context reads its restored
+prefix from int2 once (new tokens still enter the side cache), so only a fresh
+prefill through 49,152 tokens is bitwise exact.
 
 All probes against GPU exact logits (full-vocabulary dumps; decode steps
 187-644 depending on task):

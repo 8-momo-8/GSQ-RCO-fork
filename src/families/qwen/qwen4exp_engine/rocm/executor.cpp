@@ -570,6 +570,24 @@ void Session::Reset(bool reuse_scratch) {
   mtp_.residual_valid = false;
   mtp_.blocks = 0;
   projection_epoch_ = 0;
+  // A fresh context starts below the int2 side window: clear the rotation
+  // state and every side tag so no position can hit a previous prompt's row.
+  const auto invalidate_side = [&](std::uint32_t* tags) {
+    if (tags == nullptr || owner_->Kv() != KvFormat::kInt2 ||
+        owner_->KvSideRecent() == 0)
+      return;
+    const std::size_t rows =
+        std::size_t{owner_->KvSideSink()} + owner_->KvSideRecent();
+    const auto result = hipMemsetAsync(tags, 0xFF, rows * sizeof(std::uint32_t),
+                                       owner_->stream());
+    if (result != hipSuccess && continuation_hooks_)
+      throw std::runtime_error(hipGetErrorString(result));
+  };
+  for (auto& attention : attention_) {
+    attention.side_rotated = false;
+    invalidate_side(attention.side_tags);
+  }
+  invalidate_side(mtp_.side_tags);
   const Config& c = owner_->config();
   const auto zero = [&](void* pointer, std::size_t bytes) {
     const auto result = hipMemsetAsync(pointer, 0, bytes, owner_->stream());
@@ -2449,6 +2467,12 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
     AssignError(error_msg, "dynamic YaRN re-rotation failed");
     return false;
   }
+  // Side rows hold the old rope rotation; drop them from lookup and keep the
+  // session on the mixed int2 path, where new rows use the new rotation.
+  if (!InvalidateKvSide(s, error_msg))
+    return false;
+  for (auto& attention : s.attention_)
+    attention.side_rotated = true;
   // Captured decode graphs carry the old constants by value.
   for (auto& [key, exec] : s.graphs_)
     (void)hipGraphExecDestroy(exec);
