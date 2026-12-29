@@ -405,10 +405,11 @@ private:
   std::uint32_t tp_world_size_{1};
   std::vector<void*> allocations_;
   mutable std::unique_ptr<NpuGemm> npu_;
-  /// Lazy NPU open state: GUFO_NPU_DIR was set at load (npu_wanted_) but
-  /// the XRT device is only opened and staged on first qualifying
-  /// prefill (EnsureNpuStaged), so decode-only sessions never pay the
-  /// device-open clock depression measured on this APU.
+  /// Lazy NPU open state: NPU is on by default when its designs are found
+  /// next to the binary (or GUFO_NPU_DIR names them; an empty value opts
+  /// out), but the XRT device is only opened and staged on the first
+  /// qualifying prefill (EnsureNpuStaged), so decode-only sessions never
+  /// pay the device-open clock depression measured on this APU.
   mutable bool npu_wanted_{false};
   mutable bool npu_tried_{false};
   mutable NpuGemm::Config npu_cfg_{};

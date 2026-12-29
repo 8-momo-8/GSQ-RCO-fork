@@ -292,7 +292,7 @@ Tuning:
 - `GUFO_FAST_INDEX_INT8=1` / `GUFO_FAST_BLOCK_INT8=1` — opt-in int8 raw/block indexer compression (default both 0: exact indexer)
 - `GUFO_FAST_MTP_WINDOW=N` — predictor ring window (default 4,096; 0 restores the full predictor cache)
 - `GUFO_FAST_SPARSE_TOPK=N` — override the sparse selection token budget (must be a multiple of compress ratio 4)
-- `GUFO_NPU_DIR=tools/npu` — enables NPU whole-projection two-bank prefill; `GUFO_TWO_BANK=0` uses the slower, lower-KL one-bank path; `GUFO_NPU_SHEXP=1` enables optional shared-expert NPU offload
+- NPU whole-projection two-bank prefill is on by default when the NPU designs are found beside the binary (or `GUFO_NPU_DIR=tools/npu` names them); `GUFO_NPU_DIR=` or `GUFO_NPU_WHOLE=0` keeps prefill on the GPU, `GUFO_TWO_BANK=0` uses the slower, lower-KL one-bank path, and `GUFO_NPU_SHEXP=1` enables optional shared-expert NPU offload
 
 `--qwen4-fast` replaces the earlier `--qwen4-lowbit-dense` option, which has been removed.
 
@@ -333,7 +333,8 @@ make -C build/npu-port gufo -j16
 
 ```sh
 cd GSQ-RCO-fork/build/npu-port
-export GUFO_NPU_DIR=$PWD/../tools/npu
+# Optional: designs are found beside the binary; GUFO_NPU_DIR= disables NPU.
+# export GUFO_NPU_DIR=$PWD/../tools/npu
 
 ./gufo serve llm \
   -m /path/to/Qwen4-35B-A3B-Plato-v5-Heretic-UD-Q4_K_M-00001-of-00002.gguf \
@@ -347,13 +348,21 @@ export GUFO_NPU_DIR=$PWD/../tools/npu
   --served-model-name PLATO-Q4
 ```
 
-The default fast mode keeps all 8 routed experts, exact dense and expert weights, exact indexer, packed int2 KV with a 16K+32K F16 side window and a 4K MTP ring. Set `GUFO_FAST_KV_BITS=16` for uncompressed F16 KV (lower capacity/higher precision on packed tokens), `GUFO_FAST_EXPERTS=4 GUFO_FAST_DENSE=1` for legacy fast4, or `GUFO_FAST_EXPERTS=3` to trade quality for prefill speed. Omit `--qwen4-fast` for exact/default behavior.
+The default fast mode keeps all 8 routed experts, exact dense and expert
+weights, exact indexer, packed int2 KV with a 16K+32K F16 side window and a
+4K MTP ring on the GPU path, with NPU whole-projection two-bank prefill on by
+default when the designs are found beside the binary. Set `GUFO_NPU_DIR=` or
+`GUFO_NPU_WHOLE=0` for GPU-only prefill, `GUFO_FAST_KV_BITS=16` for
+uncompressed F16 KV (lower capacity/higher precision on packed tokens),
+`GUFO_FAST_EXPERTS=4 GUFO_FAST_DENSE=1` for legacy fast4, or
+`GUFO_FAST_EXPERTS=3` to trade quality for prefill speed. Omit `--qwen4-fast`
+for exact/default behavior.
 
 ---
 
 ## Features
 
-- **NPU prefill offload:** whole `ssm_in` / `attn_qkv` XDNA projections and automatic two-bank prefill (`GUFO_TWO_BANK=0` opts out)
+- **NPU prefill offload:** whole `ssm_in` / `attn_qkv` XDNA projections and automatic two-bank prefill on by default when the designs are found beside the binary (`GUFO_NPU_DIR=` or `GUFO_NPU_WHOLE=0` opts out, `GUFO_TWO_BANK=0` uses one-bank)
 - **Fast mode:** exact dense/expert weights, exact indexer, packed int2 KV with 16K+32K F16 side window, 4K MTP ring, tuned MTP gates, Q8 head retained; bitwise exact ≤49K tokens
 - **Speculative decoding:** MTP (built-in or sidecar), DFlash2 GGUF and native `.pack` drafters, adaptive width/cost policy, prompt lookup
 - **GSQ-RCO quantization:** IQ3_XXS / IQ3_S / IQ4_XS experts, native IQ4_XS/Q4_K decode copies, stacked dense linear projections

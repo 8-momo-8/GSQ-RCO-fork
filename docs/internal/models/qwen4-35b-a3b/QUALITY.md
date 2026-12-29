@@ -79,10 +79,14 @@ would need ~100 GiB before weights, vision, index and side state, so arbitrary
 Final fast defaults match the pre-sink quality preset speed within noise
 (pp8192 4343 -> 4131 t/s, tg128 93.54 -> 93.05 t/s; DFlash2 4546/96.09 ->
 4340/95.73 t/s); 5,000 t/s prefill and 200 t/s single-stream remain unmet
-under exact-weight 8 experts. The final fast GPU probe at 12,351 tokens is
-bitwise exact to exact GPU; the NPU two-bank prefill probe remains 96.85%
-top-1 / KL 0.012805 versus exact GPU from local activation precision (one-bank
-`TWO_BANK=0` lowers KL to 0.00843 but slows pp8192 to 3855 t/s).
+under exact-weight 8 experts. NPU whole-projection two-bank prefill is on by
+default whenever the NPU designs are found beside the binary (opt out with
+`GUFO_NPU_DIR=` or `GUFO_NPU_WHOLE=0`); the GPU rows above and the exact ≤49K
+quality results were measured with NPU disabled. The final fast GPU probe at
+12,351 tokens is bitwise exact to exact GPU; the NPU two-bank prefill probe
+remains 96.85% top-1 / KL 0.012805 versus exact GPU from local activation
+precision (one-bank `TWO_BANK=0` lowers KL to 0.00843 but slows pp8192 to
+3855 t/s).
 
 # Qwen4 35B-A3B quality
 

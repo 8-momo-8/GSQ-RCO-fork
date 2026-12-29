@@ -5,7 +5,7 @@ Two build directories, same source. You pick at runtime which binary to run.
 | Build dir | Binary | GPU path | NPU path |
 |---|---|---|---|
 | `build/release` | `build/release/gufo` | yes | compiled out (stub) |
-| `build/npu-port` | `build/npu-port/gufo` | yes | compiled in; engaged only with `GUFO_NPU_DIR` set |
+| `build/npu-port` | `build/npu-port/gufo` | yes | compiled in; on by default when designs are found (opt out with `GUFO_NPU_DIR=` or `GUFO_NPU_WHOLE=0`) |
 
 Numerics: with the same HIP compiler (below), both binaries produce
 **identical** logits on the GPU path (validate-prefill RMSE
@@ -72,12 +72,14 @@ npu-port with `/usr/bin/clang++` (RMSE back to 0.569711, object code for
 ## Runtime: engaging the NPU
 
 ```sh
-export GUFO_NPU_DIR=$PWD/tools/npu   # contains runtime_mk/*.xclbin + insts_*.txt
+export GUFO_NPU_DIR=$PWD/tools/npu   # optional override: designs are found by default
 ./build/npu-port/gufo serve llm ...  # same flags as GPU serve
 ```
 
-- Startup prints `NPU prefill offload: on (runtime-M)` and the staged
-  layer counts. Program files live in `tools/npu/runtime_mk/`
+- NPU prefill is on by default whenever the designs are found beside the
+  binary (`tools/npu`, as in this checkout). Set `GUFO_NPU_DIR=` or
+  `GUFO_NPU_WHOLE=0` for GPU-only prefill; an explicit `GUFO_NPU_DIR`
+  overrides the design path. Program files live in `tools/npu/runtime_mk/`
   (`final_4096xKx1024_128x64x128.xclbin`, `insts_<rows>x2048x1024_*.txt`).
 - Engaged by default when configured: whole-projection ssm_in/attn_qkv
   offload + two-bank prefill for prompts ≥4096 tokens (alternating
@@ -86,7 +88,7 @@ export GUFO_NPU_DIR=$PWD/tools/npu   # contains runtime_mk/*.xclbin + insts_*.tx
   `GUFO_NPU_Z=1` (z-projection staging), `GUFO_NPU_SHEXP=1`
   (shared-expert staging). Opt-outs: `GUFO_NPU_WHOLE=0`,
   `GUFO_TWO_BANK=0`.
-- Without `GUFO_NPU_DIR` the npu-port binary is a plain GPU binary.
+- Without `GUFO_NPU_DIR` the npu-port binary is a plain GPU binary when its designs cannot be found beside it; explicitly empty `GUFO_NPU_DIR=` opts out even in a checkout.
 
 ## Measured results (UD-Q4_K_XL native GGUF, gfx1151, 2026-12-14)
 

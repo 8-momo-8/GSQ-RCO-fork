@@ -190,15 +190,16 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
   // changes (this is a model-behaviour knob, not a kernel scheduling one),
   // so continuation-cache identities must differ, which they do: the field
   // is part of Config equality and fingerprinting.
-  // Whole-projection NPU prefill is on by default when GUFO_NPU_DIR is set;
-  // GUFO_NPU_WHOLE=0 opts out (matching engine.cpp). Only an actually
-  // engaged NPU prefill binds the routed count.
+  // NPU prefill is on by default when designs are found beside the binary
+  // (or GUFO_NPU_DIR points at them); GUFO_NPU_DIR= or GUFO_NPU_WHOLE=0
+  // keeps prefill on the GPU. Only an actually engaged NPU prefill binds the
+  // routed count.
   const bool npu_whole = [] {
-    const char* dir = std::getenv("GUFO_NPU_DIR");
-    if (dir == nullptr || dir[0] == '\0')
-      return false;
     const char* v = std::getenv("GUFO_NPU_WHOLE");
-    return v == nullptr || (v[0] != '\0' && v[0] != '0');
+    if (v != nullptr)
+      return v[0] != '\0' && v[0] != '0';
+    const char* dir = std::getenv("GUFO_NPU_DIR");
+    return dir == nullptr || dir[0] != '\0';
   }();
   if (const char* forced = std::getenv("GUFO_EXPERTS_USED")) {
     const int used = std::atoi(forced);

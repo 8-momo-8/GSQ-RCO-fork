@@ -2305,9 +2305,12 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   // depth), so EnsureNpuStaged() defers Create+staging to the first
   // qualifying prefill chunk. See DeviceModel::EnsureNpuStaged.
   std::string npu_dir;
-  if (const char* dir = std::getenv("GUFO_NPU_DIR");
-      dir != nullptr && dir[0] != '\0') {
-    npu_dir = dir;
+  if (const char* dir = std::getenv("GUFO_NPU_DIR"); dir != nullptr) {
+    // An explicitly empty GUFO_NPU_DIR opts out; otherwise it names the
+    // design directory.
+    if (dir[0] != '\0') {
+      npu_dir = dir;
+    }
   } else {
     // NPU is on by default: locate the in-repo designs next to the binary
     // when GUFO_NPU_DIR is not explicitly set.
@@ -2653,6 +2656,23 @@ bool DeviceModel::EnsureNpuStaged() const {
   if (npu_tried_)
     return npu_ != nullptr;
   npu_tried_ = true;
+  // Whole-projection prefill is the default whenever the NPU is available.
+  // GUFO_NPU_WHOLE=0 keeps it on the GPU; Z and shared-expert staging stay
+  // opt-in (GUFO_NPU_Z=1 / GUFO_NPU_SHEXP=1). Do not open the XRT device if
+  // every NPU path is off.
+  const char* whole_env = std::getenv("GUFO_NPU_WHOLE");
+  const bool whole_enabled =
+      whole_env != nullptr
+          ? (whole_env[0] != '\0' && whole_env[0] != '0')
+          : true;
+  const char* z_env = std::getenv("GUFO_NPU_Z");
+  const bool z_enabled =
+      z_env != nullptr && z_env[0] != '\0' && z_env[0] != '0';
+  const char* shexp_env = std::getenv("GUFO_NPU_SHEXP");
+  const bool shexp_enabled =
+      shexp_env != nullptr && shexp_env[0] != '\0' && shexp_env[0] != '0';
+  if (!whole_enabled && !z_enabled && !shexp_enabled)
+    return false;
   // Staging binds per-layer NPU buffers; the layer list is logically
   // mutable here even though the trigger paths hold a const model.
   auto& self = const_cast<DeviceModel&>(*this);
@@ -2717,11 +2737,8 @@ bool DeviceModel::EnsureNpuStaged() const {
   // Z-projection NPU staging re-encodes stored weights into F16/BF16
   // tiles; measured on UD-Q4_K_XL it raised validate-prefill RMSE by
   // ~15% and slowed pp2048, so it is opt-in (GUFO_NPU_Z=1) only.
-  const char* z_env = std::getenv("GUFO_NPU_Z");
   const std::uint32_t z_rows =
-      (z_env != nullptr && z_env[0] != '\0' && z_env[0] != '0')
-          ? MixerHeads::All(config_).SsmValueDim()
-          : 0;
+      z_enabled ? MixerHeads::All(config_).SsmValueDim() : 0;
   const std::uint32_t k_z_slices =
       (npu.n() != 0 && z_rows != 0 && z_rows % npu.n() == 0)
           ? z_rows / npu.n()
@@ -2768,12 +2785,6 @@ bool DeviceModel::EnsureNpuStaged() const {
   // GUFO_NPU_WHOLE even when neither the z nor the shared-expert path
   // staged anything: the whole/two-bank routes run through model.npu().
   std::uint32_t whole_layers = 0;
-  const char* whole_env = std::getenv("GUFO_NPU_WHOLE");
-  const char* npu_dir = std::getenv("GUFO_NPU_DIR");
-  const bool whole_enabled =
-      whole_env != nullptr
-          ? whole_env[0] != '\0' && whole_env[0] != '0'
-          : npu_dir != nullptr && npu_dir[0] != '\0';
   if (whole_enabled && npu.n() != 0) {
     constexpr std::uint32_t kMaxWholeSlices = 12;
     std::uint32_t whole_ssm_layers = 0;
@@ -2844,9 +2855,6 @@ bool DeviceModel::EnsureNpuStaged() const {
   // Shared-expert NPU staging measured no prefill gain on UD-Q4_K_XL
   // (+0.2% alone) at a clear validate-prefill divergence cost, so it is
   // opt-in (GUFO_NPU_SHEXP=1) only, like the z staging above.
-  const char* shexp_env = std::getenv("GUFO_NPU_SHEXP");
-  const bool shexp_enabled = shexp_env != nullptr && shexp_env[0] != '\0' &&
-                             shexp_env[0] != '0';
   std::uint32_t shexp_layers = 0;
   for (auto& l : self.layers_) {
     if (!shexp_enabled ||

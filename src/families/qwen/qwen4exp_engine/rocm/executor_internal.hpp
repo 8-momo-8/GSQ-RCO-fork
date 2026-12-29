@@ -685,7 +685,14 @@ inline bool NpuWholeEnabled() {
     if (v != nullptr)
       return v[0] != '\0' && v[0] != '0';
     const char* dir = std::getenv("GUFO_NPU_DIR");
-    return dir != nullptr && dir[0] != '\0';
+    if (dir != nullptr)
+      return dir[0] != '\0';
+#ifdef GUFO_NPU
+    // Whole-projection prefill is on by default when the NPU is available.
+    return true;
+#else
+    return false;
+#endif
   }();
   return on;
 }

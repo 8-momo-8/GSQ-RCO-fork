@@ -177,7 +177,7 @@
       "providers": [
         "qwen4-35b-a3b-q4"
       ],
-      "help": "Fast mode quality preset: 8 routed experts, exact dense weights, packed int2 KV with an F16 side window and exact indexer; GUFO_FAST_EXPERTS, GUFO_FAST_DENSE, GUFO_FAST_LOWBIT and GUFO_FAST_KV_* tune speed/quality/KV"
+      "help": "Fast mode quality preset: 8 routed experts, exact dense weights, packed int2 KV with an F16 side window, exact indexer and NPU prefill by default when available; GUFO_FAST_EXPERTS, GUFO_FAST_DENSE, GUFO_FAST_LOWBIT and GUFO_FAST_KV_* tune speed/quality/KV"
     }
   ],
   "targets": {
