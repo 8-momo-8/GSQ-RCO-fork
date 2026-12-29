@@ -277,6 +277,25 @@ struct ExecutorTestAccess {
   static std::size_t Graphs(const Session& session) {
     return session.graphs_.size();
   }
+  static bool DemandMapped(const Session& session) {
+    for (const auto* regions :
+         {&session.kv_regions_, &session.mtp_kv_regions_,
+          &session.pooled_regions_, &session.mtp_pooled_regions_})
+      for (const auto& region : *regions)
+        if (region && region->demand_mapped())
+          return true;
+    return false;
+  }
+  static std::size_t MappedBytes(const Session& session) {
+    std::size_t bytes = 0;
+    for (const auto* regions :
+         {&session.kv_regions_, &session.mtp_kv_regions_,
+          &session.pooled_regions_, &session.mtp_pooled_regions_})
+      for (const auto& region : *regions)
+        if (region && region->demand_mapped())
+          bytes += region->mapped_bytes();
+    return bytes;
+  }
   static bool Capturing(const Executor& exec) { return exec.capturing_; }
   /// Forces a decode layout; returns the one Create calibrated.
   static bool SetDecodeOverlap(const Executor& exec, bool overlap) {
@@ -1638,7 +1657,19 @@ void FastSideChecks() {
     prefill(*reused, tokens(7, 16, 5));
     if (!Access::SideRotated(*reused))
       throw std::runtime_error("long prefill did not rotate side cache");
+    const bool demand_mapped = Access::DemandMapped(*reused);
+    if (demand_mapped && Access::MappedBytes(*reused) == 0)
+      throw std::runtime_error("reset fixture did not map state pages");
     reused->Reset();
+    if (demand_mapped) {
+      if (Access::MappedBytes(*reused) != 0)
+        throw std::runtime_error("reset kept demand-mapped state pages");
+      const auto account = reused->state_account();
+      if (account &&
+          (account->need_tokens() != 0 || account->mapped_bytes() != 0 ||
+           account->charged_bytes() != 0))
+        throw std::runtime_error("reset left an inconsistent state account");
+    }
     if (Access::SideRotated(*reused))
       throw std::runtime_error("reset kept the rotated side state");
     auto fresh = make_session();
@@ -1653,7 +1684,44 @@ void FastSideChecks() {
       require_same(expected, actual, "fast side reset reuse");
     }
   }
-  std::cout << "fast int2 side cache: graph, restore and reset exact\n";
+  // 4. A reset with a borrowed snapshot freezes its rows before the state
+  //    pages are unmapped; restoring the snapshot later stays exact.
+  {
+    auto source = make_session();
+    const auto prompt = tokens(11, 10, 7);
+    prefill(*source, prompt);
+    const auto bytes = exec->SnapshotBytes(*source, 0);
+    auto storage = std::make_shared<std::vector<std::uint8_t>>(bytes);
+    std::span<std::uint8_t> payload(storage->data(), storage->size());
+    std::shared_ptr<rocm::SnapshotState> deferred;
+    if (!exec->SaveSnapshot(*source, 0, payload, &error, &deferred, storage))
+      Throw("fast side borrowed snapshot", error);
+    if (!deferred)
+      throw std::runtime_error("fast side snapshot was not borrowed");
+    const bool demand_mapped = Access::DemandMapped(*source);
+    source->Reset();
+    if (demand_mapped && Access::MappedBytes(*source) != 0)
+      throw std::runtime_error(
+          "reset kept pages while snapshot borrowed state");
+    auto restored = make_session();
+    if (!exec->RestoreSnapshot(*restored, payload, nullptr, &error, 0,
+                               deferred.get()))
+      Throw("fast side borrowed restore", error);
+    // Snapshot restore omits the side cache, so compare with a live session
+    // forced onto the same packed path.
+    auto control = make_session();
+    prefill(*control, prompt);
+    Access::MarkSideMixed(*control, *exec);
+    std::vector<float> expected(config.vocab_size), actual(config.vocab_size);
+    for (std::uint32_t i = 0; i < 2; ++i) {
+      const auto token = static_cast<std::int32_t>(210 + i);
+      decode(*control, token, expected, true);
+      decode(*restored, token, actual, true);
+      require_same(expected, actual, "fast side borrowed restore continuation");
+    }
+  }
+  std::cout << "fast int2 side cache: graph, restore, reset and borrowed "
+               "snapshot exact\n";
 }
 
 int main(int argc, char** argv) {

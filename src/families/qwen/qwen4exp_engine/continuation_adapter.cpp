@@ -169,9 +169,12 @@ public:
     GuardAll();
   }
   void AfterReset() override {
-    // Native Reset queues zero fills. Settle them before exposing an empty
-    // slot to captures on independent streams.
+    // Native Reset queues zero fills. Settle them before releasing pages.
     Check(hipStreamSynchronize(adapter.model_->executor_->stream()));
+    // Invalidation preserved borrowers in BeforeRelease(); an explicit reset
+    // preserved them in BeforeReset(). Release mapped state before the slot
+    // becomes valid again.
+    session->session_->ReleaseMappedPages();
   }
   void BeforeRestore() override {
     BeforeExecution();
@@ -1200,6 +1203,8 @@ bool ContinuationAdapter::Invalidate(cache::Slot& slot) noexcept {
     state.restoring = false;
     state.expected.clear();
     state.coverage.clear();
+    // State::AfterReset() performs any deferred release before ResetImpl()
+    // makes the slot valid again.
     state.guard.AfterReset();
     return true;
   } catch (...) {

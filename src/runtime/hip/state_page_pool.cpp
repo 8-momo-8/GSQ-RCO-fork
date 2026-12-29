@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <utility>
 
@@ -509,6 +510,36 @@ hipStream_t PagePool::ZeroStream() {
 }
 
 std::size_t PagePool::ReleaseFree(std::size_t bytes) {
+  return ReleaseFreeImpl(bytes, 0);
+}
+
+std::size_t PagePool::ReleaseFreeAbove(std::size_t reserve_pages) {
+  std::size_t released = 0;
+  // A second pass covers pages returned by lenders or aliases while the first
+  // ran, without letting concurrent pool activity make reset wait forever.
+  for (int pass = 0; pass < 2; ++pass) {
+    // Do not let the pool thread recreate the warm-up debt while pages are
+    // being returned. A later explicit region reservation can warm it again.
+    {
+      const std::lock_guard lock(mutex_);
+      warm_bytes_ = 0;
+      refilling_ = false;
+    }
+    released +=
+        ReleaseFreeImpl(std::numeric_limits<std::size_t>::max(), reserve_pages);
+    if (Stats().free_pages <= reserve_pages)
+      break;
+  }
+  {
+    const std::lock_guard lock(mutex_);
+    warm_bytes_ = 0;
+    refilling_ = false;
+  }
+  return released;
+}
+
+std::size_t PagePool::ReleaseFreeImpl(std::size_t bytes,
+                                      std::size_t reserve_pages) {
   // Pages that done or stuck aliases keep come back once those are
   // unmapped: try that first. No device work is in flight, so the unmap
   // does not wait.
@@ -529,7 +560,7 @@ std::size_t PagePool::ReleaseFree(std::size_t bytes) {
     {
       std::lock_guard lock(mutex_);
       auto& list = recycled_.empty() ? free_ : recycled_;
-      if (list.empty())
+      if (list.empty() || free_.size() + recycled_.size() <= reserve_pages)
         break;
       handle = list.back();
       list.pop_back();
@@ -1125,8 +1156,37 @@ void PagePool::FreeAliases(const std::bitset<kScratchPages>& tried,
   alias_change_.notify_all();
 }
 
+void PagePool::CancelMapAhead(const Region* region) {
+  {
+    const std::lock_guard lock(mutex_);
+    std::erase_if(jobs_, [&](const auto& entry) {
+      const auto current = entry.second.region.lock();
+      return !current || current.get() == region;
+    });
+  }
+  {
+    const std::lock_guard lock(map_ahead_mutex_);
+    cancelled_map_ahead_.insert(region);
+  }
+  wake_.notify_one();
+}
+
+void PagePool::ResumeMapAhead(const Region* region) {
+  const std::lock_guard lock(map_ahead_mutex_);
+  cancelled_map_ahead_.erase(region);
+}
+
+bool PagePool::MapAheadCancelled(const Region* region) const {
+  const std::lock_guard lock(map_ahead_mutex_);
+  return cancelled_map_ahead_.contains(region);
+}
+
 void PagePool::MapAhead(const std::shared_ptr<Region>& region,
                         std::size_t rows) {
+  // Only a nonzero request resumes a trimmed region; zero-row calls must not
+  // accidentally revive an older canceled job.
+  if (rows != 0)
+    ResumeMapAhead(region.get());
   {
     std::lock_guard lock(mutex_);
     auto& job = jobs_[region.get()];

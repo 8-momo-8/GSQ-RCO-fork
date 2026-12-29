@@ -17,6 +17,7 @@
 #include <span>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "src/runtime/mem/ledger.hpp"
@@ -122,8 +123,14 @@ public:
   /// (AliasForCopy()) comes back once that alias is unmapped.
   void Release(hipMemGenericAllocationHandle_t handle);
   /// Maps `rows` of `region` on the pool thread. Requests for the same
-  /// region coalesce; the larger target wins.
+  /// region coalesce; the larger target wins. Nonzero explicit requests resume
+  /// map-ahead previously cancelled by a full region trim.
   void MapAhead(const std::shared_ptr<Region>& region, std::size_t rows);
+  /// Stops queued and subsequent map-ahead for a region being trimmed.
+  void CancelMapAhead(const Region* region);
+  /// Allows a new explicit map-ahead request for `region`.
+  void ResumeMapAhead(const Region* region);
+  [[nodiscard]] bool MapAheadCancelled(const Region* region) const;
   /// Creates up to `bytes` more pages ahead of use, while the host stays
   /// above the floor. Called when regions are reserved, so the expected working
   /// set is created at load, before memory fragments.
@@ -177,6 +184,11 @@ public:
   /// first where their unmap now succeeds. Releasing
   /// waits for the device: call it only while no GPU work is in flight.
   std::size_t ReleaseFree(std::size_t bytes);
+  /// Gives up free pages above `reserve_pages`, retaining that reserve for
+  /// map-ahead and first writes. Clears outstanding warm-up debt so the pool
+  /// does not immediately recreate the released pages. Returns driver bytes.
+  /// Call only while no GPU work is in flight.
+  std::size_t ReleaseFreeAbove(std::size_t reserve_pages);
 
   // Remaps and what must follow them. Memory mapped at an address that
   // just lost a mapping is not reachable there until a barrier flushed the
@@ -330,6 +342,7 @@ private:
     bool release{false};
   };
   void Run();
+  std::size_t ReleaseFreeImpl(std::size_t bytes, std::size_t reserve_pages);
   [[nodiscard]] bool CreatePage(hipMemGenericAllocationHandle_t* handle);
   [[nodiscard]] std::size_t TargetFreePages();
   /// Borrows when fewer than `pages` are free and the host is near its
@@ -452,6 +465,8 @@ private:
   std::vector<std::weak_ptr<PageLender>> lenders_;
   std::unordered_map<hipMemGenericAllocationHandle_t, std::weak_ptr<PageLender>>
       homes_;
+  mutable std::mutex map_ahead_mutex_;
+  std::unordered_set<const Region*> cancelled_map_ahead_;
   std::size_t lent_{0};
   std::size_t returned_{0};
   std::size_t warm_bytes_{0};

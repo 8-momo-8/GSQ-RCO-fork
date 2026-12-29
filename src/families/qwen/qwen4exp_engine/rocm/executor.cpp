@@ -4,6 +4,8 @@
 #include "src/platform/os/module.hpp"
 #include "src/runtime/hip/arch.hpp"
 #include "src/runtime/hip/buffer_sink.hpp"
+#include "src/runtime/hip/state_page_pool.hpp"
+#include "src/runtime/hip/state_shared_page.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -547,14 +549,39 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
   ngram_snapshots_.resize(depth);
 }
 
+bool Session::HasDemandMappedRegions() const noexcept {
+  const auto demand_mapped = [](const auto& regions) {
+    for (const auto& region : regions)
+      if (region && region->demand_mapped())
+        return true;
+    return false;
+  };
+  return demand_mapped(kv_regions_) || demand_mapped(mtp_kv_regions_) ||
+         demand_mapped(pooled_regions_) || demand_mapped(mtp_pooled_regions_);
+}
+
 void Session::Reset(bool reuse_scratch) {
-  // Reset leaves append-only rows intact. Preserve them at the first write
-  // that would overwrite them, allowing cancellation to resume by rewind.
+  // Hook-free resets preserve and release immediately. Adapter invalidation
+  // releases in AfterReset(), before guard publication.
+  if (!continuation_hooks_ && HasDemandMappedRegions()) {
+    bool drained = true;
+    if (owner_ && owner_->stream() != nullptr) {
+      const auto result = hipStreamSynchronize(owner_->stream());
+      if (result != hipSuccess) {
+        (void)hipGetLastError();
+        drained = false;
+      }
+    }
+    if (drained)
+      ReleaseMappedPages();
+  }
+  // Drop the live append-only frontier. Hook-free releases happen above;
+  // adapter invalidation releases in AfterReset() before guard publication.
   // Scratch is overwritten by the next verification. Retaining its stable
   // addresses also retains the graphs; freeing it at every cache reassignment
-  // makes later MTP or DFlash2 requests allocate and record those shapes
-  // again (two verifier graphs and their rollback rows per request). Its full
-  // bound is already included in speculative SessionBytes and AllocatedBytes.
+  // makes later MTP or DFlash2 requests allocate and record those shapes again
+  // (two verifier graphs and their rollback rows per request). Its full bound
+  // is already included in speculative SessionBytes and AllocatedBytes.
   gdn_pending_ = 0;
   chain_rows_ = 0;
   gdn_conv_pending_ = 0;
@@ -609,6 +636,106 @@ void Session::Reset(bool reuse_scratch) {
   if (ple_history_ != nullptr) {
     zero(ple_history_, static_cast<std::size_t>(c.PleConvHistory()) *
                            c.HcDim() * sizeof(float));
+  }
+}
+
+bool Session::PreserveSnapshotsForRelease() noexcept {
+  if (!snapshots_) {
+    snapshot_position_ = 0;
+    snapshot_mtp_position_ = 0;
+    return true;
+  }
+  try {
+    // RestoreSnapshot() releases the destination registry lock before calling
+    // Reset(). If another thread holds it, leave the pages mapped rather than
+    // introducing a cross-registry wait or deadlock.
+    std::unique_lock lock(snapshots_->mutex, std::try_to_lock);
+    if (!lock.owns_lock() || snapshots_->failure)
+      return false;
+    // Materialization can leave live_bytes set after pending_bytes reaches
+    // zero. Preserve the union so no row borrowed from the device is left
+    // behind before its pages are unmapped.
+    bool borrowed_rows = false;
+    for (const auto& weak : snapshots_->pending) {
+      if (const auto snapshot = weak.lock())
+        for (auto& region : snapshot->regions_) {
+          const auto live = std::min(region.live_bytes, region.bytes);
+          region.pending_bytes =
+              std::min(region.bytes, std::max(region.pending_bytes, live));
+          borrowed_rows = borrowed_rows || region.pending_bytes != 0;
+        }
+    }
+    if (!borrowed_rows) {
+      snapshots_->pending.clear();
+      snapshot_position_ = 0;
+      snapshot_mtp_position_ = 0;
+      return true;
+    }
+    snapshots_->Preserve(0, 0, 0, 0);
+    if (snapshots_->failure)
+      return false;
+    // Every borrowed row is now in the snapshot payload or its saved chunks.
+    snapshots_->pending.clear();
+    snapshot_position_ = 0;
+    snapshot_mtp_position_ = 0;
+    return true;
+  } catch (...) {
+    try {
+      snapshots_->failure = std::current_exception();
+    } catch (...) {
+    }
+    return false;
+  }
+}
+
+void Session::ReleaseMappedPages() noexcept {
+  if (!HasDemandMappedRegions())
+    return;
+  // Freeze any snapshots still borrowing these pages before the first unmap.
+  // A failed or busy registry leaves the pages mapped instead of risking a
+  // borrowed row.
+  if (!PreserveSnapshotsForRelease())
+    return;
+  try {
+    // StateAccount::TrimTo(0) clears the old frontier and drives every
+    // registered KV region through Region::TrimTo's shared-page logic.
+    if (account_)
+      (void)account_->TrimTo(0);
+    const auto trim = [](auto& regions) {
+      for (auto& region : regions)
+        if (region)
+          region->TrimTo(0);
+    };
+    // Repeat the explicit walk for pooled and uncharged regions, and for any
+    // region not registered with the account. The account is already at zero.
+    trim(kv_regions_);
+    trim(mtp_kv_regions_);
+    trim(pooled_regions_);
+    trim(mtp_pooled_regions_);
+  } catch (...) {
+    // A failed region trim leaves any remaining pages mapped.
+    return;
+  }
+  // Every TrimTo(0) unmap drains device work; return free pages only after
+  // the complete region walk has finished.
+  int device = 0;
+  if (hipGetDevice(&device) == hipSuccess) {
+    try {
+      // Stale park aliases must be unmapped before their pages can return to
+      // the driver; live checkpoint aliases are not touched by Sweep().
+      if (auto park = gufo::mem::PagePark::ForDevice(device))
+        (void)park->Sweep();
+    } catch (...) {
+      // Park sweeping is best-effort.
+    }
+    try {
+      if (auto pool = gufo::mem::PagePool::ForDevice(device))
+        (void)pool->ReleaseFreeAbove(gufo::mem::PagePool::kHighPages);
+    } catch (...) {
+      // Page release is best-effort; the regions are already unmapped.
+    }
+  } else {
+    (void)hipGetLastError();
   }
 }
 

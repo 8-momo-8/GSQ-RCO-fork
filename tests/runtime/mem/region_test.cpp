@@ -4,12 +4,14 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -596,6 +598,29 @@ void MapAhead() {
   assert(region->Ensure(40000, &error));
 }
 
+// Trimming cancels both queued and active map-ahead. A later explicit
+// request resumes it, so reset does not leave a region pinned or unable to
+// grow again.
+void TrimCancelsMapAhead() {
+  std::string error;
+  auto region = Region::Create({.row_bytes = 2048, .rows = 1 << 16}, &error);
+  assert(region && region->demand_mapped());
+  assert(region->Ensure(16, &error));
+  region->MapAhead(40000);
+  region->TrimTo(0);
+  auto pool = PagePool::ForDevice(0);
+  pool->Drain();
+  assert(region->mapped_bytes() == 0 && region->backed_rows() == 0);
+  // A writer settles the remapped addresses before map-ahead can use them
+  // again, and a later explicit request resumes map-ahead past one page.
+  assert(region->Ensure(16, &error));
+  const auto settled = region->backed_rows();
+  region->MapAhead(40000);
+  pool->Drain();
+  assert(region->backed_rows() > settled);
+  region->TrimTo(0);
+}
+
 // Pages recycled from a released region come back zeroed, as new ones do;
 // so does memory a whole allocation reuses.
 void Recycled() {
@@ -991,6 +1016,35 @@ void SharedSegments() {
   assert(pool->Stats().pages_in_use == used_before);
 }
 
+// ReleaseFreeAbove leaves the requested reserve and keeps the pool ledger
+// balanced when the last reserved page is destroyed with the pool.
+void ReleaseFreeAboveReserve() {
+  auto& ledger = StateLedger::Process();
+  std::size_t pooled_before = 0;
+  {
+    PagePool pool(
+        0, [](std::uint64_t) { return false; }, [] { return std::uint64_t{0}; },
+        0);
+    pool.Stop();
+    (void)pool.ReleaseFree(std::numeric_limits<std::size_t>::max());
+    assert(pool.Stats().free_pages == 0);
+    pooled_before = ledger.Totals().pooled_bytes;
+    std::array<hipMemGenericAllocationHandle_t, 3> handles{};
+    for (auto& handle : handles) {
+      bool recycled = false;
+      assert(pool.Acquire(&handle, &recycled));
+    }
+    for (const auto handle : handles)
+      pool.Release(handle);
+    assert(pool.Stats().free_pages == 3);
+    assert(pool.ReleaseFreeAbove(1) == 2 * kPageBytes);
+    assert(pool.Stats().free_pages == 1);
+    assert(pool.Stats().pages_in_use == 0);
+    assert(ledger.Totals().pooled_bytes == pooled_before + kPageBytes);
+  }
+  assert(ledger.Totals().pooled_bytes == pooled_before);
+}
+
 // Reclaim stops once the host reads back the cache it evicted, and goes on
 // while no one does. The pool sees no free blocks, plenty of MemAvailable and
 // a fake workingset_refault_file counter.
@@ -1078,12 +1132,14 @@ int main() {
   FullScratch();
   SettleEndsHolds();
   MapAhead();
+  TrimCancelsMapAhead();
   GraphAcrossGrowth();
   SharedPages();
   SharedSegments();
   Lending();
   RefaultBrake();
   Starved();
+  ReleaseFreeAboveReserve();
   const auto stats =
       PagePool::ForDevice(0)->Stats();  // after Stop: counters only
   // Every page that left the pool has arrived at the driver or the cache.

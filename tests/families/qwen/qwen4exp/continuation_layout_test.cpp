@@ -267,6 +267,51 @@ void CheckInt2Layout(bool mtp) {
               "int2 TP changed a whole component");
   }
 }
+void CheckInt2ColdKvFootprint() {
+  auto c = ProductionGeometry();
+  c.num_layers = 10;
+  c.full_attention_interval = 1;
+  c.context_length = 1048576;
+  const qfn::ContinuationLayout layout(c, false, c.context_length, 8, 0, 1,
+                                       qfn::KvFormat::kInt2);
+  constexpr std::uint32_t kTokens = 1048576;
+  constexpr std::uint64_t kRowBytes = 136;
+  Require(qfn::KvInt2DataBytes(2, 256) == 128,
+          "int2 WHT payload is not 128 packed bytes");
+  Require(qfn::KvInt2HeaderBytes(2, 256) == 8,
+          "int2 WHT header is not 8 mean/sigma bytes");
+  Require(qfn::KvInt2RowBytes(2, 256) == kRowBytes,
+          "int2 WHT row stride changed");
+  const auto positions = layout.Positions(kTokens, 0, kTokens / 4, 0);
+  Require(positions.size() == layout.Components().size(),
+          "int2 cold-KV positions do not cover the component inventory");
+  std::uint64_t components = 0, bytes_per_token = 0, cold_bytes = 0;
+  for (std::size_t i = 0; i < layout.Components().size(); ++i) {
+    const auto& component = layout.Components()[i];
+    if (component.part != qfn::ContinuationPart::kKey &&
+        component.part != qfn::ContinuationPart::kValue)
+      continue;
+    Require(component.descriptor.kind == cache::ComponentKind::kAppendRows,
+            "int2 cold-KV rows are not exact append rows");
+    Require(component.descriptor.row_bytes == kRowBytes,
+            "int2 cold-KV row is not 136 bytes");
+    Require(component.descriptor.rows_per_chunk == 256,
+            "int2 cold-KV append chunk geometry changed");
+    Require(positions[i].valid_rows == kTokens,
+            "int2 cold-KV frontier was pruned");
+    ++components;
+    bytes_per_token += component.descriptor.row_bytes;
+    cold_bytes +=
+        std::uint64_t{component.descriptor.row_bytes} * positions[i].valid_rows;
+  }
+  Require(components == 20, "ten attention layers must have twenty K/V rows");
+  Require(bytes_per_token == 2720, "int2 K+V must occupy 2720 bytes/token");
+  Require(cold_bytes == 2852126720ULL,
+          "int2 K+V must occupy 2.65625 GiB at 1M tokens");
+  Require(cold_bytes == std::uint64_t{10} * 2 * kRowBytes * kTokens,
+          "int2 cold-KV footprint formula mismatch");
+}
+
 void CheckBacking(bool mtp, std::uint32_t context, std::uint32_t concurrency,
                   std::size_t ram, std::size_t checkpoints,
                   std::size_t independent_rows) {
@@ -332,6 +377,7 @@ int main() {
       CheckBacking(mtp, 4096, 16, 8ULL << 30, 16, 16 * 4096);
       CheckBacking(mtp, 133760, 1, 8ULL << 30, 8, 2 * 100000);
     }
+    CheckInt2ColdKvFootprint();
     const auto c = ProductionGeometry();
     // Under TP=2 each rank caches its half of every trunk GDN and attention
     // block, as its device model keeps them; the MTP block stays whole.

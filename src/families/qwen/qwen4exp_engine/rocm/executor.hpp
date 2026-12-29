@@ -359,8 +359,17 @@ private:
   mutable std::shared_ptr<const SnapshotLineage> snapshot_lineage_;
   mutable std::uint32_t snapshot_position_{0};
   mutable std::uint32_t snapshot_mtp_position_{0};
+  [[nodiscard]] bool HasDemandMappedRegions() const noexcept;
+  /// Preserves borrowed snapshots and releases demand-mapped pages after the
+  /// caller drains the executor stream and retires borrowers. Adapter
+  /// invalidation calls this before ResetImpl() marks the slot valid.
+  void ReleaseMappedPages() noexcept;
   void PreserveSnapshots(std::uint32_t position,
                          std::uint32_t mtp_position) const;
+  /// Copies borrowed snapshot rows before reset unmaps their source pages.
+  /// False leaves the pages mapped when the registry is busy or preservation
+  /// cannot complete.
+  [[nodiscard]] bool PreserveSnapshotsForRelease() noexcept;
 };
 
 /// A frozen mutable frontier with append-only caches owned by its live session.

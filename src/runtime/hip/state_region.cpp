@@ -151,6 +151,8 @@ std::shared_ptr<Region> Region::Create(
 }
 
 Region::~Region() {
+  if (pool_)
+    pool_->ResumeMapAhead(this);
   if (base_ == nullptr)
     return;
   if (!pool_) {
@@ -183,6 +185,11 @@ std::size_t Region::CoveredRows(std::size_t pages_end_bytes,
 
 bool Region::EnsureAhead(std::size_t rows) {
   std::lock_guard lock(mutex_);
+  // A full TrimTo(0) cancels queued work and a pool job between steps.
+  // Checking under the region lock closes the race with a job in MapPages():
+  // that job finishes before TrimTo() can unmap, and the next step stops.
+  if (rows != 0 && pool_ && pool_->MapAheadCancelled(this))
+    return false;
   rows = AheadLimit(rows);
   if (backed_rows() >= rows)
     return true;
@@ -604,6 +611,13 @@ void Region::TrimTo(std::size_t rows) {
   if (!pool_)
     return;
   rows = std::min(rows, shape_.rows);
+  if (rows == 0) {
+    // A fully trimmed region must not be mapped again by an older map-ahead
+    // job. EnsureAhead() checks this after taking the region lock, so an
+    // active job either finishes before the unmap or stops before its next
+    // step.
+    pool_->CancelMapAhead(this);
+  }
   std::lock_guard lock(mutex_);
   std::vector<bool> drop(pages_.size(), true);
   for (std::size_t s = 0; s < shape_.segments && rows != 0; ++s) {
