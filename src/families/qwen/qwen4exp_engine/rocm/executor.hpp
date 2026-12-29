@@ -200,10 +200,19 @@ private:
     const qwen::vision::DeviceRope* rope{nullptr};
     __half* k_cache{nullptr};  ///< [max_context][kv_heads*d]
     __half* v_cache{nullptr};  ///< [max_context][kv_heads*d]
+    __half* k_side{nullptr};   ///< int2 side cache [sink+recent][kv_heads*d]
+    __half* v_side{nullptr};   ///< int2 side cache [sink+recent][kv_heads*d]
+    std::uint32_t* side_tags{nullptr};  ///< side cache position tags
     float* index_k{nullptr};   ///< [index_capacity_][indexer_dim] raw ring
     __half* block_k{nullptr};  ///< [max_context/ratio][indexer_dim]
     /// StrideKV: last refreshed narrow-decode selection, one bit per block.
     std::uint32_t* stride_mask{nullptr};
+    /// Fast-mode MTP draft window: visible tokens and packed-cache ring mask
+    /// (0 = full absolute-position cache).
+    std::uint32_t window{0};
+    std::uint32_t ring_mask{0};
+    /// Fast int2 side cache has been rotated in place for the mixed phase.
+    bool side_rotated{false};
   };
   /// Per-launch values the kernels read from device memory, so a captured
   /// graph replays at any position.
@@ -221,10 +230,16 @@ private:
   struct MtpState {
     __half* k_cache{nullptr};
     __half* v_cache{nullptr};
+    __half* k_side{nullptr};
+    __half* v_side{nullptr};
+    std::uint32_t* side_tags{nullptr};
     float* index_k{nullptr};
     __half* block_k{nullptr};
     std::uint32_t* stride_mask{nullptr};
     std::uint32_t blocks{0};
+    std::uint32_t window{0};
+    std::uint32_t ring_mask{0};
+    std::uint32_t ring_rows{0};
     float* h{nullptr};  ///< [hc_dim] wide residual handed to the next draft
     float* target_hidden{nullptr};  ///< last max_speculative trunk rows
     std::uint32_t position{0};
@@ -371,8 +386,14 @@ public:
   /// covering its positions past it, up to the configured one; its cached
   /// keys are re-rotated when the factor changes.
   [[nodiscard]] bool DynamicYarn() const noexcept { return dynamic_yarn_; }
-  /// Optional int8 KV cache layout selected by --qwen4-fast.
-  [[nodiscard]] bool KvInt8() const noexcept { return options_.kv_int8; }
+  /// Optional low-bit KV cache layout selected by --qwen4-fast.
+  [[nodiscard]] KvFormat Kv() const noexcept { return options_.kv; }
+  /// Fast mode raw indexer ring rows use int8 storage.
+  [[nodiscard]] bool IndexRawInt8() const noexcept {
+    return options_.index_raw_int8;
+  }
+  /// Fast mode pooled indexer block keys use int8 storage.
+  [[nodiscard]] bool BlockInt8() const noexcept { return options_.block_int8; }
   /// Sparse-attention token budget: the model's indexer_top_k, or fast
   /// mode's reduced ShadowKV-style budget.
   [[nodiscard]] std::uint32_t SparseTopK() const noexcept {
@@ -415,12 +436,18 @@ public:
                       std::uint32_t count, bool pooled,
                       const qwen::vision::DeviceRope* rope, __half* destination,
                       hipStream_t stream, bool draft = false) const;
-  /// As CopyNativeKeys for an int8-layout K cache (not pooled keys): the
-  /// destination receives freshly quantized int8 rows in the same layout.
-  void CopyNativeKeysInt8(const Session& s, const __half* rows,
-                          std::uint32_t first, std::uint32_t count, bool draft,
-                          const qwen::vision::DeviceRope* rope,
-                          __half* destination, hipStream_t stream) const;
+  /// As CopyNativeKeys for a low-bit K cache (not pooled keys): the
+  /// destination receives freshly quantized rows in the selected layout.
+  void CopyNativeKeysLowBit(const Session& s, const __half* rows,
+                            std::uint32_t first, std::uint32_t count,
+                            bool draft,
+                            const qwen::vision::DeviceRope* rope,
+                            __half* destination, hipStream_t stream) const;
+  /// As CopyNativeKeys for compressed int8 pooled block keys.
+  void CopyNativeIndexKeysInt8(const Session& s, const __half* rows,
+                               std::uint32_t first, std::uint32_t count,
+                               const qwen::vision::DeviceRope* rope,
+                               void* destination, hipStream_t stream) const;
 
   struct Options {
     /// The model's per-launch operator table (required).
@@ -473,12 +500,26 @@ public:
     /// Fast mode StrideKV: reuse the last query block selection for this
     /// many narrow decode passes before refreshing (1 refreshes every pass).
     std::uint32_t kv_stride{1};
-    /// Fast mode KV compression: int8 per-token/per-head cache with fp16
-    /// scales instead of fp16 rows.
-    bool kv_int8{false};
+    /// Fast mode KV compression: packed low-bit row layout (F16, int8, or
+    /// Lloyd-Max 2-bit per 128-element block).
+    KvFormat kv{KvFormat::kF16};
+    /// Fast mode indexer compression: int8 raw ring rows with one F32 scale
+    /// per row (FP32 when false).
+    bool index_raw_int8{false};
+    /// Fast mode pooled block keys: int8 with one F32 scale per row (F16
+    /// when false).
+    bool block_int8{false};
     /// StrideKV recent complete blocks always kept visible on reused masks
     /// (0 selects the default).
     std::uint32_t kv_recent{0};
+    /// int2 KV side cache: F16 rows for the first sink tokens and the most
+    /// recent (power-of-two) tokens; recent 0 disables it.
+    std::uint32_t kv_side_sink{0};
+    std::uint32_t kv_side_recent{0};
+    /// Fast-mode MTP draft window (tokens): the predictor keeps only a ring
+    /// of this many K/V rows and attends densely over them, dropping its own
+    /// indexer/pooled keys. Zero keeps the full predictor cache and indexer.
+    std::uint32_t mtp_window{0};
     /// TP=2: exchanges `bytes` of this rank's partial sum at `data` with the
     /// peer and adds the peer's partial in place, queued on `stream` without
     /// waiting (see gufo::distributed::MakeTpAllReduce). Required, with
@@ -618,6 +659,10 @@ public:
   /// Asks the page pool to back the rows EnsureKv() would, without waiting.
   void MapKvAhead(Session& session, std::uint32_t trunk_end,
                   std::uint32_t mtp_end) const;
+  /// Marks every int2 F16 side-cache slot stale (external restores overwrite
+  /// packed rows without their side copies).
+  [[nodiscard]] bool InvalidateKvSide(Session& session,
+                                      std::string* error_msg) const;
   /// Before rows [first, end) of the trunk's K/V and blocks [first_block,
   /// end_block) of its pooled keys (the predictor's with `draft`) are
   /// written: pages of them that a checkpoint or another session shares
@@ -1073,6 +1118,19 @@ public:
   [[nodiscard]] std::uint32_t max_speculative() const noexcept {
     return options_.max_speculative;
   }
+  /// Fast-mode predictor window rows (0 = full predictor cache).
+  [[nodiscard]] std::uint32_t MtpWindow() const noexcept {
+    return options_.fast_mode ? options_.mtp_window : 0;
+  }
+  /// Predictor ring capacity for a session `max_context`: a power of two at
+  /// least min(max_context, MtpWindow()), or max_context without a window.
+  [[nodiscard]] std::uint32_t MtpRingRows(std::uint32_t max_context) const noexcept {
+    const auto window = MtpWindow();
+    if (window == 0)
+      return max_context;
+    return static_cast<std::uint32_t>(
+        std::bit_ceil(std::min<std::uint64_t>(max_context, window)));
+  }
   [[nodiscard]] std::uint32_t max_logit_rows() const noexcept {
     return options_.max_logit_rows;
   }
@@ -1119,6 +1177,9 @@ private:
       gufo::mem::StateBufferId state{0};
       gufo::mem::StateBufferId k{0};
       gufo::mem::StateBufferId v{0};
+      gufo::mem::StateBufferId k_side{0};
+      gufo::mem::StateBufferId v_side{0};
+      gufo::mem::StateBufferId side_tags{0};
       gufo::mem::StateBufferId index_k{0};
       gufo::mem::StateBufferId block_k{0};
       gufo::mem::StateBufferId stride_mask{0};

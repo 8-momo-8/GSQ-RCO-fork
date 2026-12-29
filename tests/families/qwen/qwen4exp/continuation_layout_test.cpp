@@ -149,7 +149,8 @@ void CheckExtendedContext(bool mtp) {
 }
 void CheckInt8Layout(bool mtp) {
   const auto c = ProductionGeometry();
-  const qfn::ContinuationLayout layout(c, mtp, 100000, 8, 0, 1, true);
+  const qfn::ContinuationLayout layout(c, mtp, 100000, 8, 0, 1,
+                                       qfn::KvFormat::kInt8);
   Require(layout.Components().size() == (mtp ? 130 : 124),
           "int8 layout changed the component inventory");
   Require(layout.PrivateBytes() == (mtp ? 119420576 : 119050400),
@@ -174,7 +175,8 @@ void CheckInt8Layout(bool mtp) {
     Require(layout.RowBytes(target, draft, target / 4, draft / 4) == expected,
             "int8 continuation row byte claim mismatch");
   }
-  const qfn::ContinuationLayout half(c, mtp, 100000, 8, 0, 2, true);
+  const qfn::ContinuationLayout half(c, mtp, 100000, 8, 0, 2,
+                                      qfn::KvFormat::kInt8);
   Require(half.Components().size() == layout.Components().size(),
           "int8 TP layout changed components");
   for (std::size_t i = 0; i < layout.Components().size(); ++i) {
@@ -188,6 +190,81 @@ void CheckInt8Layout(bool mtp) {
     else
       Require(b.descriptor.row_bytes == a.descriptor.row_bytes,
               "int8 TP changed a whole component");
+  }
+}
+void CheckIndexInt8Layout(bool mtp) {
+  const auto c = ProductionGeometry();
+  const qfn::ContinuationLayout layout(c, mtp, 100000, 8, 0, 1,
+                                       qfn::KvFormat::kF16, 0, true, true);
+  Require(layout.Components().size() == (mtp ? 130 : 124),
+          "index int8 layout changed the component inventory");
+  Require(layout.PrivateBytes() ==
+              (mtp ? std::size_t{119420576} - 14820
+                   : std::size_t{119050400} - 13680),
+          "index int8 private byte claim differs from independent geometry");
+  for (const auto& component : layout.Components()) {
+    if (component.part == qfn::ContinuationPart::kPooledKeys ||
+        component.part == qfn::ContinuationPart::kDraftPooledKeys)
+      Require(component.descriptor.row_bytes == 132,
+              "index int8 pooled key row is not 128 codes plus a f32 scale");
+    if (component.part == qfn::ContinuationPart::kRawKeys ||
+        component.part == qfn::ContinuationPart::kDraftRawKeys)
+      Require(component.descriptor.state_bytes ==
+                  std::size_t{layout.RawCapacity()} * 132,
+              "index int8 raw ring does not use 128 codes plus a f32 scale");
+  }
+  for (const auto target : {32768U, 100000U}) {
+    const auto draft = mtp ? target - 1 : 0;
+    const auto expected =
+        std::size_t{target} * 24580 + std::size_t{target / 4} * 1584 +
+        (mtp ? std::size_t{draft} * 2048 + std::size_t{draft / 4} * 132 : 0);
+    Require(layout.RowBytes(target, draft, target / 4, draft / 4) == expected,
+            "index int8 continuation row byte claim mismatch");
+  }
+}
+void CheckInt2Layout(bool mtp) {
+  const auto c = ProductionGeometry();
+  const qfn::ContinuationLayout layout(c, mtp, 100000, 8, 0, 1,
+                                       qfn::KvFormat::kInt2);
+  Require(layout.Components().size() == (mtp ? 130 : 124),
+          "int2 layout changed the component inventory");
+  Require(layout.PrivateBytes() == (mtp ? 119420576 : 119050400),
+          "int2 layout changed private state bytes");
+  for (const auto& component : layout.Components()) {
+    if (component.part == qfn::ContinuationPart::kKey ||
+        component.part == qfn::ContinuationPart::kValue ||
+        component.part == qfn::ContinuationPart::kDraftKey ||
+        component.part == qfn::ContinuationPart::kDraftValue)
+      Require(component.descriptor.row_bytes == 136,
+              "int2 K/V row is not 128 packed bytes plus 8 mean/sigma bytes");
+    if (component.part == qfn::ContinuationPart::kPooledKeys ||
+        component.part == qfn::ContinuationPart::kDraftPooledKeys)
+      Require(component.descriptor.row_bytes == 256,
+              "int2 layout changed pooled fp16 key rows");
+  }
+  for (const auto target : {32768U, 100000U}) {
+    const auto draft = mtp ? target - 1 : 0;
+    const auto expected =
+        std::size_t{target} * 3268 + std::size_t{target / 4} * 3072 +
+        (mtp ? std::size_t{draft} * 272 + std::size_t{draft / 4} * 256 : 0);
+    Require(layout.RowBytes(target, draft, target / 4, draft / 4) == expected,
+            "int2 continuation row byte claim mismatch");
+  }
+  const qfn::ContinuationLayout half(c, mtp, 100000, 8, 0, 2,
+                                      qfn::KvFormat::kInt2);
+  Require(half.Components().size() == layout.Components().size(),
+          "int2 TP layout changed components");
+  for (std::size_t i = 0; i < layout.Components().size(); ++i) {
+    const auto& a = layout.Components()[i];
+    const auto& b = half.Components()[i];
+    const bool split = a.part == qfn::ContinuationPart::kKey ||
+                       a.part == qfn::ContinuationPart::kValue;
+    if (split)
+      Require(b.descriptor.row_bytes == 68,
+              "int2 TP rank K/V row is not 64 packed bytes plus 4 mean/sigma bytes");
+    else
+      Require(b.descriptor.row_bytes == a.descriptor.row_bytes,
+              "int2 TP changed a whole component");
   }
 }
 void CheckBacking(bool mtp, std::uint32_t context, std::uint32_t concurrency,
@@ -247,6 +324,8 @@ int main() {
     for (const auto mtp : {false, true}) {
       CheckExtendedContext(mtp);
       CheckInt8Layout(mtp);
+      CheckInt2Layout(mtp);
+      CheckIndexInt8Layout(mtp);
       CheckBacking(mtp, 32768, 2, 8ULL << 30, 32, 2 * 32768);
       CheckBacking(mtp, 32768, 2, 2ULL << 30, 8, 2 * 4096);
       CheckBacking(mtp, 4096, 8, 8ULL << 30, 8, 8 * 4096);

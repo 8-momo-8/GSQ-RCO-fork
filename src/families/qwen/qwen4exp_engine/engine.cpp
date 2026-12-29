@@ -410,15 +410,31 @@ Model::ExecutorSetup Model::SetUpExecutor() const {
                  : fallback;
     };
     exec.sparse_top_k = env_u32("GUFO_FAST_SPARSE_TOPK", 0);
-    // Fast mode defaults to the compressed KV path: int8 KV rows and
-    // StrideKV 4 (recent window defaults to the full allowed 128 blocks).
-    // GUFO_FAST_KV_INT8=0 and GUFO_FAST_KV_STRIDE=1 restore the fp16,
-    // every-pass behavior.
+    // Fast mode defaults to the packed 2-bit KV path with an unrotated F16
+    // side window (exact until the context outgrows it) and a fresh selection
+    // every pass: stride 1 has higher quality and measured slightly faster
+    // than the reused mask on int2. GUFO_FAST_KV_BITS selects 16/0, 8, or 2;
+    // GUFO_FAST_KV_INT8=0/1 selects F16/int8 when GUFO_FAST_KV_BITS is unset.
+    // GUFO_FAST_KV_STRIDE overrides the selection cadence.
     exec.kv_stride = std::max<std::uint32_t>(
-        1, env_u32("GUFO_FAST_KV_STRIDE", 4));
-    const char* kv8 = std::getenv("GUFO_FAST_KV_INT8");
-    exec.kv_int8 = kv8 == nullptr || kv8[0] != '0';
+        1, env_u32("GUFO_FAST_KV_STRIDE", 1));
+    exec.kv = FastKvFormatFromEnv();
     exec.kv_recent = env_u32("GUFO_FAST_KV_RECENT", 0);
+    exec.kv_side_sink = env_u32("GUFO_FAST_KV_SIDE_SINK", KvSideSinkTokens);
+    exec.kv_side_recent =
+        env_u32("GUFO_FAST_KV_SIDE_RECENT", KvSideRecentTokens);
+    if (exec.kv_side_recent != 0 &&
+        (exec.kv_side_recent & (exec.kv_side_recent - 1)) != 0)
+      exec.kv_side_recent =
+          std::bit_floor(exec.kv_side_recent);
+    // Fast mode keeps the exact indexer by default: int8 raw/block rows
+    // noticeably change sparse selection. Both remain opt-in compression.
+    exec.index_raw_int8 = env_u32("GUFO_FAST_INDEX_INT8", 0) != 0;
+    exec.block_int8 = env_u32("GUFO_FAST_BLOCK_INT8", 0) != 0;
+    // The predictor drafts from a bounded exact-window ring: a dense recent
+    // window replaces its own indexer/pooled keys, cutting ~7 GiB across 20
+    // full-context sessions. Zero restores the full predictor cache.
+    exec.mtp_window = env_u32("GUFO_FAST_MTP_WINDOW", 4096);
   }
   return setup;
 }
@@ -463,8 +479,7 @@ void Model::Announce(rocm::DeviceModel& planned,
       .state_bytes = sessions * (need.session_bytes + drafter_state.bytes()),
       .host_bytes = need.host_bytes + drafter.host_bytes() +
                     sessions * need.session_host_bytes,
-      .growth_bytes = sessions * (need.session_growth_bytes +
-                                  VisionStateBytes(options_.max_context))};
+      .growth_bytes = sessions * need.session_growth_bytes};
   // The upload allocates by the decision that is announced here. Whatever else
   // finds the heap nearly full falls back to managed memory on its own, and
   // ext::CorrectManaged() tells it at ready.
@@ -666,20 +681,14 @@ std::size_t Model::ResidentBytes() const noexcept {
   return device_->resident_bytes() + (vision_ ? vision_->ResidentBytes() : 0);
 }
 
-std::size_t Model::VisionStateBytes(std::uint32_t context) const noexcept {
-  return vision_
-             ? std::size_t{context} * (config().hidden_size * sizeof(float) +
-                                       3 * sizeof(std::int32_t)) +
-                   64
-             : 0;
-}
-
 std::size_t Model::SessionBytes(core::SessionMode mode,
                                 std::uint32_t context) const {
   // Rollback rows for the longest verification: drafts in a speculative
   // session, grammar forced tokens in an autoregressive one.
+  // Vision embeddings are allocated per image request and reported through
+  // the active session's AllocatedBytes(), not reserved as fixed context
+  // state for every preallocated text session.
   return executor_->SessionBytes(mode, context, executor_->max_verify() - 1) +
-         VisionStateBytes(context) +
          (mode == core::SessionMode::kSpeculative && dflash_
               ? dflash_->StateBytes()
               : 0);

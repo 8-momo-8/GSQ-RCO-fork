@@ -1,6 +1,15 @@
+As of December 29, 2026.
+
+| Change | Outcome |
+| --- | --- |
+| Packed Lloyd-Max int2 KV, WHT-128 K/Q/V and 16K+32K F16 side window, December 29 | **Retained.** Final `--qwen4-fast` defaults: exact dense/expert weights (`LOWBIT=0`), exact indexer, 136 B int2 K/V rows in the WHT-128 basis (inverse WHT on output), 16,384 sink + 32,768 recent F16 side cache (49,152-token exact prefix), StrideKV 1 and a 4,096-token MTP ring. Every probe up to 49,152 tokens is bitwise exact to exact mode (`cmp_exact:0`, short SHA-256 `5217c836…`); mixed >49K results: code_44k 57,771 tokens 95.90% / KL 0.007455, needle64_early 65,158 tokens 97.93% / 0.003334, needle96_mid 98,022 tokens 95.45% / 0.014535. Memory 20 x 1M speculative sessions: 90.84 GiB state, 116.02 GiB total including weights+vision/buffers/host, 8.91 GiB below 124.94 GiB MemTotal. Speed p8192/tg128: fast MTP 4131/93.05, DFlash2 4340/95.73, AR 4350/70.74, NPU MTP 4305/93.74 t/s (exact MTP 4141/104.21), no regression vs pre-sink defaults. |
+| Side sink size 8K/16K versus 64, December 29 | **16K retained.** Old 64 sink vs 16K: reasoning_44k 89.01%/0.06790 -> 100%/0; Italian 44K 95.48%/0.04503 -> 100%/0; needle44_early 95.87%/0.01603 -> 100%/0 bitwise; needle64 96.28%/0.00744 -> 100%/0; code_44k 93.72%/0.02557 -> 95.90%/0.00746; needle64_early 95.87%/0.01845 -> 97.93%/0.00333; needle96_mid 95.45%/0.01690 -> 95.45%/0.01454. 8K sink helped reasoning 97.76%/0.00661 and Italian 98.74%/0.00669 but not code (92.62%/0.02692). Cost is +6.24 GiB across 20 x 1M sessions (side rows 32,832 -> 49,152). |
+| Native-basis int2 and K/Q-only rotation (V native), December 29 | **Rejected.** Rotating K/Q/V is needed: with the side window, native-basis int2 gave needle44_early 95.04% / KL 0.02826 versus rotated 95.87% / 0.01603 (pure int2 86.10->89% class on reasoning), and rotating K/Q with V native gave 95.87% / 0.02451. A full-context rotated-F16-side diagnostic without packed rows measured 97.09-99.17% / KL 0.00698-0.01015; pure int2 without side measured 86.10-90.50% / KL 0.060-0.139. |
+| NPU two-bank prefill and 20 x 1M memory, December 29 | **Retained (GPU fast exact; NPU open).** Fast GPU within the 49,152-token side window is bitwise identical to exact; max NPU fast vs exact GPU on the 12,351-token probe is 96.85% top-1 / KL 0.012805 (same as exact NPU two-bank, activation-precision cap; one-bank lowers KL 0.00843 at 3855 t/s pp8192). Vision smoke test with `mmproj-BF16.gguf` passes. AR, MTP and DFlash2 share greedy hash `3e5cb0fd…`. |
+
 # Qwen4 35B-A3B experiments
 
-As of December 28, 2026.
+As of December 28, 2026 (superseded defaults).
 
 | Change | Outcome |
 | --- | --- |

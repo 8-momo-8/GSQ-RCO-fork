@@ -469,12 +469,22 @@ int main(int argc, char** argv) {
                  : fallback;
     };
     options.sparse_top_k = env_u32("GUFO_FAST_SPARSE_TOPK", 0);
-    // Same fast-mode defaults as Model::SetUpExecutor: int8 KV and StrideKV 4.
+    // Same fast-mode defaults as Model::SetUpExecutor: packed 2-bit KV with
+    // an exact F16 side window and a fresh selection every pass.
     options.kv_stride =
-        std::max<std::uint32_t>(1, env_u32("GUFO_FAST_KV_STRIDE", 4));
-    const char* kv8 = std::getenv("GUFO_FAST_KV_INT8");
-    options.kv_int8 = kv8 == nullptr || kv8[0] != '0';
+        std::max<std::uint32_t>(1, env_u32("GUFO_FAST_KV_STRIDE", 1));
+    options.kv = q::FastKvFormatFromEnv();
     options.kv_recent = env_u32("GUFO_FAST_KV_RECENT", 0);
+    options.kv_side_sink =
+        env_u32("GUFO_FAST_KV_SIDE_SINK", q::KvSideSinkTokens);
+    options.kv_side_recent =
+        env_u32("GUFO_FAST_KV_SIDE_RECENT", q::KvSideRecentTokens);
+    if (options.kv_side_recent != 0 &&
+        (options.kv_side_recent & (options.kv_side_recent - 1)) != 0)
+      options.kv_side_recent = std::bit_floor(options.kv_side_recent);
+    options.mtp_window = env_u32("GUFO_FAST_MTP_WINDOW", 4096);
+    options.index_raw_int8 = env_u32("GUFO_FAST_INDEX_INT8", 0) != 0;
+    options.block_int8 = env_u32("GUFO_FAST_BLOCK_INT8", 0) != 0;
   }
   auto executor =
       q::rocm::Executor::Create(*device, ngram.get(), options, &error);

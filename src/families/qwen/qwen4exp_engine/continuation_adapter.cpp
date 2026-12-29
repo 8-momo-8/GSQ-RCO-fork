@@ -29,6 +29,7 @@ bool Draft(ContinuationPart part) {
          part == ContinuationPart::kDraftValue ||
          part == ContinuationPart::kDraftPooledKeys ||
          part == ContinuationPart::kDraftRawKeys ||
+         part == ContinuationPart::kDraftRing ||
          part == ContinuationPart::kDraftResidual;
 }
 bool RotatedKeys(ContinuationPart part) {
@@ -258,7 +259,12 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
               ? model_->dflash_->WindowBytes()
               : 0,
           model_ ? model_->device_->tp_world_size() : 1,
-          model_ ? model_->executor_->KvInt8() : false),
+          model_ ? model_->executor_->Kv() : KvFormat::kF16,
+          model_ && model_->executor_->MtpWindow() != 0
+              ? model_->executor_->MtpRingRows(context)
+              : 0,
+          model_ ? model_->executor_->IndexRawInt8() : false,
+          model_ ? model_->executor_->BlockInt8() : false),
       identity_(std::move(identity)) {
   if ((mode != core::SessionMode::kAutoregressive &&
        mode != core::SessionMode::kSpeculative) ||
@@ -272,7 +278,13 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   };
   put(2);  // Private components attest the target checkpoint boundary.
   put(Session::kSnapshotPayloadVersion);
-  put(model_ && model_->executor_->KvInt8() ? 1 : 0);
+  put(model_ ? static_cast<std::uint32_t>(model_->executor_->Kv())
+                   : 0u);
+  put(model_ && model_->executor_->MtpWindow() != 0
+          ? model_->executor_->MtpRingRows(context)
+          : 0u);
+  put(model_ && model_->executor_->IndexRawInt8() ? 1u : 0u);
+  put(model_ && model_->executor_->BlockInt8() ? 1u : 0u);
   put(context);
   // (a DFlash2 session's components are the autoregressive ones and its
   // drafter window)
@@ -587,6 +599,9 @@ std::vector<cache::RestoredRows> ContinuationAdapter::BeginSharedRestore(
   // the loads read their files; each load backs what it writes if the pool
   // is not there yet (CopyRowsIn), and Validate backs the rest.
   model_->executor_->MapKvAhead(*state.session->session_, target, draft);
+  if (std::string error;
+      !model_->executor_->InvalidateKvSide(*state.session->session_, &error))
+    throw std::runtime_error("qwen4exp side-cache reset failed: " + error);
   state.expected = std::move(ordered);
   state.coverage = std::move(coverage);
   state.metadata.fill(std::byte{});
@@ -666,6 +681,12 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
     case ContinuationPart::kPleHistory:
       add(native.ple_history_, bytes);
       break;
+    case ContinuationPart::kDraftRing: {
+      const auto half = bytes / 2;
+      add(native.mtp_.k_cache, half);
+      add(native.mtp_.v_cache, half, false, half);
+      break;
+    }
     case ContinuationPart::kDraftResidual:
       if (loading || native.mtp_.residual_valid)
         add(native.mtp_.h, bytes);
@@ -714,7 +735,9 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
       const auto rows = position - begin;
       const auto physical = begin & (native.index_capacity_ - 1);
       const auto tail = std::min(rows, native.index_capacity_ - physical);
-      const auto width = std::size_t{c.indexer_head_dim} * sizeof(float);
+      const auto width =
+          IndexRawRowBytes(c.indexer_head_dim,
+                           model_->executor_->IndexRawInt8());
       auto* pointer = reinterpret_cast<std::byte*>(
           draft ? native.mtp_.index_k
                 : native.attention_[component.layer].index_k);
@@ -946,12 +969,18 @@ void ContinuationAdapter::CopyNativeKeys(
                                                       : native.mtp_.block_k);
   const auto* rope = draft ? native.vision_input_.rope()
                            : native.attention_[component.layer].rope;
-  const bool int8 = model_->executor_->KvInt8() &&
-                    (component.part == ContinuationPart::kKey ||
-                     component.part == ContinuationPart::kDraftKey);
+  const bool lowbit = model_->executor_->Kv() != KvFormat::kF16 &&
+                      (component.part == ContinuationPart::kKey ||
+                       component.part == ContinuationPart::kDraftKey);
+  const bool compressed_block =
+      model_->executor_->BlockInt8() && Pool(component.part);
   const auto copy = [&](__half* destination) {
-    if (int8)
-      model_->executor_->CopyNativeKeysInt8(
+    if (compressed_block)
+      model_->executor_->CopyNativeIndexKeysInt8(
+          native, rows, static_cast<std::uint32_t>(first),
+          static_cast<std::uint32_t>(end - first), rope, destination, stream);
+    else if (lowbit)
+      model_->executor_->CopyNativeKeysLowBit(
           native, rows, static_cast<std::uint32_t>(first),
           static_cast<std::uint32_t>(end - first), draft, rope, destination,
           stream);
@@ -1077,6 +1106,7 @@ bool ContinuationAdapter::Validate(
   auto& native = *session.session_;
   auto policy = session.draft_length_;
   if (metadata.version != 2 || metadata.hidden_base > metadata.target ||
+      metadata.draft > metadata.target ||
       metadata.target - metadata.hidden_base >
           model_->executor_->max_speculative() ||
       metadata.residual_valid > 1 ||

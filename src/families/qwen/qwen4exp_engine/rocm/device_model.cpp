@@ -86,9 +86,10 @@ core::GgmlType FastDenseType() {
   return core::GgmlType::kQ4_K;
 }
 
-/// Routed-expert down projections stay at their artifact encoding by default:
-/// requantizing them to Q4_K drops the matched decode probe below 95% top-1.
-/// GUFO_FAST_LOWBIT_DOWN=1 re-enables the Q4_K down copy for experiments.
+/// Routed-expert Q5_K/Q6_K projections stay at their artifact encoding by
+/// default: requantizing gate/up to Q4_K alone loses ~1.6-2.8% top-1 and
+/// dropping the matched decode probe below 95% with down. Opt in with
+/// GUFO_FAST_LOWBIT=1 (gate/up) and GUFO_FAST_LOWBIT_DOWN=1 (down).
 bool FastLowbitDown() {
   const char* value = std::getenv("GUFO_FAST_LOWBIT_DOWN");
   return value != nullptr && value[0] != '0' && value[0] != '\0';
@@ -96,7 +97,7 @@ bool FastLowbitDown() {
 
 bool FastLowbitFor(std::string_view name) {
   const char* all = std::getenv("GUFO_FAST_LOWBIT");
-  if (all != nullptr && (all[0] == '0' || all[0] == '\0'))
+  if (all == nullptr || all[0] == '0' || all[0] == '\0')
     return false;
   const auto matches = [&](const char* env) {
     const char* list = std::getenv(env);

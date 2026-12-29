@@ -1179,14 +1179,15 @@ void CheckInt8Tree() {
                      cfg.splits == 0 ? nullptr : partials_f16.get(),
                      cfg.splits, width, tbl.positions.get(), tbl.path.get(),
                      tbl.ancestors.get(), base, kHeads, kKvHeads, kDim, kRatio,
-                     nullptr, nullptr, nullptr, 0, 0, false);
+                     nullptr, nullptr, nullptr, 0, 0, q::KvFormat::kF16);
     q::AttentionTree(
         prep.q.get(), reinterpret_cast<const __half*>(live_k_i8.get() + 16),
         reinterpret_cast<const __half*>(live_v_i8.get() + 16), prep.k.get(),
         prep.v.get(), mask_ptr, kMaskWords, out_i8.get(),
         cfg.splits == 0 ? nullptr : partials_i8.get(), cfg.splits, width,
         tbl.positions.get(), tbl.path.get(), tbl.ancestors.get(), base, kHeads,
-        kKvHeads, kDim, kRatio, nullptr, nullptr, nullptr, 0, 0, true);
+        kKvHeads, kDim, kRatio, nullptr, nullptr, nullptr, 0, 0,
+        q::KvFormat::kInt8);
     CheckHip(hipDeviceSynchronize(), "int8 tree attention");
     const auto a = Download(out_f16, out_count);
     const auto b = Download(out_i8, out_count);
@@ -1232,6 +1233,105 @@ void CheckInt8Tree() {
              "int8 tree guard tail");
     if (head != a5 || tail != a5)
       throw std::runtime_error("int8 tree cache overwrote its guard");
+  }
+  // Packed Lloyd-Max 2-bit live-cache rows: same tree attention paths/masks.
+  {
+    const std::uint32_t i2_stride = q::KvInt2RowBytes(kKvHeads, kDim);
+    const std::size_t i2_total = 16 + std::size_t{base} * i2_stride + 16;
+    HipBuffer<std::uint8_t> live_k_i2(i2_total), live_v_i2(i2_total);
+    CheckHip(hipMemset(live_k_i2.get(), 0xA5, live_k_i2.bytes()),
+             "int2 tree k guard");
+    CheckHip(hipMemset(live_v_i2.get(), 0xA5, live_v_i2.bytes()),
+             "int2 tree v guard");
+    q::StoreKvInt2(live_k_f.get(),
+                   reinterpret_cast<__half*>(live_k_i2.get() + 16), base,
+                   kKvHeads, kDim, start_zero.get(), nullptr);
+    q::StoreKvInt2(live_v_f.get(),
+                   reinterpret_cast<__half*>(live_v_i2.get() + 16), base,
+                   kKvHeads, kDim, start_zero.get(), nullptr);
+    HipBuffer<float> q_i2(kQWidth * width), gate_i2(kQWidth * width);
+    HipBuffer<__half> k_tree_i2(std::size_t{width} * kKvWidth),
+        v_tree_i2(std::size_t{width} * kKvWidth);
+    if (!q::PrepareAttentionTree(
+            in.packed.get(), in.stride, in.q_gamma.get(), in.k_gamma.get(),
+            q_i2.get(), gate_i2.get(), k_tree_i2.get(), v_tree_i2.get(),
+            width, tbl.positions.get(), kHeads, kKvHeads, kDim, kRotary, kTheta,
+            kEps, nullptr, nullptr, false, {}, q::KvFormat::kInt2))
+      throw std::runtime_error("PrepareAttentionTree int2 rejected geometry");
+    CheckHip(hipDeviceSynchronize(), "int2 tree store/prepare");
+    HipBuffer<float> out_i2(out_count);
+    for (const Config& cfg :
+         std::initializer_list<Config>{{"dense s0", false, 0},
+                                       {"dense s8", false, 8},
+                                       {"sparse s0", true, 0},
+                                       {"sparse s8", true, 8}}) {
+      CheckHip(hipMemset(out_f16.get(), 0, out_f16.bytes()), "int2 tree out");
+      CheckHip(hipMemset(out_i2.get(), 0, out_i2.bytes()), "int2 tree out2");
+      if (cfg.splits != 0) {
+        CheckHip(hipMemset(partials_f16.get(), 0, partials_f16.bytes()),
+                 "int2 tree partials");
+        CheckHip(hipMemset(partials_i8.get(), 0, partials_i8.bytes()),
+                 "int2 tree partials2");
+      }
+      const std::uint32_t* mask_ptr = cfg.sparse ? mask.get() : nullptr;
+      q::AttentionTree(prep.q.get(), live_k.get(), live_v.get(), prep.k.get(),
+                       prep.v.get(), mask_ptr, kMaskWords, out_f16.get(),
+                       cfg.splits == 0 ? nullptr : partials_f16.get(),
+                       cfg.splits, width, tbl.positions.get(), tbl.path.get(),
+                       tbl.ancestors.get(), base, kHeads, kKvHeads, kDim,
+                       kRatio, nullptr, nullptr, nullptr, 0, 0,
+                       q::KvFormat::kF16);
+      q::AttentionTree(
+          q_i2.get(),
+          reinterpret_cast<const __half*>(live_k_i2.get() + 16),
+          reinterpret_cast<const __half*>(live_v_i2.get() + 16),
+          k_tree_i2.get(), v_tree_i2.get(), mask_ptr, kMaskWords,
+          out_i2.get(),
+          cfg.splits == 0 ? nullptr : partials_i8.get(), cfg.splits, width,
+          tbl.positions.get(), tbl.path.get(), tbl.ancestors.get(), base,
+          kHeads, kKvHeads, kDim, kRatio, nullptr, nullptr, nullptr, 0, 0,
+          q::KvFormat::kInt2);
+      CheckHip(hipDeviceSynchronize(), "int2 tree attention");
+      const auto a = Download(out_f16, out_count);
+      const auto b = Download(out_i2, out_count);
+      double worst = 0.0, magnitude = 0.0, total = 0.0;
+      for (std::size_t i = 0; i < out_count; ++i) {
+        worst = std::max(worst, std::abs(double(a[i]) - double(b[i])));
+        magnitude = std::max(magnitude, std::abs(double(a[i])));
+        total += std::abs(double(a[i]) - double(b[i]));
+      }
+      const double mean = total / std::max<std::size_t>(1, out_count);
+      std::cout << "int2 tree " << cfg.name << ": maxdiff " << worst
+                << " mean " << mean << " magnitude " << magnitude << '\n';
+      if (!(worst <= 0.35 * magnitude + 0.02) ||
+          !(mean <= 0.06 * magnitude + 2e-3))
+        throw std::runtime_error(std::string("int2 tree attention diverged ") +
+                                 cfg.name);
+      if (cfg.splits != 0) {
+        const auto pa = Download(partials_f16,
+                                 static_cast<std::size_t>(width) * cfg.splits *
+                                     partial_stride);
+        const auto pb = Download(partials_i8, pa.size());
+        double pw = 0.0, pm = 0.0;
+        for (std::size_t i = 0; i < pa.size(); ++i) {
+          pw = std::max(pw, std::abs(double(pa[i]) - double(pb[i])));
+          pm = std::max(pm, std::abs(double(pa[i])));
+        }
+        if (!(pw <= 0.35 * pm + 0.02))
+          throw std::runtime_error(
+              std::string("int2 tree partials diverged ") + cfg.name);
+      }
+    }
+    for (const auto* buffer : {&live_k_i2, &live_v_i2}) {
+      std::array<std::uint8_t, 16> head{}, tail{};
+      CheckHip(hipMemcpy(head.data(), buffer->get(), 16, hipMemcpyDeviceToHost),
+               "int2 tree guard head");
+      CheckHip(hipMemcpy(tail.data(), buffer->get() + i2_total - 16, 16,
+                         hipMemcpyDeviceToHost),
+               "int2 tree guard tail");
+      if (head != a5 || tail != a5)
+        throw std::runtime_error("int2 tree cache overwrote its guard");
+    }
   }
 }
 

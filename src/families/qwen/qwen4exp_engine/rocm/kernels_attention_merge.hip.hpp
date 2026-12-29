@@ -10,12 +10,13 @@ namespace {
 
 /// grid (heads, queries): merges the split partials of one row with the
 /// usual log-sum-exp rescaling.
-template<bool kGated>
+template<bool kGated, bool kRotate = false>
 __global__ void AttentionMergeKernel(const float* partials, float* out,
                                      std::uint32_t heads, std::uint32_t d,
                                      std::uint32_t splits, const float* gate,
                                      void* gated_q8,
                                      const std::uint32_t* direct_pos) {
+  __shared__ float rotated[kRotate ? 256 : 1];
   if (direct_pos && *direct_pos + blockIdx.y < 256)
     return;
   const std::uint32_t h = blockIdx.x;
@@ -39,14 +40,36 @@ __global__ void AttentionMergeKernel(const float* partials, float* out,
     }
   }
   if (i < d) {
-    const auto at = (static_cast<std::size_t>(t) * heads + h) * d + i;
-    if constexpr (kGated) {
-      // Keep the FP32 rounding boundary of the separate gate launch.
-      const float v = Materialize(acc / l) * SigmoidF(gate[at]);
-      out[at] = v;
-      QuantizeQ8_1Lane(v, gated_q8, at);
+    if constexpr (kRotate) {
+      rotated[i] = acc / l;
     } else {
-      out[at] = acc / l;
+      const auto at = (static_cast<std::size_t>(t) * heads + h) * d + i;
+      if constexpr (kGated) {
+        // Keep the FP32 rounding boundary of the separate gate launch.
+        const float v = Materialize(acc / l) * SigmoidF(gate[at]);
+        out[at] = v;
+        QuantizeQ8_1Lane(v, gated_q8, at);
+      } else {
+        out[at] = acc / l;
+      }
+    }
+  }
+  if constexpr (kRotate) {
+    __syncthreads();
+    const std::uint32_t wave = i >> 5u;
+    const std::uint32_t lane = i & 31u;
+    if (wave < d / 128u)
+      Hadamard128Shared(&rotated[wave * 128u], lane);
+    __syncthreads();
+    if (i < d) {
+      const auto at = (static_cast<std::size_t>(t) * heads + h) * d + i;
+      if constexpr (kGated) {
+        const float v = Materialize(rotated[i]) * SigmoidF(gate[at]);
+        out[at] = v;
+        QuantizeQ8_1Lane(v, gated_q8, at);
+      } else {
+        out[at] = rotated[i];
+      }
     }
   }
 }

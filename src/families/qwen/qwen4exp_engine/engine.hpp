@@ -80,9 +80,10 @@ struct ModelOptions {
   std::string dflash_model_path;
   /// `--speculative auto`: both drafters attached, per-request selection.
   bool speculative_auto{false};
-  /// Fast mode: Q4_K dense/head/experts, reduced routed-expert count, int8
-  /// KV rows and StrideKV 4.
-  /// Changes model logits; off by default.
+  /// Fast mode: exact artifact weights, packed 2-bit KV with an F16 side
+  /// window (16K sink + 32K recent, bit-exact until the context outgrows it),
+  /// exact indexer and fresh selection every pass. Changes model logits only
+  /// beyond the side window; off by default.
   bool fast_mode{false};
   /// Maximum proposals per cycle; acceptance history selects the length.
   std::uint32_t max_draft_tokens = kMaxMtpDraftTokens;
@@ -309,9 +310,6 @@ private:
   /// The options of this model's executor, but for the TP exchange.
   struct ExecutorSetup;
   [[nodiscard]] ExecutorSetup SetUpExecutor() const;
-  /// Bytes the images of one session may take; zero without an encoder.
-  [[nodiscard]] std::size_t VisionStateBytes(
-      std::uint32_t context) const noexcept;
   /// Reports the memory this load will hold (ext::AnnounceNeed), counted on
   /// `planned` before the upload makes its first allocation.
   void Announce(rocm::DeviceModel& planned, const DraftVocabulary& vocab) const;

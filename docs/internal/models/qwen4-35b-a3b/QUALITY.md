@@ -1,6 +1,92 @@
+## Fast-mode defaults, task-length KL and 20 x 1M memory, December 29, 2026
+
+Final `--qwen4-fast` defaults use exact artifact dense and expert weights
+(`GUFO_FAST_LOWBIT=0`), the exact indexer (`INDEX_INT8=0`, `BLOCK_INT8=0`),
+Lloyd-Max 2-bit KV rows (136 B per 2x256-wide K or V row) in the normalized
+WHT-128 basis for K, Q and V (inverse WHT on attention output), an F16 side
+cache of 16,384 sink + 32,768 recent tokens, StrideKV 1 and a 4,096-token MTP
+ring. The side cache holds every context up to 49,152 tokens on the native
+exact F16 path; longer contexts keep sink+recent in F16 (rotated into the int2
+basis) and pack the middle in int2.
+
+All probes against GPU exact logits (full-vocabulary dumps; decode steps
+187-644 depending on task):
+
+| Task (prompt tokens) | Top-1 vs exact | KL mean | KL median | KL p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Every probe <= 49,152 tokens: short factual (215), math (494), JSON (408), Italian (1,662), reasoning (4,560), code (8,137), needle16 (11,378), needle32 (22,735), needle44 early fact (43,840), needle64 (45,532), reasoning 44K (40,980), Italian 44K (43,358), JSON 44K (45,126), math 44K (46,896) | **100.00%** | **0** | **0** | **0** |
+| code_44k (57,771) | 95.90% | 0.007455 | 0.001388 | 0.0360 |
+| needle64_early (65,158) | 97.93% | 0.003334 | 0.000424 | 0.0165 |
+| needle96_mid (98,022) | 95.45% | 0.014535 | 0.003310 | 0.0666 |
+
+The <= 49,152-token path is bitwise identical to exact mode: the 344-token
+exact/fast logit dump SHA-256 is
+`5217c83696e9d9509a80851009064792c95debcabca60fa4bfb874b10bc62de5`, and
+`cmp` of the 43,840-token needle44_early exact and fast dumps is byte-exact.
+AR, MTP and DFlash2 also produced the same greedy `output_sha256` (`3e5cb0fd…`
+on `-p 128 -n 64 --temperature 0`) in both exact and fast modes.
+
+The earlier 64-token sink default degraded tasks whose beginning or middle was
+packed. The 16K sink trade (same test harness):
+
+| Task (prompt tokens) | 64-token sink top-1 / KL | 16K sink top-1 / KL |
+| --- | ---: | ---: |
+| reasoning_44k (40,980) | 89.01% / 0.06790 | **100.00% / 0** |
+| Italian 44K (43,358) | 95.48% / 0.04503 | **100.00% / 0** |
+| needle44_early (43,840) | 95.87% / 0.01603 | **100.00% / 0** (bitwise) |
+| needle64 (45,532) | 96.28% / 0.00744 | **100.00% / 0** |
+| code_44k (57,771) | 93.72% / 0.02557 | 95.90% / 0.00746 |
+| needle64_early (65,158) | 95.87% / 0.01845 | 97.93% / 0.00333 |
+| needle96_mid (98,022) | 95.45% / 0.01690 | 95.45% / 0.01454 |
+
+An 8K sink gave reasoning_44k 97.76% / 0.00661 and Italian 44K 98.74% /
+0.00669, but code_44k was 92.62% / 0.02692; 16K covers every task through
+46,896 tokens bitwise. Error decomposition on three tasks (rotated-F16 side
+with no packed rows / pure int2 without side): reasoning_44k 97.09% /
+0.01015 and 86.10% / 0.13878; code_44k 95.36% / 0.00876 and 89.62% / 0.06661;
+needle44_early 99.17% / 0.00698 and 90.50% / 0.06003. Rejected alternatives:
+native-basis int2 (needle44_early 95.04% / 0.02826) and K/Q-rotated V-native
+(95.87% / 0.02451 versus 95.87% / 0.01603 with K/V rotated).
+
+**20 concurrent speculative sessions at 1,048,576 context** (fast mode,
+measured through `Model::Load`/`AnnouncedNeed` with the 0.90 GB vision
+projector):
+
+| Config | 20 x 1M session state | Weights + buffers + host | Total | Headroom below 124.94 GiB MemTotal |
+| --- | ---: | ---: | ---: | ---: |
+| 64-token sink + 32K recent | 84.60 GiB | 25.18 GiB | 109.79 GiB | 15.15 GiB |
+| **16K sink + 32K recent (default)** | **90.84 GiB** | **25.18 GiB** | **116.02 GiB** | **8.91 GiB** |
+
+Packed K+V rows cost 2.66 GiB/session; the F16 side cache costs 0.94
+GiB/session (18.75 GiB across 20); F16 pooled indexer block keys cost 0.625
+GiB/session (12.5 GiB across 20); the 4K MTP ring saves ~7 GiB across 20
+versus the full predictor cache. Each additional 8,192-token side window costs
+3.10 GiB across 20 sessions. A 49,152-token exact prefix is the practical
+ceiling on a 128 GiB machine; 4-bit KV for 20 x 1M x 10 layers x 1024 values
+would need ~100 GiB before weights, vision, index and side state, so arbitrary
+1M-context retrieval at 98+ top-1 does not fit.
+
+**Speed (gfx1151, `gufo bench -p 8192 -n 128`, depth 0, greedy):**
+
+| Mode | pp8192 | tg128 |
+| --- | ---: | ---: |
+| Exact MTP (GPU) | 4141 t/s | 104.21 t/s |
+| Fast MTP (GPU) | 4131 t/s | 93.05 t/s |
+| Fast DFlash2 (GPU) | 4340 t/s | 95.73 t/s |
+| Fast AR (GPU) | 4350 t/s | 70.74 t/s |
+| Fast MTP (NPU prefill) | 4305 t/s | 93.74 t/s |
+
+Final fast defaults match the pre-sink quality preset speed within noise
+(pp8192 4343 -> 4131 t/s, tg128 93.54 -> 93.05 t/s; DFlash2 4546/96.09 ->
+4340/95.73 t/s); 5,000 t/s prefill and 200 t/s single-stream remain unmet
+under exact-weight 8 experts. The final fast GPU probe at 12,351 tokens is
+bitwise exact to exact GPU; the NPU two-bank prefill probe remains 96.85%
+top-1 / KL 0.012805 versus exact GPU from local activation precision (one-bank
+`TWO_BANK=0` lowers KL to 0.00843 but slows pp8192 to 3855 t/s).
+
 # Qwen4 35B-A3B quality
 
-## Fast-mode quality preset, KV compression and NPU probes, December 28, 2026
+## Historical: fast-mode int8 KV presets and NPU probes, December 28, 2026 (superseded)
 
 On gfx1151 against GPU exact logits (full-vocabulary logit dumps, 317 decode
 steps):

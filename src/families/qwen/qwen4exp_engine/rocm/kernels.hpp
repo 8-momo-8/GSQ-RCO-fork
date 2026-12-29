@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "src/families/qwen/hip_common/rope.hpp"
+#include "src/families/qwen/qwen4exp_engine/kv_format.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_kernels/hc_mix.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
@@ -374,7 +375,9 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
                       std::uint32_t hidden, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
                       const YarnRope& yarn = {}, std::uint32_t kv_heads = 2,
-                      std::size_t input_stride = 0, bool kv_int8 = false);
+                      std::size_t input_stride = 0,
+                      KvFormat kv = KvFormat::kF16, KvSideCache side = {},
+                      bool native_side = false);
 bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
                       const __half* input, const float* q_gamma,
                       const float* k_gamma, float* query, float* gate,
@@ -384,7 +387,9 @@ bool AttentionF16Gemm(DenseWeights weights_format, const void* weights,
                       hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
                       const YarnRope& yarn = {}, std::uint32_t kv_heads = 2,
-                      std::size_t input_stride = 0, bool kv_int8 = false);
+                      std::size_t input_stride = 0,
+                      KvFormat kv = KvFormat::kF16, KvSideCache side = {},
+                      bool native_side = false);
 
 /// Exact Q8_0 HC up projection and F16-input mixer (hidden a multiple of
 /// 64, rank of 32). Returns false below 96 tokens or for other shapes. low_rank
@@ -900,28 +905,22 @@ bool GatedDeltaNetBatch(const GdnBatchItem* items, std::uint32_t count,
                         void* out_q8_1 = nullptr, void* fused_state = nullptr,
                         bool chained = false);
 
-/// Optional int8 KV cache row layout used by --qwen4-fast: each row holds
-/// [kv_heads * d] int8 values followed by one F16 scale per 64-element block
-/// of each KV head, padded to a 16-byte multiple so every row and head starts
-/// aligned. K and V caches use the same row stride.
-inline constexpr std::uint32_t KvInt8BlockSize = 64;
-inline constexpr std::uint32_t KvInt8Blocks(std::uint32_t d) {
-  return (d + KvInt8BlockSize - 1) / KvInt8BlockSize;
-}
-inline constexpr std::uint32_t KvInt8HeaderBytes(std::uint32_t kv_heads,
-                                                 std::uint32_t d) {
-  return (kv_heads * KvInt8Blocks(d) * 2u + 15u) & ~15u;
-}
-inline constexpr std::uint32_t KvInt8RowBytes(std::uint32_t kv_heads,
-                                              std::uint32_t d) {
-  return kv_heads * d + KvInt8HeaderBytes(kv_heads, d);
-}
-inline constexpr std::uint32_t KvCacheRowBytes(std::uint32_t kv_heads,
-                                               std::uint32_t d,
-                                               bool int8) {
-  return int8 ? KvInt8RowBytes(kv_heads, d)
-              : kv_heads * d * static_cast<std::uint32_t>(sizeof(__half));
-}
+/// Low-bit KV formats and row strides live in kv_format.hpp; re-export them
+/// in the kernel namespace for the operator tests and launchers.
+using ::gufo::models::qwen4exp::KvFormat;
+using ::gufo::models::qwen4exp::KvInt8BlockSize;
+using ::gufo::models::qwen4exp::KvInt8Blocks;
+using ::gufo::models::qwen4exp::KvInt8HeaderBytes;
+using ::gufo::models::qwen4exp::KvInt8RowBytes;
+using ::gufo::models::qwen4exp::KvInt2BlockSize;
+using ::gufo::models::qwen4exp::KvInt2Blocks;
+using ::gufo::models::qwen4exp::KvInt2DataBytes;
+using ::gufo::models::qwen4exp::KvInt2HeaderBytes;
+using ::gufo::models::qwen4exp::KvInt2RowBytes;
+using ::gufo::models::qwen4exp::KvCacheRowBytes;
+using ::gufo::models::qwen4exp::KvSideCache;
+using ::gufo::models::qwen4exp::KvSideSinkTokens;
+using ::gufo::models::qwen4exp::KvSideRecentTokens;
 
 /// Splits the interleaved [q|gate] projection (rows `qg_stride` apart) into
 /// q [t][heads][d] and gate [t][heads*d]. With non-null `k`, the row
@@ -956,7 +955,9 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
                       float theta, float eps, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
                       bool prefill = false, const YarnRope& yarn = {},
-                      RawIndexerKeys keys = {}, bool kv_int8 = false);
+                      RawIndexerKeys keys = {}, KvFormat kv = KvFormat::kF16,
+                      KvSideCache side = {}, std::uint32_t ring_mask = 0,
+                      bool native_side = false);
 
 /// PrepareAttention reading the packed Q/gate/K/V rows straight from staged
 /// NPU block-float streams (stream_stride slices of 1024 columns per token
@@ -970,7 +971,8 @@ bool PrepareAttentionStreams(
     std::uint32_t kv_heads, std::uint32_t d, std::uint32_t rotary_dim,
     const std::uint32_t* start_pos, float theta, float eps, hipStream_t stream,
     const qwen::vision::DeviceRope* rope, const YarnRope& yarn,
-    bool kv_int8 = false);
+    KvFormat kv = KvFormat::kF16, KvSideCache side = {},
+    bool native_side = false);
 
 /// NEOX partial rotary on x [t][heads][d] at positions start_pos + t.
 /// Positions are read from device memory (`start_pos` points at the
@@ -993,10 +995,30 @@ void StoreKv(const float* src, __half* cache, std::uint32_t n_tokens,
 void StoreKvInt8(const float* src, __half* cache, std::uint32_t n_tokens,
                  std::uint32_t kv_heads, std::uint32_t d,
                  const std::uint32_t* start_pos, hipStream_t stream);
+/// StoreKv into the packed Lloyd-Max 2-bit row layout: four codes per byte,
+/// with a signed E4M3 mean and unsigned E4M3 sigma per 128-element block of
+/// every KV head. With rotate_keys, each 128-element block is first
+/// transformed by the normalized Hadamard basis; both keys and values are
+/// stored rotated in service.
+void StoreKvInt2(const float* src, __half* cache, std::uint32_t n_tokens,
+                 std::uint32_t kv_heads, std::uint32_t d,
+                 const std::uint32_t* start_pos, hipStream_t stream,
+                 bool rotate_keys = true, KvSideCache side = {},
+                 bool key_rows = true, bool native_side = false);
+/// In-place normalized Hadamard transform of each 128-element block of every
+/// row of q [rows][d] for int2 query preparation.
+void RotateQueryInt2(float* q, std::uint32_t rows, std::uint32_t d,
+                     hipStream_t stream);
+/// In-place normalized Hadamard transform of every row of the F16 int2 side
+/// caches, used once when the context leaves the exact-prefix window.
+void RotateSideCacheInPlace(__half* k_cache, __half* v_cache,
+                            std::uint32_t rows, std::uint32_t kv_heads,
+                            std::uint32_t d, hipStream_t stream);
 /// Stores raw indexer rows in a power-of-two ring of `capacity` rows.
 void StoreRows(const float* src, float* dst, std::uint32_t n_tokens,
                std::uint32_t row_dim, const std::uint32_t* start_pos,
-               std::uint32_t capacity, hipStream_t stream);
+               std::uint32_t capacity, hipStream_t stream,
+               bool int8 = false);
 
 /// Pools raw indexer keys ([pos % capacity][dim] f32) of the blocks the batch
 /// completes, [*first_block, (*start_pos + n_tokens) / ratio), into block
@@ -1012,7 +1034,8 @@ void PoolIndexerBlocks(const float* raw_keys, const float* gamma,
                        std::uint32_t dim, std::uint32_t rotary_dim, float theta,
                        float eps, std::uint32_t capacity, hipStream_t stream,
                        const qwen::vision::DeviceRope* rope = nullptr,
-                       const YarnRope& yarn = {});
+                       const YarnRope& yarn = {}, bool raw_int8 = false,
+                       bool block_int8 = false);
 
 /// Dynamic YaRN: re-rotates `n_rows` cached post-RoPE key rows of `heads`
 /// heads (`head_dim` apart, first `rotary` dimensions rotated split-half)
@@ -1023,7 +1046,8 @@ void RerotateKeys(const __half* source, __half* destination,
                   std::uint32_t heads, std::uint32_t head_dim,
                   std::uint32_t rotary, std::uint32_t pos_stride, float theta,
                   const qwen::vision::DeviceRope* rope, const YarnRope& from,
-                  const YarnRope& to, hipStream_t stream);
+                  const YarnRope& to, hipStream_t stream,
+                  std::uint32_t ring_mask = 0);
 /// Dynamic YaRN for the int8 KV row layout. `source`/`destination` point at
 /// the first row to process; row stride is KvInt8RowBytes(heads, head_dim).
 /// The destination gets freshly quantized rows and scales.
@@ -1033,7 +1057,26 @@ void RerotateKeysInt8(const __half* source, __half* destination,
                       std::uint32_t rotary, std::uint32_t pos_stride,
                       float theta, const qwen::vision::DeviceRope* rope,
                       const YarnRope& from, const YarnRope& to,
-                      hipStream_t stream);
+                      hipStream_t stream, std::uint32_t ring_mask = 0);
+/// Dynamic YaRN for the packed Lloyd-Max 2-bit KV row layout.
+void RerotateKeysInt2(const __half* source, __half* destination,
+                      std::uint32_t first_row, std::uint32_t n_rows,
+                      std::uint32_t heads, std::uint32_t head_dim,
+                      std::uint32_t rotary, std::uint32_t pos_stride,
+                      float theta, const qwen::vision::DeviceRope* rope,
+                      const YarnRope& from, const YarnRope& to,
+                      hipStream_t stream, std::uint32_t ring_mask = 0);
+
+/// Dynamic YaRN for the compressed fast-mode indexer block rows (int8 data
+/// plus one F32 scale per row, stride dim + 4). Source and destination may
+/// alias; each row is rotated by its block position (r + first_row) * stride.
+void RerotateIndexBlocksInt8(const __half* source, __half* destination,
+                             std::uint32_t first_row, std::uint32_t n_rows,
+                             std::uint32_t dim, std::uint32_t rotary,
+                             std::uint32_t pos_stride, float theta,
+                             const qwen::vision::DeviceRope* rope,
+                             const YarnRope& from, const YarnRope& to,
+                             hipStream_t stream);
 
 /// Per query t (position *start_pos + first_token + t): scores every
 /// complete block below its own tail, keeps the `budget` highest, and
@@ -1064,7 +1107,7 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   const SelectDeepRow* deep_rows = nullptr,
                   const std::uint32_t* deep_key_max = nullptr,
                   std::uint32_t* lists = nullptr,
-                  std::uint32_t* counts = nullptr);
+                  std::uint32_t* counts = nullptr, bool int8 = false);
 
 /// StrideKV narrow-decode selection reuse: copy a session's last refreshed
 /// block mask into every row of `mask` and OR in the most recent complete
@@ -1122,7 +1165,8 @@ void SelectBlocksDeep(const float* q, const __half* blocks, std::uint32_t* mask,
                       const std::uint32_t* start_pos, std::uint32_t first_token,
                       std::uint32_t ratio, std::uint32_t budget,
                       std::uint32_t mask_words, std::uint32_t max_blocks,
-                      std::uint32_t live_blocks, hipStream_t stream);
+                      std::uint32_t live_blocks, hipStream_t stream,
+                      bool int8 = false);
 
 /// Per-token attention (decode and narrow batches). With `partials`
 /// (n_tokens * heads * splits * (d + 2) floats) the key tiles are split
@@ -1148,7 +1192,8 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                std::uint32_t* counts = nullptr, std::uint32_t list_capacity = 0,
                std::uint32_t dense_extent = 0, bool lists_ready = false,
                const float* gate = nullptr, void* gated_q8 = nullptr,
-               bool kv_int8 = false);
+               KvFormat kv = KvFormat::kF16, KvSideCache side = {},
+               std::uint32_t window = 0, std::uint32_t ring_mask = 0);
 
 /// One row of a decode batch's sparse attention: the session it belongs to
 /// and its index among that session's rows, so row `local` of the session is
@@ -1163,12 +1208,14 @@ struct AttentionBatchRow {
 struct AttentionBatchSession {
   __half* k_cache;
   __half* v_cache;
+  KvSideCache side;
   float* ring;
   __half* blocks;
   const std::uint32_t* start_pos;
   const std::uint32_t* first_block;
   std::uint32_t n_tokens;
   std::uint32_t pool_blocks;
+  bool native_side;
 };
 /// Device tables of a batch: rows[n_rows] and the layer's sessions.
 struct AttentionBatchTable {
@@ -1189,11 +1236,12 @@ bool PrepareAttentionBatch(const float* packed, std::uint32_t stride,
                            std::uint32_t heads, std::uint32_t kv_heads,
                            std::uint32_t d, std::uint32_t rotary_dim,
                            float theta, float eps, AttentionBatchTable table,
-                           hipStream_t stream, bool kv_int8 = false);
+                           hipStream_t stream, KvFormat kv = KvFormat::kF16);
 /// StoreRows of each row into its session's indexer ring.
 void StoreRowsBatch(const float* src, std::uint32_t n_rows,
                     std::uint32_t row_dim, std::uint32_t capacity,
-                    AttentionBatchTable table, hipStream_t stream);
+                    AttentionBatchTable table, hipStream_t stream,
+                    bool int8 = false);
 /// Rope of each row at its session's position.
 void RopeBatch(float* x, std::uint32_t n_rows, std::uint32_t heads,
                std::uint32_t d, std::uint32_t rotary_dim, float theta,
@@ -1204,7 +1252,8 @@ void PoolIndexerBlocksBatch(const float* gamma, std::uint32_t n_sessions,
                             std::uint32_t grid_blocks, std::uint32_t ratio,
                             std::uint32_t dim, std::uint32_t rotary_dim,
                             float theta, float eps, std::uint32_t capacity,
-                            AttentionBatchTable table, hipStream_t stream);
+                            AttentionBatchTable table, hipStream_t stream,
+                            bool raw_int8 = false, bool block_int8 = false);
 /// SelectBlocks of each row (first_token 0, no live bound) against its
 /// session's pooled blocks. `max_blocks` is the score row stride: at least
 /// every session's own max_blocks, which no row's complete blocks exceed.
@@ -1213,7 +1262,7 @@ void SelectBlocksBatch(const float* q, std::uint32_t* mask, float* scores,
                        std::uint32_t dim, std::uint32_t ratio,
                        std::uint32_t budget, std::uint32_t mask_words,
                        std::uint32_t max_blocks, AttentionBatchTable table,
-                       hipStream_t stream);
+                       hipStream_t stream, bool int8 = false);
 /// Attention with split partials and compacted lists for each row against
 /// its session's caches (the decode route of Attention). A null `mask`
 /// sweeps every row densely, as Attention does before the token budget.
@@ -1224,7 +1273,7 @@ void AttentionBatch(const float* q, const std::uint32_t* mask,
                     std::uint32_t d, std::uint32_t ratio, std::uint32_t* lists,
                     std::uint32_t* counts, std::uint32_t list_capacity,
                     std::uint32_t dense_extent, AttentionBatchTable table,
-                    hipStream_t stream, bool kv_int8 = false);
+                    hipStream_t stream, KvFormat kv = KvFormat::kF16);
 
 /// Greedy tree verification attention and QSA operator contracts.
 ///
@@ -1255,7 +1304,8 @@ bool PrepareAttentionTree(const float* packed, std::uint32_t stride,
                           std::uint32_t d, std::uint32_t rotary_dim,
                           float theta, float eps, hipStream_t stream,
                           const qwen::vision::DeviceRope* rope = nullptr,
-                          bool prefill = false, const YarnRope& yarn = {});
+                          bool prefill = false, const YarnRope& yarn = {},
+                          KvFormat kv = KvFormat::kF16);
 
 /// NEOX partial rotary of `n_nodes` rows at their per-row absolute
 /// positions; Rope's per-row arithmetic and YaRN handling.
@@ -1324,7 +1374,7 @@ void AttentionTree(const float* q, const __half* k_cache, const __half* v_cache,
                    std::uint32_t* counts = nullptr,
                    std::uint32_t list_capacity = 0,
                    std::uint32_t dense_extent = 0,
-                   bool kv_int8 = false);
+                   KvFormat kv = KvFormat::kF16);
 
 /// Maximum visible sparse context for this WMMA geometry, or zero when the
 /// geometry is unsupported. Checkpoint planning uses the same dispatch limit.
@@ -1355,7 +1405,9 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t start_pos, std::uint32_t heads,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
-                         bool last_only = false, bool kv_int8 = false);
+                         bool last_only = false, KvFormat kv = KvFormat::kF16,
+                         KvSideCache side = {}, std::uint32_t window = 0,
+                         std::uint32_t ring_mask = 0);
 
 /// Forced packed eight-query kernels of the Qwen4 geometry (16 query heads
 /// over 2 KV heads, 8 queries x 8 heads = 64 WMMA rows, 4 row tiles): the
@@ -1369,7 +1421,9 @@ bool WmmaCausalAttentionPacked8(const float* q, const float* gate,
                                 std::uint32_t n_tokens, std::uint32_t start_pos,
                                 std::uint32_t heads, std::uint32_t kv_heads,
                                 std::uint32_t d, std::uint32_t ratio,
-                                hipStream_t stream, bool last_only = false, bool kv_int8 = false);
+                                hipStream_t stream, bool last_only = false,
+                                KvFormat kv = KvFormat::kF16,
+                                KvSideCache side = {});
 bool WmmaCausalAttentionDense8(const float* q, const float* gate,
                                const __half* k_cache, const __half* v_cache,
                                const std::uint32_t* mask,
@@ -1377,7 +1431,9 @@ bool WmmaCausalAttentionDense8(const float* q, const float* gate,
                                std::uint32_t n_tokens, std::uint32_t start_pos,
                                std::uint32_t heads, std::uint32_t kv_heads,
                                std::uint32_t d, std::uint32_t ratio,
-                               hipStream_t stream, bool last_only = false, bool kv_int8 = false);
+                               hipStream_t stream, bool last_only = false,
+                               KvFormat kv = KvFormat::kF16,
+                               KvSideCache side = {});
 bool WmmaCausalAttentionDense16(const float* q, const float* gate,
                                 const __half* k_cache, const __half* v_cache,
                                 const std::uint32_t* mask,
@@ -1385,7 +1441,9 @@ bool WmmaCausalAttentionDense16(const float* q, const float* gate,
                                 std::uint32_t n_tokens, std::uint32_t start_pos,
                                 std::uint32_t heads, std::uint32_t kv_heads,
                                 std::uint32_t d, std::uint32_t ratio,
-                                hipStream_t stream, bool last_only = false, bool kv_int8 = false);
+                                hipStream_t stream, bool last_only = false,
+                                KvFormat kv = KvFormat::kF16,
+                                KvSideCache side = {});
 
 /// counts[e] = number of (token, slot) pairs routed to expert e.
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
@@ -1422,6 +1480,8 @@ struct IndexerFusedArgs {
   const qwen::vision::DeviceRope* rope;
   YarnRope yarn;
   void* state;  ///< IndexerFusedStateBytes() of zeroed device memory
+  bool raw_int8{false};
+  bool block_int8{false};
 };
 
 /// One launch for a sparse decode pass's indexer: the key and query

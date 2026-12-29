@@ -19,6 +19,7 @@ constexpr std::uint32_t kSelectDim = 128;
 /// SelectScoreKernel's score of key block `b` for one query row (kSelectHeads
 /// x kSelectDim F32 values). SelectMarkKernel<.., true> rescores boundary
 /// blocks with the same function, so both produce bitwise the same sums.
+template<bool kInt8 = false>
 __device__ __forceinline__ float SelectScoreBlock(const float* row_query,
                                                   const __half* blocks,
                                                   std::uint32_t b) {
@@ -26,10 +27,21 @@ __device__ __forceinline__ float SelectScoreBlock(const float* row_query,
   // Load both stored halves together. Unpacking preserves their exact F32
   // values while avoiding a separate narrow memory load for each component.
   std::uint32_t key[kSelectDim / 2];
+  if constexpr (!kInt8) {
 #pragma unroll
-  for (unsigned i = 0; i < kSelectDim / 2; ++i)
-    key[i] = reinterpret_cast<const std::uint32_t*>(
-        blocks)[std::size_t{b} * kSelectDim / 2 + i];
+    for (unsigned i = 0; i < kSelectDim / 2; ++i)
+      key[i] = reinterpret_cast<const std::uint32_t*>(
+          blocks)[std::size_t{b} * kSelectDim / 2 + i];
+  } else {
+    const auto* row = reinterpret_cast<const std::uint8_t*>(blocks) +
+                      std::size_t{b} * (kSelectDim + 4);
+    const float scale = *reinterpret_cast<const float*>(row + kSelectDim);
+#pragma unroll
+    for (unsigned i = 0; i < kSelectDim / 2; ++i)
+      key[i] = IndexBlockInt8Pair(static_cast<std::int8_t>(row[2 * i]),
+                                  static_cast<std::int8_t>(row[2 * i + 1]),
+                                  scale);
+  }
   float total = 0.0F;
 #if __clang_major__ >= 23
   // Newer LLVM versions hoist queries from all four unrolled heads,
@@ -77,7 +89,7 @@ __device__ __forceinline__ float SelectScoreBlock(const float* row_query,
 /// of them empty at ordinary depths. Each score is SelectScoreBlock's. The
 /// pointers are restrict: the score stores cannot clobber the queries, which
 /// stay scalar loads inside the loop (otherwise every lane loads them).
-template<bool kRows = false>
+template<bool kRows = false, bool kInt8 = false>
 __global__ void SelectScoreKernel(
     const float* __restrict__ q, const __half* __restrict__ blocks,
     float* __restrict__ scores, const std::uint32_t* __restrict__ start_pos,
@@ -97,7 +109,7 @@ __global__ void SelectScoreKernel(
        base += gridDim.y * blockDim.x) {
     const std::uint32_t b = base + threadIdx.x;
     if (b < complete)
-      row_scores[b] = SelectScoreBlock(row_query, blocks, b);
+      row_scores[b] = SelectScoreBlock<kInt8>(row_query, blocks, b);
   }
 }
 
@@ -123,7 +135,7 @@ constexpr std::uint32_t kSelChunks = 8;
 // kSample (SelectBlocksDeep): `blocks` holds gathered sample keys, column b
 // is key block candidates[b] (increasing), and each row's scores land in
 // `scores` with row stride max_blocks.
-template<bool kEmit = false, bool kSample = false>
+template<bool kEmit = false, bool kSample = false, bool kInt8 = false>
 __global__ __launch_bounds__(256) void SelectScoreWmmaKernel(
     const float* q, const __half* blocks, float* scores, std::uint32_t n_tokens,
     const std::uint32_t* start_pos, std::uint32_t first_token,
@@ -205,9 +217,27 @@ __global__ __launch_bounds__(256) void SelectScoreWmmaKernel(
       const std::uint32_t kb = i / (kSelectDim / 8);
       const std::uint32_t part = i % (kSelectDim / 8);
       uint4 v = {0, 0, 0, 0};
-      if (k0 + kb < limit)
-        v = reinterpret_cast<const uint4*>(
-            blocks + (static_cast<std::size_t>(k0 + kb) * kSelectDim))[part];
+      if (k0 + kb < limit) {
+        if constexpr (kInt8 && !kSample) {
+          const auto* row = reinterpret_cast<const std::uint8_t*>(blocks) +
+                            static_cast<std::size_t>(k0 + kb) *
+                                (kSelectDim + 4);
+          const float scale =
+              *reinterpret_cast<const float*>(row + kSelectDim);
+          const auto* qrow = row + (part * 8);
+          v.x = IndexBlockInt8Pair(static_cast<std::int8_t>(qrow[0]),
+                                   static_cast<std::int8_t>(qrow[1]), scale);
+          v.y = IndexBlockInt8Pair(static_cast<std::int8_t>(qrow[2]),
+                                   static_cast<std::int8_t>(qrow[3]), scale);
+          v.z = IndexBlockInt8Pair(static_cast<std::int8_t>(qrow[4]),
+                                   static_cast<std::int8_t>(qrow[5]), scale);
+          v.w = IndexBlockInt8Pair(static_cast<std::int8_t>(qrow[6]),
+                                   static_cast<std::int8_t>(qrow[7]), scale);
+        } else {
+          v = reinterpret_cast<const uint4*>(
+              blocks + (static_cast<std::size_t>(k0 + kb) * kSelectDim))[part];
+        }
+      }
       *reinterpret_cast<uint4*>(&k_lds[(kb * kSelKStride) + (part * 8)]) = v;
       if (track_max) {
         // F16 magnitude bits order like their values (NaN above infinity).
@@ -305,14 +335,28 @@ constexpr std::uint32_t kSelQueryStride = kSelectDim + 1;
 /// SelectScoreBlock's total. The pairwise tree (partial[l] += partial[l + d]
 /// for d = 16 .. 1) is evaluated depth first, so few partial sums are live:
 /// SelectMarkKernel keeps its occupancy.
+template<bool kInt8 = false>
 __device__ __forceinline__ float SelectScoreHead(const float* query,
-                                                 const __half* key) {
+                                                 const __half* blocks,
+                                                 std::uint32_t b) {
 #pragma clang fp reassociate(off)
+  const auto* irow = reinterpret_cast<const std::uint8_t*>(blocks) +
+                     (kInt8 ? std::size_t{b} * (kSelectDim + 4) : 0);
+  float scale = 0.0F;
+  if constexpr (kInt8)
+    scale = *reinterpret_cast<const float*>(irow + kSelectDim);
+  const __half* frow = blocks + std::size_t{b} * kSelectDim;
+  const auto key_at = [&](unsigned idx) -> float {
+    if constexpr (kInt8)
+      return IndexBlockInt8Key(static_cast<std::int8_t>(irow[idx]), scale);
+    else
+      return __half2float(frow[idx]);
+  };
   const auto leaf = [&](unsigned lane) {
     float dot = 0.0F;
 #pragma unroll
     for (unsigned i = 0; i < 4; ++i)
-      dot = fmaf(query[lane + i * 32], __half2float(key[lane + i * 32]), dot);
+      dot = fmaf(query[lane + i * 32], key_at(lane + i * 32), dot);
     return dot;
   };
   const auto s16 = [&](unsigned l) { return leaf(l) + leaf(l + 16); };
@@ -370,7 +414,7 @@ __device__ void StageRowBound(const float* row_q, const std::uint32_t* key_max,
 /// SelectMarkKernel<.., true>'s band repair for one row (see there). Writes
 /// the mask words and returns true, or, when the band exceeds kSelBand blocks,
 /// stores the band's exact scores, clears the words and returns false.
-template<std::uint32_t kBlock>
+template<std::uint32_t kBlock, bool kInt8 = false>
 __device__ bool RepairSelection(std::uint32_t* words, float* row_scores,
                                 const float* query, const __half* blocks,
                                 std::uint32_t complete, std::uint32_t budget,
@@ -435,8 +479,7 @@ __device__ bool RepairSelection(std::uint32_t* words, float* row_scores,
       const std::uint32_t i = i0 + (threadIdx.x / kSelectHeads);
       const std::uint32_t b = band[min(i, m - 1)];
       const float term =
-          SelectScoreHead(query + (head * kSelQueryStride),
-                          blocks + (std::size_t{b} * kSelectDim));
+          SelectScoreHead<kInt8>(query + (head * kSelQueryStride), blocks, b);
       float total = 0.0F;
 #pragma unroll
       for (std::uint32_t h = 0; h < kSelectHeads; ++h)
@@ -467,8 +510,8 @@ __device__ bool RepairSelection(std::uint32_t* words, float* row_scores,
     if (v >= lo && v <= hi) {
       float total = 0.0F;
       for (std::uint32_t h = 0; h < kSelectHeads; ++h)
-        total += SelectScoreHead(query + (h * kSelQueryStride),
-                                 blocks + (std::size_t{b} * kSelectDim));
+        total += SelectScoreHead<kInt8>(query + (h * kSelQueryStride), blocks,
+                                        b);
       row_scores[b] = total;
     }
   }
@@ -542,7 +585,8 @@ __device__ void FindHistogramThreshold(const std::uint32_t* histogram,
 /// it are out, so ranking the band by exact score (lowest index first among
 /// ties) reproduces SelectScoreKernel's selection bit for bit. Band scores are
 /// written back, so the stored scores rank to the returned mask.
-template<std::uint32_t kBlock, bool kRepair = false, bool kRows = false>
+template<std::uint32_t kBlock, bool kRepair = false, bool kRows = false,
+         bool kInt8 = false>
 __device__ __forceinline__ void MarkBlocks(
     std::uint32_t* mask, float* scores, const std::uint32_t* start_pos,
     std::uint32_t first_token, std::uint32_t ratio, std::uint32_t budget,
@@ -698,7 +742,8 @@ __device__ __forceinline__ void MarkBlocks(
   }
   find_threshold();
   if constexpr (kRepair) {
-    if (RepairSelection<kBlock>(words, scores + std::size_t{t} * max_blocks,
+    if (RepairSelection<kBlock, kInt8>(
+            words, scores + std::size_t{t} * max_blocks,
 
                                 row_query, blocks, complete, budget, threshold,
                                 candidates, band_score, wave_sums, &band_count,
@@ -765,7 +810,8 @@ __device__ __forceinline__ void MarkBlocks(
   }
 }
 
-template<std::uint32_t kBlock, bool kRepair = false, bool kRows = false>
+template<std::uint32_t kBlock, bool kRepair = false, bool kRows = false,
+         bool kInt8 = false>
 __launch_bounds__(kBlock) __global__
     void SelectMarkKernel(std::uint32_t* mask, float* scores,
                           const std::uint32_t* start_pos,
@@ -779,9 +825,9 @@ __launch_bounds__(kBlock) __global__
   // Rows SelectBlocksDeep finished keep its mask.
   if (deep_rows != nullptr && deep_rows[blockIdx.x].handed == 0)
     return;
-  MarkBlocks<kBlock, kRepair, kRows>(mask, scores, start_pos, first_token,
-                                     ratio, budget, mask_words, max_blocks, q,
-                                     blocks, key_max, table);
+  MarkBlocks<kBlock, kRepair, kRows, kInt8>(
+      mask, scores, start_pos, first_token, ratio, budget, mask_words,
+      max_blocks, q, blocks, key_max, table);
 }
 
 template<std::uint32_t kBlock>
@@ -855,6 +901,7 @@ __device__ std::uint32_t RankBits(const std::uint32_t* values, std::uint32_t n,
 
 /// grid ceil(live * 16 / 256): the largest F16 magnitude of each key
 /// dimension over blocks [0, live), as SelectScoreWmmaKernel's key_max.
+template<bool kInt8 = false>
 __global__ __launch_bounds__(256) void SelectKeyMaxKernel(
     const __half* blocks, std::uint32_t live, std::uint32_t* key_max) {
   __shared__ std::uint32_t dim_max[kSelectDim];
@@ -864,13 +911,30 @@ __global__ __launch_bounds__(256) void SelectKeyMaxKernel(
   constexpr std::uint32_t kParts = kSelectDim / 8;
   const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
   if (i < std::size_t{live} * kParts) {
-    const uint4 v = reinterpret_cast<const uint4*>(blocks)[i];
     const std::uint32_t part = static_cast<std::uint32_t>(i % kParts);
-    const std::uint32_t w[4] = {v.x, v.y, v.z, v.w};
+    if constexpr (!kInt8) {
+      const uint4 v = reinterpret_cast<const uint4*>(blocks)[i];
+      const std::uint32_t w[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-    for (std::uint32_t j = 0; j < 4; ++j) {
-      atomicMax(&dim_max[(part * 8) + (2 * j)], w[j] & 0x7FFFU);
-      atomicMax(&dim_max[(part * 8) + (2 * j) + 1], (w[j] >> 16) & 0x7FFFU);
+      for (std::uint32_t j = 0; j < 4; ++j) {
+        atomicMax(&dim_max[(part * 8) + (2 * j)], w[j] & 0x7FFFU);
+        atomicMax(&dim_max[(part * 8) + (2 * j) + 1], (w[j] >> 16) & 0x7FFFU);
+      }
+    } else {
+      const std::size_t b = i / kParts;
+      const auto* row = reinterpret_cast<const std::uint8_t*>(blocks) +
+                        b * (kSelectDim + 4);
+      const float scale = *reinterpret_cast<const float*>(row + kSelectDim);
+      const auto* part_bytes = row + part * 8;
+#pragma unroll
+      for (std::uint32_t j = 0; j < 8; ++j) {
+        const float value = static_cast<float>(
+                                static_cast<std::int8_t>(part_bytes[j])) *
+                            scale;
+        const std::uint16_t bits =
+            __builtin_bit_cast(std::uint16_t, __float2half_rn(value)) & 0x7FFFU;
+        atomicMax(&dim_max[(part * 8) + j], static_cast<std::uint32_t>(bits));
+      }
     }
   }
   __syncthreads();
@@ -881,13 +945,14 @@ __global__ __launch_bounds__(256) void SelectKeyMaxKernel(
 /// Exact score of block b for a staged row, four lanes per block (one head
 /// each), summed in head order: bitwise SelectScoreBlock's (see
 /// RepairSelection). Every lane of the four-lane group receives it.
+template<bool kInt8 = false>
 __device__ __forceinline__ float DeepExactScore(const float* query,
                                                 const __half* blocks,
                                                 std::uint32_t b) {
   const std::uint32_t head = threadIdx.x % kSelectHeads;
   const std::uint32_t group = threadIdx.x & 31U & ~(kSelectHeads - 1);
-  const float term = SelectScoreHead(query + (head * kSelQueryStride),
-                                     blocks + (std::size_t{b} * kSelectDim));
+  const float term = SelectScoreHead<kInt8>(
+      query + (head * kSelQueryStride), blocks, b);
   float total = 0.0F;
 #pragma unroll
   for (std::uint32_t h = 0; h < kSelectHeads; ++h)
@@ -906,6 +971,7 @@ __host__ __device__ constexpr std::uint32_t DeepSampleStride(
 /// [0, live), at a hashed offset (a periodic prompt would otherwise put every
 /// sample at the same phase of its period), and gathers its key, so the
 /// matrix cores score every row's samples in one sweep.
+template<bool kInt8 = false>
 __global__ __launch_bounds__(256) void SelectDeepGatherKernel(
     const __half* blocks, std::uint32_t live, std::uint32_t* sample_pos,
     __half* sample_keys) {
@@ -922,12 +988,33 @@ __global__ __launch_bounds__(256) void SelectDeepGatherKernel(
   const std::uint32_t b = j < n ? (j * stride) + (h % stride) : 0xFFFFFFFFU;
   if (threadIdx.x % 32 == 0)
     sample_pos[j] = b;
-  const auto* src = reinterpret_cast<const std::uint32_t*>(
-      blocks + (std::size_t{j < n ? b : 0} * kSelectDim));
-  auto* dst = reinterpret_cast<std::uint32_t*>(sample_keys +
-                                               (std::size_t{j} * kSelectDim));
-  for (std::uint32_t i = threadIdx.x % 32; i < kSelectDim / 2; i += 32)
-    dst[i] = j < n ? src[i] : 0U;
+  if constexpr (!kInt8) {
+    const auto* src = reinterpret_cast<const std::uint32_t*>(
+        blocks + (std::size_t{j < n ? b : 0} * kSelectDim));
+    auto* dst = reinterpret_cast<std::uint32_t*>(
+        sample_keys + (std::size_t{j} * kSelectDim));
+    for (std::uint32_t i = threadIdx.x % 32; i < kSelectDim / 2; i += 32)
+      dst[i] = j < n ? src[i] : 0U;
+  } else {
+    auto* dst = reinterpret_cast<std::uint32_t*>(
+        sample_keys + (std::size_t{j} * kSelectDim));
+    const std::uint32_t lane = threadIdx.x % 32;
+    for (std::uint32_t i = lane; i < kSelectDim / 4; i += 32) {
+      std::uint32_t w0 = 0, w1 = 0;
+      if (j < n) {
+        const auto* row = reinterpret_cast<const std::uint8_t*>(blocks) +
+                          std::size_t{b} * (kSelectDim + 4);
+        const float scale = *reinterpret_cast<const float*>(row + kSelectDim);
+        const auto* src = row + i * 4;
+        w0 = IndexBlockInt8Pair(static_cast<std::int8_t>(src[0]),
+                                static_cast<std::int8_t>(src[1]), scale);
+        w1 = IndexBlockInt8Pair(static_cast<std::int8_t>(src[2]),
+                                static_cast<std::int8_t>(src[3]), scale);
+      }
+      dst[2 * i] = w0;
+      dst[2 * i + 1] = w1;
+    }
+  }
 }
 
 /// grid n_tokens, block kBlock. Places each row's threshold and floor from
@@ -1003,7 +1090,7 @@ __launch_bounds__(kBlock) __global__
 
 /// grid n_tokens, block kBlock. Ranks each kept row's candidates exactly and
 /// writes its mask, or hands the row back.
-template<std::uint32_t kBlock>
+template<std::uint32_t kBlock, bool kInt8 = false>
 __launch_bounds__(kBlock) __global__
     void SelectDeepRankKernel(std::uint32_t* mask, const float* q,
                               const __half* blocks, SelectDeepRow* rows,
@@ -1040,7 +1127,8 @@ __launch_bounds__(kBlock) __global__
   const std::uint32_t tau = __float_as_uint(row.threshold);
   for (std::uint32_t i0 = 0; i0 < n; i0 += kBlock / kSelectHeads) {
     const std::uint32_t i = i0 + (threadIdx.x / kSelectHeads);
-    const float total = DeepExactScore(query, blocks, index[min(i, n - 1)]);
+    const float total =
+        DeepExactScore<kInt8>(query, blocks, index[min(i, n - 1)]);
     if (threadIdx.x % kSelectHeads == 0 && i < n) {
       exact[i] = __float_as_uint(total);
       if (__float_as_uint(total) >= tau)
@@ -1334,7 +1422,7 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                   std::uint32_t max_blocks, hipStream_t stream,
                   std::uint32_t live_blocks, const SelectDeepRow* deep_rows,
                   const std::uint32_t* deep_key_max, std::uint32_t* lists,
-                  std::uint32_t* counts) {
+                  std::uint32_t* counts, bool int8) {
   if (heads != kSelectHeads || dim != kSelectDim) {
     return;
   }
@@ -1358,21 +1446,35 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
     const dim3 wgrid(
         (n_tokens + kSelTok - 1) / kSelTok,
         (grid_blocks + (kSelKeys * kSelChunks) - 1) / (kSelKeys * kSelChunks));
-    hipLaunchKernelGGL(SelectScoreWmmaKernel<>, wgrid, dim3(256), 0, stream, q,
-                       blocks, scores, n_tokens, start_pos, first_token, ratio,
-                       budget, max_blocks, grid_blocks, key_max, gate, nullptr);
-    hipLaunchKernelGGL((SelectMarkKernel<kThreads, true>), dim3(n_tokens),
-                       dim3(kThreads), 0, stream, mask, scores, start_pos,
-                       first_token, ratio, budget, mask_words, max_blocks, q,
-                       blocks, key_max, AttentionBatchTable{}, deep_rows);
+    const auto launch = [&]<bool kInt8>() {
+      hipLaunchKernelGGL((SelectScoreWmmaKernel<false, false, kInt8>), wgrid,
+                         dim3(256), 0, stream, q, blocks, scores, n_tokens,
+                         start_pos, first_token, ratio, budget, max_blocks,
+                         grid_blocks, key_max, gate, nullptr);
+      hipLaunchKernelGGL((SelectMarkKernel<kThreads, true, false, kInt8>),
+                         dim3(n_tokens), dim3(kThreads), 0, stream, mask,
+                         scores, start_pos, first_token, ratio, budget,
+                         mask_words, max_blocks, q, blocks, key_max,
+                         AttentionBatchTable{}, deep_rows);
+    };
+    if (int8)
+      launch.template operator()<true>();
+    else
+      launch.template operator()<false>();
     return;
   } else {
     const std::uint32_t groups =
         std::min(kSelectScoreGroups, (grid_blocks + kThreads - 1) / kThreads);
-    hipLaunchKernelGGL(SelectScoreKernel<>, dim3(n_tokens, groups),
-                       dim3(kThreads), 0, stream, q, blocks, scores, start_pos,
-                       first_token, ratio, budget, max_blocks,
-                       AttentionBatchTable{});
+    if (int8)
+      hipLaunchKernelGGL((SelectScoreKernel<false, true>),
+                         dim3(n_tokens, groups), dim3(kThreads), 0, stream, q,
+                         blocks, scores, start_pos, first_token, ratio, budget,
+                         max_blocks, AttentionBatchTable{});
+    else
+      hipLaunchKernelGGL((SelectScoreKernel<false, false>),
+                         dim3(n_tokens, groups), dim3(kThreads), 0, stream, q,
+                         blocks, scores, start_pos, first_token, ratio, budget,
+                         max_blocks, AttentionBatchTable{});
   }
   constexpr std::uint32_t kNarrowMarkThreads = 1024;
   if (lists && counts) {
@@ -1426,40 +1528,49 @@ void SelectBlocksDeep(const float* q, const __half* blocks, std::uint32_t* mask,
                       const std::uint32_t* start_pos, std::uint32_t first_token,
                       std::uint32_t ratio, std::uint32_t budget,
                       std::uint32_t mask_words, std::uint32_t max_blocks,
-                      std::uint32_t live_blocks, hipStream_t stream) {
+                      std::uint32_t live_blocks, hipStream_t stream,
+                      bool int8) {
   const std::uint32_t live = std::min(live_blocks, max_blocks);
-  (void)hipMemsetAsync(scratch.key_max, 0, kSelectDim * sizeof(std::uint32_t),
-                       stream);
-  const std::size_t parts = std::size_t{live} * (kSelectDim / 8);
-  if (parts != 0)
-    hipLaunchKernelGGL(SelectKeyMaxKernel,
-                       dim3(static_cast<unsigned>((parts + 255) / 256)),
-                       dim3(256), 0, stream, blocks, live, scratch.key_max);
-  hipLaunchKernelGGL(SelectDeepGatherKernel, dim3(kSelectDeepSamples / 8),
-                     dim3(256), 0, stream, blocks, live, scratch.sample_pos,
-                     scratch.sample_keys);
-  hipLaunchKernelGGL((SelectScoreWmmaKernel<false, true>),
-                     dim3((n_tokens + kSelTok - 1) / kSelTok,
-                          kSelectDeepSamples / (kSelKeys * kSelChunks)),
-                     dim3(256), 0, stream, q, scratch.sample_keys,
-                     scratch.sample_scores, n_tokens, start_pos, first_token,
-                     ratio, budget, kSelectDeepSamples, kSelectDeepSamples,
-                     nullptr, nullptr, scratch.sample_pos);
-  hipLaunchKernelGGL((SelectDeepSampleKernel<kThreads>), dim3(n_tokens),
-                     dim3(kThreads), 0, stream, q, start_pos, first_token,
-                     ratio, budget, max_blocks, live, scratch.key_max,
-                     scratch.sample_pos, scratch.sample_scores, scratch.rows);
-  const dim3 wgrid(
-      (n_tokens + kSelTok - 1) / kSelTok,
-      (live + (kSelKeys * kSelChunks) - 1) / (kSelKeys * kSelChunks));
-  if (wgrid.y != 0)
-    hipLaunchKernelGGL(SelectScoreWmmaKernel<true>, wgrid, dim3(256), 0, stream,
-                       q, blocks, nullptr, n_tokens, start_pos, first_token,
-                       ratio, budget, max_blocks, live, nullptr, scratch.rows,
-                       scratch.candidates);
-  hipLaunchKernelGGL((SelectDeepRankKernel<kThreads>), dim3(n_tokens),
-                     dim3(kThreads), 0, stream, mask, q, blocks, scratch.rows,
-                     scratch.candidates, budget, mask_words);
+  const auto run = [&]<bool kInt8>() {
+    (void)hipMemsetAsync(scratch.key_max, 0, kSelectDim * sizeof(std::uint32_t),
+                         stream);
+    const std::size_t parts = std::size_t{live} * (kSelectDim / 8);
+    if (parts != 0)
+      hipLaunchKernelGGL((SelectKeyMaxKernel<kInt8>),
+                         dim3(static_cast<unsigned>((parts + 255) / 256)),
+                         dim3(256), 0, stream, blocks, live, scratch.key_max);
+    hipLaunchKernelGGL((SelectDeepGatherKernel<kInt8>),
+                       dim3(kSelectDeepSamples / 8), dim3(256), 0, stream,
+                       blocks, live, scratch.sample_pos, scratch.sample_keys);
+    hipLaunchKernelGGL((SelectScoreWmmaKernel<false, true, false>),
+                       dim3((n_tokens + kSelTok - 1) / kSelTok,
+                            kSelectDeepSamples / (kSelKeys * kSelChunks)),
+                       dim3(256), 0, stream, q, scratch.sample_keys,
+                       scratch.sample_scores, n_tokens, start_pos, first_token,
+                       ratio, budget, kSelectDeepSamples, kSelectDeepSamples,
+                       nullptr, nullptr, scratch.sample_pos);
+    hipLaunchKernelGGL((SelectDeepSampleKernel<kThreads>), dim3(n_tokens),
+                       dim3(kThreads), 0, stream, q, start_pos, first_token,
+                       ratio, budget, max_blocks, live, scratch.key_max,
+                       scratch.sample_pos, scratch.sample_scores,
+                       scratch.rows);
+    const dim3 wgrid(
+        (n_tokens + kSelTok - 1) / kSelTok,
+        (live + (kSelKeys * kSelChunks) - 1) / (kSelKeys * kSelChunks));
+    if (wgrid.y != 0)
+      hipLaunchKernelGGL((SelectScoreWmmaKernel<true, false, kInt8>), wgrid,
+                         dim3(256), 0, stream, q, blocks, nullptr, n_tokens,
+                         start_pos, first_token, ratio, budget, max_blocks,
+                         live, nullptr, scratch.rows, scratch.candidates);
+    hipLaunchKernelGGL((SelectDeepRankKernel<kThreads, kInt8>),
+                       dim3(n_tokens), dim3(kThreads), 0, stream, mask, q,
+                       blocks, scratch.rows, scratch.candidates, budget,
+                       mask_words);
+  };
+  if (int8)
+    run.template operator()<true>();
+  else
+    run.template operator()<false>();
 }
 
 void SelectBlocksBatch(const float* q, std::uint32_t* mask, float* scores,
@@ -1467,7 +1578,7 @@ void SelectBlocksBatch(const float* q, std::uint32_t* mask, float* scores,
                        std::uint32_t dim, std::uint32_t ratio,
                        std::uint32_t budget, std::uint32_t mask_words,
                        std::uint32_t max_blocks, AttentionBatchTable table,
-                       hipStream_t stream) {
+                       hipStream_t stream, bool int8) {
   if (heads != kSelectHeads || dim != kSelectDim || n_rows == 0) {
     return;
   }
@@ -1476,9 +1587,14 @@ void SelectBlocksBatch(const float* q, std::uint32_t* mask, float* scores,
   // lowest-index ties at any block size.
   const dim3 grid(n_rows, std::min(kSelectScoreGroups,
                                    (max_blocks + kThreads - 1) / kThreads));
-  hipLaunchKernelGGL(SelectScoreKernel<true>, grid, dim3(kThreads), 0, stream,
-                     q, nullptr, scores, nullptr, 0U, ratio, budget, max_blocks,
-                     table);
+  if (int8)
+    hipLaunchKernelGGL((SelectScoreKernel<true, true>), grid, dim3(kThreads),
+                       0, stream, q, nullptr, scores, nullptr, 0U, ratio, budget,
+                       max_blocks, table);
+  else
+    hipLaunchKernelGGL((SelectScoreKernel<true, false>), grid, dim3(kThreads),
+                       0, stream, q, nullptr, scores, nullptr, 0U, ratio, budget,
+                       max_blocks, table);
   hipLaunchKernelGGL((SelectMarkKernel<kThreads, false, true>), dim3(n_rows),
                      dim3(kThreads), 0, stream, mask, scores, nullptr, 0U,
                      ratio, budget, mask_words, max_blocks, nullptr, nullptr,

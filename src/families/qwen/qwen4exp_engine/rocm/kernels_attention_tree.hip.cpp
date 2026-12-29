@@ -16,7 +16,7 @@ namespace {
 // identical to the linear kernels so chain-shaped tree rows reproduce linear
 // Forward rows bit for bit.
 
-template<std::uint32_t kHeadsPerBlock, bool kYarn>
+template<std::uint32_t kHeadsPerBlock, bool kYarn, bool kInt2 = false>
 __global__ void PrepareAttentionTreeKernel(
     const float* __restrict__ packed, std::uint32_t stride,
     const float* __restrict__ q_gamma, const float* __restrict__ k_gamma,
@@ -28,6 +28,7 @@ __global__ void PrepareAttentionTreeKernel(
     [[maybe_unused]] YarnRope yarn) {
   __shared__ float partial[kHeadsPerBlock][8];
   __shared__ float norm[kHeadsPerBlock][256];
+  __shared__ float vnorm[kInt2 ? kHeadsPerBlock : 1][kInt2 ? 256 : 1];
   const std::uint32_t t = blockIdx.x, first = blockIdx.y * kHeadsPerBlock,
                       tid = threadIdx.x;
   const std::uint32_t pos = positions[t];
@@ -71,7 +72,9 @@ __global__ void PrepareAttentionTreeKernel(
       if (query)
         gate[std::size_t(t) * width + head * d + tid] =
             row[head * 2 * d + d + tid];
-      else
+      else if constexpr (kInt2) {
+        vnorm[j][tid] = row[2 * width + kv_width + head * d + tid];
+      } else
         v_tree[std::size_t(t) * kv_width + head * d + tid] =
             __float2half(row[2 * width + kv_width + head * d + tid]);
     }
@@ -100,7 +103,10 @@ __global__ void PrepareAttentionTreeKernel(
       const float a = norm[j][tid], b = norm[j][tid + half];
       const float lo = __fmaf_rn(a, cosine, -__fmul_rn(b, sine)),
                   hi = __fmaf_rn(a, sine, __fmul_rn(b, cosine));
-      if (query) {
+      if constexpr (kInt2) {
+        norm[j][tid] = lo;
+        norm[j][tid + half] = hi;
+      } else if (query) {
         q[std::size_t(t) * width + head * d + tid] = lo;
         q[std::size_t(t) * width + head * d + tid + half] = hi;
       } else {
@@ -110,11 +116,36 @@ __global__ void PrepareAttentionTreeKernel(
       }
     }
     if (tid >= rotary && tid < d) {
-      if (query)
+      if constexpr (kInt2) {
+      } else if (query)
         q[std::size_t(t) * width + head * d + tid] = norm[j][tid];
       else
         k_tree[std::size_t(t) * kv_width + head * d + tid] =
             __float2half(norm[j][tid]);
+    }
+  }
+  if constexpr (kInt2) {
+    __syncthreads();
+    RotateSharedHeads<kHeadsPerBlock>(norm, live, d, lane, wave);
+    RotateSharedHeads<kHeadsPerBlock>(vnorm, live, d, lane, wave);
+    __syncthreads();
+#pragma unroll
+    for (std::uint32_t j = 0; j < kHeadsPerBlock; ++j) {
+      if (j >= live)
+        continue;
+      const std::uint32_t h = first + j;
+      const bool query = h < heads;
+      const std::uint32_t head = query ? h : h - heads;
+      if (tid < d) {
+        if (query) {
+          q[std::size_t(t) * width + head * d + tid] = norm[j][tid];
+        } else {
+          k_tree[std::size_t(t) * kv_width + head * d + tid] =
+              __float2half_rn(norm[j][tid]);
+          v_tree[std::size_t(t) * kv_width + head * d + tid] =
+              __float2half_rn(vnorm[j][tid]);
+        }
+      }
     }
   }
 }
@@ -304,7 +335,7 @@ __global__ void CompactSelectionTreeKernel(
 /// 256-key tiles, ratio tail handling, split partials, and final reduction;
 /// keys/values resolve to live cache rows below `base` and tree scratch rows
 /// via `path` at or above `base`, limited to ancestors/self by `ancestors`.
-template<std::uint32_t kGroup, bool kInt8 = false>
+template<std::uint32_t kGroup, KvFormat kKv = KvFormat::kF16>
 __global__ void AttentionTreeKernel(
     const float* q, const __half* k_cache, const __half* v_cache,
     const __half* k_tree, const __half* v_tree, const std::uint32_t* mask,
@@ -361,6 +392,10 @@ __global__ void AttentionTreeKernel(
   const std::size_t kv_stride = static_cast<std::size_t>(kv_heads) * d;
   const std::size_t i8_row = KvI8RowBytes(kv_heads, d);
   const std::uint32_t i8_blocks = KvI8Blocks(d);
+  const std::size_t i2_row = KvI2RowBytes(kv_heads, d);
+  const std::uint32_t i2_blocks = KvI2Blocks(d);
+  const std::uint32_t i2_data = KvI2DataBytes(kv_heads, d);
+  const std::uint32_t i2_head_bytes = d / 4u;
   const auto* k_bytes = reinterpret_cast<const std::uint8_t*>(k_cache);
   const auto* v_bytes = reinterpret_cast<const std::uint8_t*>(v_cache);
   const __half* k_head = k_cache + kvh * d;
@@ -384,7 +419,8 @@ __global__ void AttentionTreeKernel(
   constexpr std::uint32_t kBatch = 8;
   const auto load_batch = [&](const __half* live_head, const __half* tree_head,
                               const std::uint8_t* live_bytes,
-                              std::uint32_t key_base, uint4* rows) {
+                              std::uint32_t key_base, uint4* rows, bool is_key,
+                              float* sigma2) {
     bool any = false;
 #pragma unroll
     for (std::uint32_t b = 0; b < kBatch; ++b) {
@@ -396,7 +432,31 @@ __global__ void AttentionTreeKernel(
 #pragma unroll
     for (std::uint32_t b = 0; b < kBatch; ++b) {
       const std::uint32_t j = min(keys[key_base + b], n_kv - 1);
-      if constexpr (kInt8) {
+      if constexpr (kKv == KvFormat::kInt2) {
+        if (is_key && sigma2 != nullptr)
+          sigma2[b] = 0.0f;
+        if (j < base) {
+          const auto* row =
+              live_bytes + static_cast<std::size_t>(j) * i2_row;
+          const std::uint16_t packed = *reinterpret_cast<const std::uint16_t*>(
+              row + static_cast<std::size_t>(kvh) * i2_head_bytes + lane * 2);
+          const std::uint32_t off =
+              i2_data + (kvh * i2_blocks + (lane * 8u) / KvInt2BlockSize) * 2u;
+          const std::uint16_t header =
+              *reinterpret_cast<const std::uint16_t*>(row + off);
+          if (is_key && sigma2 != nullptr) {
+            const float sig = KvI2HeaderSigma(header);
+            sigma2[b] = sig * sig;
+          }
+          rows[b] = KvI2ToHalf8Key(packed, header);
+        } else {
+          const std::uint32_t slot = node_path[j - base];
+          const __half* row =
+              tree_head + static_cast<std::size_t>(slot) * kv_stride;
+          rows[b] = *reinterpret_cast<const uint4*>(
+              row + static_cast<std::size_t>(lane) * 8);
+        }
+      } else if constexpr (kKv == KvFormat::kInt8) {
         if (j < base) {
           const auto* row =
               live_bytes + static_cast<std::size_t>(j) * i8_row;
@@ -490,12 +550,16 @@ __global__ void AttentionTreeKernel(
 
   const auto tile_step = [&]() {
     float qv[kGroup][8];
+    float qsq[kGroup];
 #pragma unroll
     for (std::uint32_t g = 0; g < kGroup; ++g) {
+      float ss = 0.0f;
 #pragma unroll
       for (std::uint32_t j = 0; j < 8; ++j) {
         qv[g][j] = qs[g][(lane * 8) + j];
+        ss = fmaf(qv[g][j], qv[g][j], ss);
       }
+      qsq[g] = ss;
     }
     float s_mine[kGroup];
 #pragma unroll
@@ -503,8 +567,9 @@ __global__ void AttentionTreeKernel(
       s_mine[g] = -INFINITY;
     for (std::uint32_t k0 = 0; k0 < 32; k0 += kBatch) {
       uint4 rows[kBatch];
+      float sigma2[kBatch];
       if (!load_batch(k_head, k_tree_head, k_bytes, (wave * 32) + k0,
-                      rows)) {
+                      rows, true, sigma2)) {
         continue;
       }
 #pragma unroll
@@ -512,6 +577,9 @@ __global__ void AttentionTreeKernel(
         const std::uint32_t j = keys[(wave * 32) + k0 + b];
         float kv[8];
         unpack8(rows[b], kv);
+        float pen = 0.0f;
+        if constexpr (kKv == KvFormat::kInt2)
+          pen = -0.5f * KvI2BmdGamma() * scale * sigma2[b];
 #pragma unroll
         for (std::uint32_t g = 0; g < kGroup; ++g) {
           // The lane's eight products in the order fast-math has always
@@ -524,6 +592,10 @@ __global__ void AttentionTreeKernel(
           dot = fmaf(qv[g][2], kv[2], dot);
           dot = fmaf(qv[g][4], kv[4], dot);
           dot = fmaf(qv[g][0], kv[0], dot);
+          if constexpr (kKv == KvFormat::kInt2) {
+            if (pen != 0.0f)
+              dot = fmaf(pen, qsq[g], dot);
+          }
           dot = WaveSum(dot);
           if (lane == k0 + b) {
             s_mine[g] = visible_key(j) ? dot * scale : -INFINITY;
@@ -561,7 +633,7 @@ __global__ void AttentionTreeKernel(
     for (std::uint32_t k0 = 0; k0 < 32; k0 += kBatch) {
       uint4 rows[kBatch];
       if (!load_batch(v_head, v_tree_head, v_bytes, (wave * 32) + k0,
-                      rows)) {
+                      rows, false, nullptr)) {
         continue;
       }
 #pragma unroll
@@ -701,6 +773,18 @@ __global__ void AttentionTreeKernel(
     for (std::uint32_t w = 0; w < 8; ++w) {
       total += red[w][i];
     }
+    if constexpr (kKv == KvFormat::kInt2) {
+      if (splits == 1) {
+        __syncthreads();
+        if (i < d)
+          red[0][i] = total;
+        __syncthreads();
+        if (wave < d / 128u)
+          Hadamard128Shared(&red[0][wave * 128u], lane);
+        __syncthreads();
+        total = i < d ? red[0][i] : total;
+      }
+    }
     if (splits == 1) {
       if (i < d) {
         out[(static_cast<std::size_t>(t) * heads + h) * d + i] = total / l[g];
@@ -733,44 +817,41 @@ bool PrepareAttentionTree(const float* packed, std::uint32_t stride,
                           std::uint32_t d, std::uint32_t rotary_dim,
                           float theta, float eps, hipStream_t stream,
                           const qwen::vision::DeviceRope* rope, bool prefill,
-                          const YarnRope& yarn) {
+                          const YarnRope& yarn, KvFormat kv) {
   if (d == 0 || d > 256 || rotary_dim == 0 || rotary_dim > d ||
       rotary_dim % 2 != 0 || kv_heads == 0 ||
+      (kv == KvFormat::kInt2 && d % 128 != 0) ||
       stride < static_cast<std::size_t>(2) * (heads + kv_heads) * d ||
       (n_nodes != 0 && positions == nullptr)) {
     return false;
   }
   if (n_nodes == 0)
     return true;
-  if (yarn.enabled != 0) {
-    if (!prefill && n_nodes < 32) {
-      hipLaunchKernelGGL((PrepareAttentionTreeKernel<1, true>),
-                         dim3(n_nodes, heads + kv_heads), dim3(kThreads), 0,
-                         stream, packed, stride, q_gamma, k_gamma, q, gate,
-                         k_tree, v_tree, heads, kv_heads, d, rotary_dim,
-                         positions, theta, eps, rope, yarn);
+  const auto launch = [&]<std::uint32_t kH, bool kYarn, bool kInt2>() {
+    const dim3 grid(n_nodes, (heads + kv_heads + kH - 1) / kH);
+    hipLaunchKernelGGL((PrepareAttentionTreeKernel<kH, kYarn, kInt2>), grid,
+                       dim3(kThreads), 0, stream, packed, stride, q_gamma,
+                       k_gamma, q, gate, k_tree, v_tree, heads, kv_heads, d,
+                       rotary_dim, positions, theta, eps, rope, yarn);
+  };
+  const auto dispatch = [&]<bool kInt2>() {
+    const bool narrow = !prefill && n_nodes < 32;
+    if (yarn.enabled != 0) {
+      if (narrow)
+        launch.template operator()<1, true, kInt2>();
+      else
+        launch.template operator()<4, true, kInt2>();
     } else {
-      hipLaunchKernelGGL((PrepareAttentionTreeKernel<4, true>),
-                         dim3(n_nodes, (heads + kv_heads + 3) / 4),
-                         dim3(kThreads), 0, stream, packed, stride, q_gamma,
-                         k_gamma, q, gate, k_tree, v_tree, heads, kv_heads, d,
-                         rotary_dim, positions, theta, eps, rope, yarn);
+      if (narrow)
+        launch.template operator()<1, false, kInt2>();
+      else
+        launch.template operator()<4, false, kInt2>();
     }
-  } else {
-    if (!prefill && n_nodes < 32) {
-      hipLaunchKernelGGL((PrepareAttentionTreeKernel<1, false>),
-                         dim3(n_nodes, heads + kv_heads), dim3(kThreads), 0,
-                         stream, packed, stride, q_gamma, k_gamma, q, gate,
-                         k_tree, v_tree, heads, kv_heads, d, rotary_dim,
-                         positions, theta, eps, rope, yarn);
-    } else {
-      hipLaunchKernelGGL((PrepareAttentionTreeKernel<4, false>),
-                         dim3(n_nodes, (heads + kv_heads + 3) / 4),
-                         dim3(kThreads), 0, stream, packed, stride, q_gamma,
-                         k_gamma, q, gate, k_tree, v_tree, heads, kv_heads, d,
-                         rotary_dim, positions, theta, eps, rope, yarn);
-    }
-  }
+  };
+  if (kv == KvFormat::kInt2)
+    dispatch.template operator()<true>();
+  else
+    dispatch.template operator()<false>();
   return true;
 }
 
@@ -836,7 +917,7 @@ void AttentionTree(const float* q, const __half* k_cache, const __half* v_cache,
                    std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
                    hipStream_t stream, std::uint32_t* lists,
                    std::uint32_t* counts, std::uint32_t list_capacity,
-                   std::uint32_t dense_extent, bool kv_int8) {
+                   std::uint32_t dense_extent, KvFormat kv) {
   if (d != 256 || n_nodes == 0 || positions == nullptr || path == nullptr ||
       ancestors == nullptr)
     return;
@@ -861,21 +942,28 @@ void AttentionTree(const float* q, const __half* k_cache, const __half* v_cache,
                        base, heads, kv_heads, d, ratio, lists, counts,
                        list_capacity, dense_extent);
   };
-  const auto dispatch = [&]<bool kInt8>() {
+  const auto dispatch = [&]<KvFormat kFmt>() {
     if (n_nodes <= 2) {
-      launch(AttentionTreeKernel<2, kInt8>, 2);
+      launch(AttentionTreeKernel<2, kFmt>, 2);
     } else {
-      launch(AttentionTreeKernel<4, kInt8>, 4);
+      launch(AttentionTreeKernel<4, kFmt>, 4);
     }
   };
-  if (kv_int8)
-    dispatch.template operator()<true>();
+  if (kv == KvFormat::kInt2)
+    dispatch.template operator()<KvFormat::kInt2>();
+  else if (kv == KvFormat::kInt8)
+    dispatch.template operator()<KvFormat::kInt8>();
   else
-    dispatch.template operator()<false>();
+    dispatch.template operator()<KvFormat::kF16>();
   if (z > 1) {
-    hipLaunchKernelGGL(AttentionMergeKernel<false>, dim3(heads, n_nodes),
-                       dim3(kThreads), 0, stream, partials, out, heads, d, z,
-                       nullptr, nullptr, nullptr);
+    if (kv == KvFormat::kInt2)
+      hipLaunchKernelGGL((AttentionMergeKernel<false, true>),
+                         dim3(heads, n_nodes), dim3(kThreads), 0, stream,
+                         partials, out, heads, d, z, nullptr, nullptr, nullptr);
+    else
+      hipLaunchKernelGGL((AttentionMergeKernel<false, false>),
+                         dim3(heads, n_nodes), dim3(kThreads), 0, stream,
+                         partials, out, heads, d, z, nullptr, nullptr, nullptr);
   }
 }
 

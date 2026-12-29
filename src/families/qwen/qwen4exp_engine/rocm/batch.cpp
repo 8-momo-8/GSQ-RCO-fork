@@ -414,8 +414,11 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       // its F16 rows.
       kv.c12 = nullptr;
       kv.c12_side = nullptr;
+      const bool mtp_ring = !items.empty() &&
+                            items.front().session->mtp_.ring_mask != 0;
       if (!DenseBatch(kv, base.mixed, base.qg, rows, error) ||
-          !DenseBatch(l.indexer_k, base.mixed, base.ik, rows, error))
+          (!mtp_ring &&
+           !DenseBatch(l.indexer_k, base.mixed, base.ik, rows, error)))
         return false;
       for (std::size_t i = 0; i < items.size(); ++i) {
         auto& session = *items[i].session;
@@ -432,11 +435,18 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                 session.mtp_.v_cache, n, 0, heads.attn_kv, heads.attn_dim,
                 c.rotary_dim, &session.control_->mtp_position, c.rope_theta,
                 c.rms_eps, stream_, session.vision_input_.rope(), false, yarn_,
-                {}, options_.kv_int8))
+                {}, options_.kv,
+                KvSideCache{session.mtp_.k_side, session.mtp_.v_side,
+                            session.mtp_.side_tags, options_.kv_side_sink,
+                            options_.kv_side_recent},
+                session.mtp_.ring_mask))
           return Fail(error, "batched MTP cache projection failed");
+        if (mtp_ring)
+          continue;
         StoreRows(base.ik + std::size_t{offsets[i]} * c.indexer_head_dim,
                   session.mtp_.index_k, n, c.indexer_head_dim,
-                  &session.control_->mtp_position, capacity, stream_);
+                  &session.control_->mtp_position, capacity, stream_,
+                  options_.index_raw_int8);
         const auto pool = (session.mtp_.position + n) / c.compress_ratio -
                           session.mtp_.blocks;
         PoolIndexerBlocks(session.mtp_.index_k, l.indexer_k_norm.f32(),
@@ -444,7 +454,8 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
                           &session.control_->mtp_position, n, pool,
                           c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
                           c.rope_theta, c.rms_eps, capacity, stream_,
-                          session.vision_input_.rope(), yarn_);
+                          session.vision_input_.rope(), yarn_,
+                          options_.index_raw_int8, options_.block_int8);
       }
       return true;
     }
@@ -479,9 +490,16 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
       attention.rope = session.vision_input_.rope();
       attention.k_cache = session.mtp_.k_cache;
       attention.v_cache = session.mtp_.v_cache;
+      attention.k_side = session.mtp_.k_side;
+      attention.v_side = session.mtp_.v_side;
+      attention.side_tags = session.mtp_.side_tags;
       attention.index_k = session.mtp_.index_k;
       attention.block_k = session.mtp_.block_k;
-      const bool sparse = session.mtp_.position + n > SparseTopK();
+      attention.stride_mask = session.mtp_.stride_mask;
+      attention.window = session.mtp_.window;
+      attention.ring_mask = session.mtp_.ring_mask;
+      const bool sparse = session.mtp_.ring_mask == 0 &&
+                          session.mtp_.position + n > SparseTopK();
       const auto complete = (session.mtp_.position + n) / c.compress_ratio;
       const auto pool = complete - session.mtp_.blocks;
       UseYarn(session);
@@ -1567,6 +1585,16 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       std::size_t{rows} * attn_max_blocks <= select_score_floats_;
   std::uint32_t attn_pool_grid = 0;
   const bool attn_sparse = sparse[0];
+  const bool side_fast = options_.kv == KvFormat::kInt2 &&
+                         options_.kv_side_recent != 0;
+  const std::uint32_t side_rows =
+      options_.kv_side_sink + options_.kv_side_recent;
+  const bool first_native =
+      side_fast && items[0].session->attention_[0].k_side != nullptr &&
+      !items[0].session->attention_[0].side_rotated &&
+      static_cast<std::uint64_t>(items[0].session->position_) +
+              items[0].tokens.size() <=
+          side_rows;
   for (std::size_t i = 0; batch_attention && i < items.size(); ++i) {
     const auto& session = *items[i].session;
     batch_attention =
@@ -1584,6 +1612,19 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                          session.vision_input_.layout().images.empty()) &&
                         attention.index_k != nullptr &&
                         attention.block_k != nullptr;
+      if (side_fast && batch_attention) {
+        const bool native =
+            attention.k_side != nullptr && !attention.side_rotated &&
+            static_cast<std::uint64_t>(session.position_) +
+                    items[i].tokens.size() <=
+                side_rows;
+        // A session entering its first mixed pass rotates its side cache in
+        // the single-session route; keep that pass out of the batch.
+        if (!attention.side_rotated && !native)
+          batch_attention = false;
+        else if (native != first_native)
+          batch_attention = false;
+      }
     }
   }
   if (batch_attention && !AllocateBatchAttention(error))
@@ -1607,12 +1648,19 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         table_sessions[std::size_t{il} * kAttentionBatchSessions + i] = {
             attention.k_cache,
             attention.v_cache,
+            KvSideCache{attention.k_side, attention.v_side,
+                        attention.side_tags, options_.kv_side_sink,
+                        options_.kv_side_recent},
             attention.index_k,
             attention.block_k,
             &session.control_->position,
             &session.control_->blocks,
             n,
-            pool};
+            pool,
+            side_fast && !attention.side_rotated &&
+                static_cast<std::uint64_t>(session.position_) +
+                        items[i].tokens.size() <=
+                    side_rows};
       }
     }
   }

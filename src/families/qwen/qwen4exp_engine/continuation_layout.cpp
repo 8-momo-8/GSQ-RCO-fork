@@ -14,6 +14,7 @@ bool IsDraft(ContinuationPart part) {
          part == ContinuationPart::kDraftValue ||
          part == ContinuationPart::kDraftPooledKeys ||
          part == ContinuationPart::kDraftRawKeys ||
+         part == ContinuationPart::kDraftRing ||
          part == ContinuationPart::kDraftResidual;
 }
 bool IsPool(ContinuationPart part) {
@@ -27,7 +28,9 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
                                        std::uint32_t kept_rows,
                                        std::size_t draft_window_bytes,
                                        std::uint32_t trunk_shards,
-                                       bool kv_int8)
+                                       KvFormat kv,
+                                       std::uint32_t draft_ring_rows,
+                                       bool index_raw_int8, bool block_int8)
     : context_(context), ratio_(c.compress_ratio), mtp_(mtp) {
   if (!context || context > c.MaxContextLength() || !ratio_ ||
       !c.full_attention_interval || !c.num_layers || !c.AttentionKvDim() ||
@@ -43,20 +46,17 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
   const std::size_t value_heads = c.ssm_num_v_heads / trunk_shards;
   const std::size_t conv_channels = 2 * key_dim + value_heads * c.ssm_head_dim;
   const std::size_t kv_heads = c.num_kv_heads / trunk_shards;
-  const std::size_t kv_dim = kv_heads * c.head_dim;
-  const auto i8_header = [](std::size_t heads, std::size_t dim) {
-    const std::size_t blocks = (dim + 63) / 64;
-    return (heads * blocks * 2 + 15) / 16 * 16;
-  };
-  const std::size_t kv_row =
-      kv_int8 ? kv_dim + i8_header(kv_heads, c.head_dim) : kv_dim * 2;
-  const std::size_t draft_kv_row =
-      kv_int8 ? std::size_t{c.AttentionKvDim()} +
-                    i8_header(c.num_kv_heads, c.head_dim)
-              : std::size_t{c.AttentionKvDim()} * 2;
+  const std::size_t kv_row = KvCacheRowBytes(
+      static_cast<std::uint32_t>(kv_heads), c.head_dim, kv);
+  const std::size_t draft_kv_row = KvCacheRowBytes(
+      static_cast<std::uint32_t>(c.num_kv_heads), c.head_dim, kv);
   // Every pass pools the indexer blocks it completes, so a frontier keeps at
   // most one incomplete block of raw keys.
   raw_capacity_ = std::min(context, std::max(ratio_ - 1, 1U));
+  const std::size_t raw_row =
+      IndexRawRowBytes(c.indexer_head_dim, index_raw_int8);
+  const std::size_t block_row =
+      IndexBlockRowBytes(c.indexer_head_dim, block_int8);
   const auto add = [&](ContinuationPart part, std::size_t row,
                        std::size_t state, std::uint32_t layer = 0) {
     const auto id = static_cast<std::uint32_t>(components_.size() + 1);
@@ -83,23 +83,25 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
     } else {
       add(ContinuationPart::kKey, kv_row, 0, layer);
       add(ContinuationPart::kValue, kv_row, 0, layer);
-      add(ContinuationPart::kPooledKeys, std::size_t{c.indexer_head_dim} * 2, 0,
-          layer);
+      add(ContinuationPart::kPooledKeys, block_row, 0, layer);
       add(ContinuationPart::kRawKeys, 0,
-          std::size_t{raw_capacity_} * c.indexer_head_dim * sizeof(float),
-          layer);
+          std::size_t{raw_capacity_} * raw_row, layer);
     }
   }
   if (c.ple_layer >= 0)
     add(ContinuationPart::kPleHistory, 0,
         std::size_t{c.PleConvHistory()} * c.HcDim() * sizeof(float));
   if (mtp) {
-    add(ContinuationPart::kDraftKey, draft_kv_row, 0);
-    add(ContinuationPart::kDraftValue, draft_kv_row, 0);
-    add(ContinuationPart::kDraftPooledKeys, std::size_t{c.indexer_head_dim} * 2,
-        0);
-    add(ContinuationPart::kDraftRawKeys, 0,
-        std::size_t{raw_capacity_} * c.indexer_head_dim * sizeof(float));
+    if (draft_ring_rows != 0) {
+      add(ContinuationPart::kDraftRing, 0,
+          std::size_t{2} * draft_ring_rows * draft_kv_row);
+    } else {
+      add(ContinuationPart::kDraftKey, draft_kv_row, 0);
+      add(ContinuationPart::kDraftValue, draft_kv_row, 0);
+      add(ContinuationPart::kDraftPooledKeys, block_row, 0);
+      add(ContinuationPart::kDraftRawKeys, 0,
+          std::size_t{raw_capacity_} * raw_row);
+    }
     add(ContinuationPart::kDraftResidual, 0,
         std::size_t{c.HcDim()} * sizeof(float));
     add(ContinuationPart::kKeptHidden, 0,

@@ -460,7 +460,7 @@ void CheckPooling(unsigned start, unsigned capacity, float factor = 1.0F) {
 // routes, so a reduction the compiler orders differently in one of them makes
 // the same context score differently.
 void CheckFusedIndexer(q::WeightType type, unsigned tokens, unsigned start,
-                       float factor = 1.0F) {
+                       float factor = 1.0F, bool int8 = false) {
   constexpr unsigned k = 2560, capacity = 64, rotary = 64, rounds = 8;
   // Rounding to F16 hides most one-ulp differences of a block key, so pool
   // every whole block the ring still holds, not only the one or two a pass
@@ -503,26 +503,41 @@ void CheckFusedIndexer(q::WeightType type, unsigned tokens, unsigned start,
   for (unsigned round = 0; round < rounds; ++round) {
     const std::uint32_t seed = (round + 1) * 0x9E3779B9U + tokens;
     auto* x = Upload(MakeValues(std::size_t{tokens} * k, seed, 1.0F));
-    const auto stored =
-        MakeValues(std::size_t{capacity} * kDim, seed ^ 0x5555U, 1.0F);
-    const std::vector<__half> empty(std::size_t{blocks} * kDim,
-                                    __float2half(3.0F));
-    auto* ring = Upload(stored);
-    auto* pooled = Upload(empty);
+    const std::size_t ring_row =
+        gufo::models::qwen4exp::IndexRawRowBytes(kDim, int8);
+    const std::size_t block_row =
+        gufo::models::qwen4exp::IndexBlockRowBytes(kDim, int8);
+    std::vector<std::uint8_t> stored(capacity * ring_row);
+    if (int8) {
+      const auto pattern = MakeValues(capacity * ring_row, seed ^ 0x5555U, 1.0F);
+      for (std::size_t i = 0; i < stored.size(); ++i)
+        stored[i] = static_cast<std::uint8_t>(
+            static_cast<int>(pattern[i % pattern.size()] * 40.0F) & 0x7F);
+    } else {
+      const auto pattern = MakeValues(std::size_t{capacity} * kDim,
+                                      seed ^ 0x5555U, 1.0F);
+      std::memcpy(stored.data(), pattern.data(), stored.size());
+    }
+    std::vector<std::uint8_t> empty(blocks * block_row, 0x33);
+    auto* ring = reinterpret_cast<float*>(Upload(stored));
+    auto* pooled = reinterpret_cast<__half*>(Upload(empty));
     q::SmallGemm(wk, type, x, ik, tokens, kDim, k, nullptr);
     q::SmallGemm(wq, type, x, iq, tokens, kHeads * kDim, k, nullptr);
-    q::StoreRows(ik, ring, tokens, kDim, pos, capacity, nullptr);
+    q::StoreRows(ik, ring, tokens, kDim, pos, capacity, nullptr, int8);
     q::RmsNormRows(iq, q_gamma, iq, tokens * kHeads, kDim, 1, eps, nullptr);
     q::Rope(iq, tokens, kHeads, kDim, rotary, pos, theta, nullptr, nullptr,
             yarn);
     q::PoolIndexerBlocks(ring, k_gamma, pooled, first, pos, tokens, grid,
                          kRatio, kDim, rotary, theta, eps, capacity, nullptr,
-                         nullptr, yarn);
-    const auto want_ring = Download(ring, stored.size());
+                         nullptr, yarn, int8, int8);
+    const auto want_ring =
+        Download(reinterpret_cast<const std::uint8_t*>(ring), stored.size());
     const auto want_query = Download(iq, q_count);
-    const auto want_blocks = Download(pooled, empty.size());
-    auto* fused_ring = Upload(stored);
-    auto* fused_pooled = Upload(empty);
+    const auto want_blocks =
+        Download(reinterpret_cast<const std::uint8_t*>(pooled), empty.size());
+    auto* fused_ring = reinterpret_cast<float*>(
+        Upload(stored));
+    auto* fused_pooled = reinterpret_cast<__half*>(Upload(empty));
     CheckHip(hipMemset(iq, 0, q_count * sizeof(float)), "clear queries");
     if (!q::IndexerDecodeFused({.wk = wk,
                                 .wq = wq,
@@ -548,7 +563,9 @@ void CheckFusedIndexer(q::WeightType type, unsigned tokens, unsigned start,
                                 .pool_blocks = grid,
                                 .rope = nullptr,
                                 .yarn = yarn,
-                                .state = state},
+                                .state = state,
+                                .raw_int8 = int8,
+                                .block_int8 = int8},
                                nullptr))
       throw std::runtime_error("fused indexer refused its production shape");
     const auto differing = [](const auto& want, const auto& got) {
@@ -557,10 +574,14 @@ void CheckFusedIndexer(q::WeightType type, unsigned tokens, unsigned start,
         count += std::memcmp(&want[i], &got[i], sizeof(want[i])) != 0 ? 1 : 0;
       return count;
     };
-    const auto keys = differing(want_ring, Download(fused_ring, stored.size()));
+    const auto keys = differing(
+        want_ring, Download(reinterpret_cast<const std::uint8_t*>(fused_ring),
+                            stored.size()));
     const auto queries = differing(want_query, Download(iq, q_count));
-    const auto pools =
-        differing(want_blocks, Download(fused_pooled, empty.size()));
+    const auto pools = differing(
+        want_blocks,
+        Download(reinterpret_cast<const std::uint8_t*>(fused_pooled),
+                 empty.size()));
     if (keys + queries + pools != 0)
       throw std::runtime_error(
           "fused indexer differs from the separate launches: tokens=" +
@@ -578,6 +599,155 @@ void CheckFusedIndexer(q::WeightType type, unsigned tokens, unsigned start,
                         static_cast<void*>(pos), static_cast<void*>(state),
                         static_cast<void*>(ik), static_cast<void*>(iq)})
     CheckHip(hipFree(pointer), "free fused indexer input");
+}
+
+void CheckIndexInt8Selection() {
+  constexpr std::uint32_t kStart = 20000;
+  constexpr std::uint32_t kTokens = 40;
+  constexpr float kTheta = 1e7F;
+  constexpr float kEps = 1e-6F;
+  (void)kTheta;
+  (void)kEps;
+  const std::uint32_t max_context = kStart + kTokens + 64;
+  const std::uint32_t blocks_needed = (max_context + kRatio - 1) / kRatio;
+  const std::uint32_t mask_words = (blocks_needed + 31) / 32;
+  const std::uint32_t max_blocks = mask_words * 32;
+  const std::size_t q_count =
+      std::size_t{kTokens} * kHeads * kDim;
+  const auto q = MakeValues(q_count, 0x13579BDFU, 2.0F);
+  const auto raw = MakeValues(std::size_t{max_blocks} * kDim, 0x2468ACE0U,
+                              1.2F);
+  std::vector<std::uint8_t> packed(std::size_t{max_blocks} * (kDim + 4));
+  std::vector<__half> unpacked(std::size_t{max_blocks} * kDim);
+  for (std::uint32_t b = 0; b < max_blocks; ++b) {
+    std::vector<float> canonical(kDim);
+    float amax = 0.0F;
+    for (std::uint32_t i = 0; i < kDim; ++i) {
+      canonical[i] = __half2float(
+          __float2half_rn(raw[std::size_t{b} * kDim + i]));
+      amax = std::max(amax, std::fabs(canonical[i]));
+    }
+    const float scale = amax > 0.0F ? amax * (1.0F / 127.0F) : 1.0F;
+    auto* row = packed.data() + std::size_t{b} * (kDim + 4);
+    for (std::uint32_t i = 0; i < kDim; ++i) {
+      const int value = static_cast<int>(std::nearbyint(canonical[i] / scale));
+      const int qv = std::clamp(value, -127, 127);
+      row[i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(qv));
+      unpacked[std::size_t{b} * kDim + i] =
+          __float2half_rn(static_cast<float>(qv) * scale);
+    }
+    std::memcpy(row + kDim, &scale, sizeof(scale));
+  }
+  auto* d_q = Upload(q);
+  auto* d_i8 = reinterpret_cast<__half*>(Upload(packed));
+  auto* d_f16 = Upload(unpacked);
+  auto* d_pos = Upload(std::vector<std::uint32_t>{kStart});
+  auto* d_mask_i8 = Upload(std::vector<std::uint32_t>(
+      std::size_t{kTokens} * mask_words, 0xDEADBEEFU));
+  auto* d_mask_f16 = Upload(std::vector<std::uint32_t>(
+      std::size_t{kTokens} * mask_words, 0xDEADBEEFU));
+  auto* d_scores_i8 = Upload(std::vector<float>(
+      std::size_t{kTokens} * max_blocks, -1.0F));
+  auto* d_scores_f16 = Upload(std::vector<float>(
+      std::size_t{kTokens} * max_blocks, -1.0F));
+
+  const auto run_select = [&](std::uint32_t n_tokens, bool int8) {
+    if (int8)
+      q::SelectBlocks(d_q, d_i8, d_mask_i8,
+                      reinterpret_cast<float*>(d_scores_i8),
+                      n_tokens, d_pos, 0, kHeads, kDim, kRatio, kBudget,
+                      mask_words, max_blocks, nullptr, 0, nullptr, nullptr,
+                      nullptr, nullptr, true);
+    else
+      q::SelectBlocks(d_q, d_f16, d_mask_f16,
+                      reinterpret_cast<float*>(d_scores_f16),
+                      n_tokens, d_pos, 0, kHeads, kDim, kRatio, kBudget,
+                      mask_words, max_blocks, nullptr, 0, nullptr, nullptr,
+                      nullptr, nullptr, false);
+  };
+  const auto compare_masks = [&](std::uint32_t n_tokens, const char* what) {
+    const auto a = Download(d_mask_i8, std::size_t{n_tokens} * mask_words);
+    const auto b = Download(d_mask_f16, std::size_t{n_tokens} * mask_words);
+    if (a != b)
+      throw std::runtime_error(std::string("int8 selection mask differs: ") +
+                               what);
+  };
+  for (std::uint32_t n : {1U, 4U, 40U}) {
+    run_select(n, true);
+    run_select(n, false);
+    CheckHip(hipDeviceSynchronize(), "int8 selection");
+    compare_masks(n, n == 1 ? "decode" : "prompt");
+    const auto a = Download(reinterpret_cast<const std::uint8_t*>(d_scores_i8),
+                            std::size_t{n} * max_blocks * sizeof(float));
+    const auto b = Download(reinterpret_cast<const std::uint8_t*>(d_scores_f16),
+                            std::size_t{n} * max_blocks * sizeof(float));
+    if (a != b)
+      throw std::runtime_error("int8 selection scores differ");
+  }
+  {
+    const std::size_t scratch_bytes = q::SelectDeepScratchBytes(kTokens);
+    void* scratch = nullptr;
+    CheckHip(hipMalloc(&scratch, scratch_bytes), "deep scratch");
+    const auto deep = q::SelectDeepLayout(scratch, kTokens);
+    if (deep.rows == nullptr)
+      throw std::runtime_error("deep scratch layout failed");
+    CheckHip(hipMemset(d_mask_i8, 0xEF,
+                       std::size_t{kTokens} * mask_words * sizeof(std::uint32_t)),
+             "reset int8 deep mask");
+    CheckHip(hipMemset(d_mask_f16, 0xEF,
+                       std::size_t{kTokens} * mask_words * sizeof(std::uint32_t)),
+             "reset f16 deep mask");
+    q::SelectBlocksDeep(d_q, d_i8, d_mask_i8, deep, kTokens, d_pos, 0, kRatio,
+                        kBudget, mask_words, max_blocks,
+                        (kStart + kTokens) / kRatio, nullptr, true);
+    q::SelectBlocksDeep(d_q, d_f16, d_mask_f16, deep, kTokens, d_pos, 0,
+                        kRatio, kBudget, mask_words, max_blocks,
+                        (kStart + kTokens) / kRatio, nullptr, false);
+    CheckHip(hipDeviceSynchronize(), "int8 deep selection");
+    compare_masks(kTokens, "deep");
+    CheckHip(hipFree(scratch), "free deep scratch");
+  }
+  {
+    // Batched multi-session scorer path.
+    auto* d_pos_batch = Upload(std::vector<std::uint32_t>{kStart});
+    std::vector<q::AttentionBatchRow> rows(2);
+    for (std::uint32_t i = 0; i < 2; ++i)
+      rows[i] = {d_pos_batch, i, 0};
+    std::vector<q::AttentionBatchSession> sessions(1);
+    sessions[0] = {};
+    auto* d_rows = Upload(rows);
+    auto* d_sessions = Upload(sessions);
+    const q::AttentionBatchTable table{d_rows, d_sessions};
+    for (int pass = 0; pass < 2; ++pass) {
+      auto* sess = sessions.data();
+      sess[0].blocks = pass == 0 ? d_i8 : d_f16;
+      CheckHip(hipMemcpy(d_sessions, sessions.data(),
+                         sizeof(q::AttentionBatchSession),
+                         hipMemcpyHostToDevice),
+               "batch session");
+      auto* mask = pass == 0 ? d_mask_i8 : d_mask_f16;
+      auto* scores = pass == 0 ? d_scores_i8 : d_scores_f16;
+      CheckHip(hipMemset(mask, 0xEF,
+                         std::size_t{2} * mask_words * sizeof(std::uint32_t)),
+               "reset batch mask");
+      q::SelectBlocksBatch(d_q, mask, reinterpret_cast<float*>(scores), 2,
+                           kHeads, kDim, kRatio, kBudget, mask_words,
+                           max_blocks, table, nullptr, pass == 0);
+    }
+    CheckHip(hipDeviceSynchronize(), "int8 batch selection");
+    compare_masks(2, "batch");
+    CheckHip(hipFree(d_rows), "free batch rows");
+    CheckHip(hipFree(d_sessions), "free batch sessions");
+    CheckHip(hipFree(d_pos_batch), "free batch pos");
+  }
+  for (void* pointer :
+       {static_cast<void*>(d_q), static_cast<void*>(d_i8),
+        static_cast<void*>(d_f16), static_cast<void*>(d_pos),
+        static_cast<void*>(d_mask_i8), static_cast<void*>(d_mask_f16),
+        static_cast<void*>(d_scores_i8), static_cast<void*>(d_scores_f16)})
+    CheckHip(hipFree(pointer), "free int8 selection input");
+  std::cout << "int8 indexer storage: fused bitwise, selection masks equal F16 "
+               "canonical\n";
 }
 
 }  // namespace
@@ -833,6 +1003,13 @@ int main() {
     }
     CheckFusedIndexer(q::WeightType::kF16, 3, 4094);
     CheckFusedIndexer(q::WeightType::kF32, 3, 4094);
+    for (unsigned tokens = 1; tokens <= 8; ++tokens) {
+      CheckFusedIndexer(q::WeightType::kBF16, tokens, 65535, 1.0F, true);
+      CheckFusedIndexer(q::WeightType::kBF16, tokens, 300003, 2.5F, true);
+    }
+    CheckFusedIndexer(q::WeightType::kF16, 3, 4094, 1.0F, true);
+    CheckFusedIndexer(q::WeightType::kF32, 3, 4094, 1.0F, true);
+    CheckIndexInt8Selection();
     std::cout << "fused indexer matches the separate launches\n";
     bool ok = true;
     ok = Run(100, 20000, 0x1234ABCDU) && ok;  // deep, ragged group

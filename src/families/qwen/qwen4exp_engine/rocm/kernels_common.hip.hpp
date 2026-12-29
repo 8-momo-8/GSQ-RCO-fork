@@ -209,6 +209,314 @@ __device__ __forceinline__ float KvI8Dequant(std::int8_t q, __half scale) {
   return static_cast<float>(q) * __half2float(scale);
 }
 
+/// Lloyd-Max 2-bit KV row layout (mirrors KvInt2* in kv_format.hpp): four
+/// 2-bit codes per byte occupy the row start, then one signed E4M3 mean byte
+/// and one unsigned E4M3 sigma byte per 128-element block of each head,
+/// padded to 4 bytes. Each block subtracts its mean, scales the residual to
+/// unit RMS and quantizes it with the optimal 2-bit Gaussian codebook
+/// {-1.5104, -0.4528, +0.4528, +1.5104} (decisions at -0.9816, 0, 0.9816).
+/// Keys, queries, and values are stored in the normalized Hadamard basis.
+__device__ __forceinline__ constexpr std::uint32_t KvI2Blocks(
+    std::uint32_t d) {
+  return (d + 127u) / 128u;
+}
+__device__ __forceinline__ constexpr std::uint32_t KvI2DataBytes(
+    std::uint32_t kv_heads, std::uint32_t d) {
+  return (((kv_heads * d + 3u) / 4u) + 3u) & ~3u;
+}
+__device__ __forceinline__ constexpr std::uint32_t KvI2HeaderBytes(
+    std::uint32_t kv_heads, std::uint32_t d) {
+  return (kv_heads * KvI2Blocks(d) * 2u + 3u) & ~3u;
+}
+__device__ __forceinline__ constexpr std::uint32_t KvI2RowBytes(
+    std::uint32_t kv_heads, std::uint32_t d) {
+  return KvI2DataBytes(kv_heads, d) + KvI2HeaderBytes(kv_heads, d);
+}
+__device__ __forceinline__ float KvI2ScaleFloat(std::uint8_t encoded) {
+  const std::uint32_t e = (encoded >> 3) & 15u;
+  const std::uint32_t m = encoded & 7u;
+  if (e == 0)
+    return static_cast<float>(m) * (1.0f / 512.0f);
+  return __builtin_bit_cast(float, ((e + 120u) << 23) | (m << 20));
+}
+__device__ __forceinline__ std::uint8_t KvI2EncodeScale(float step) {
+  if (!(step > 0.0f))
+    return 0;
+  constexpr float kMin = 1.0f / 512.0f;
+  constexpr float kMax = 448.0f;
+  if (step <= kMin) {
+    const float sub = step * 512.0f;
+    return static_cast<std::uint8_t>(sub >= 7.5f ? 7u
+                                                 : sub <= 0.0f
+                                                       ? 0u
+                                                       : __float2int_rn(sub));
+  }
+  if (step >= kMax)
+    return 0x7Eu;
+  int exp = 0;
+  const float f = frexpf(step, &exp);  // step = f * 2^exp, f in [0.5, 1)
+  int mant = __float2int_rn((f - 0.5f) * 16.0f);
+  int e = exp + 6;
+  if (mant >= 8) {
+    mant = 0;
+    ++e;
+  }
+  if (e <= 0) {
+    const float sub = step * 512.0f;
+    return static_cast<std::uint8_t>(sub >= 7.5f ? 7u
+                                                 : sub <= 0.0f
+                                                       ? 0u
+                                                       : __float2int_rn(sub));
+  }
+  if (e >= 15) {
+    if (step >= 448.0f)
+      return 0x7Eu;
+    e = 15;
+    mant = 6;
+  }
+  return static_cast<std::uint8_t>((e << 3) | mant);
+}
+__device__ __forceinline__ float KvI2HeaderMean(std::uint16_t header) {
+  const float v = KvI2ScaleFloat(static_cast<std::uint8_t>(header & 0x7Fu));
+  return (header & 0x80u) ? -v : v;
+}
+__device__ __forceinline__ float KvI2HeaderSigma(std::uint16_t header) {
+  return KvI2ScaleFloat(static_cast<std::uint8_t>(header >> 8));
+}
+__device__ __forceinline__ std::uint16_t KvI2EncodeHeader(float mean,
+                                                          float sigma) {
+  const std::uint8_t sign = mean < 0.0f ? 0x80u : 0u;
+  const std::uint8_t m = static_cast<std::uint8_t>(
+      sign | KvI2EncodeScale(fabsf(mean)));
+  const std::uint8_t s = KvI2EncodeScale(sigma);
+  return static_cast<std::uint16_t>(m) |
+         (static_cast<std::uint16_t>(s) << 8);
+}
+// Bias-matched decoding (BMD) constants for the Lloyd-Max 2-bit codec,
+// computed from Gaussian rows through this exact encoder/decoder. Dividing
+// the coded residual by its quantizer gain (here folded into the level scale
+// 1.13217 instead of the old 1.0645 norm-preserving scale) removes the
+// shrinkage of an MSE-optimal reconstruction; gamma is the resulting
+// de-shrunk error variance in units of the stored block sigma^2. Attention
+// subtracts 1/2 * gamma * sigma^2 * (scale * q)^2 from each compressed key
+// score (side-cache F16 rows are untouched).
+__device__ __forceinline__ constexpr float KvI2BmdGamma() {
+  return 0.1325f;
+}
+__device__ __forceinline__ constexpr float KvI2BmdScale() {
+  return 1.13217f;
+}
+// RMS of the decoded residual levels over Gaussian codes: the decoder's
+// residual has std = KvI2DecodedRms() * header_sigma.
+__device__ __forceinline__ constexpr float KvI2DecodedRms() {
+  return 1.0635881f;
+}
+// Midpoint between decoded inner/outer levels in units of header sigma for
+// re-encoding an already de-shrunk row (0.9815988 * KvI2DecodedRms()).
+__device__ __forceinline__ constexpr float KvI2DecodedDecision() {
+  return 1.0440168f;
+}
+__device__ __forceinline__ float KvI2Level(std::uint32_t code) {
+  constexpr float kScale = KvI2BmdScale();
+  constexpr float kInner = 0.45278003f * kScale;
+  constexpr float kOuter = 1.5104176f * kScale;
+  const float mag = ((code ^ (code >> 1)) & 1u) ? kInner : kOuter;
+  return code < 2u ? -mag : mag;
+}
+__device__ __forceinline__ std::uint8_t KvI2QuantDecoded(
+    float v, std::uint16_t header) {
+  const float sigma = KvI2HeaderSigma(header);
+  if (!(sigma > 0.0f))
+    return 1;
+  const float t = (v - KvI2HeaderMean(header)) / sigma;
+  constexpr float kDecision = KvI2DecodedDecision();
+  return static_cast<std::uint8_t>(t < -kDecision ? 0u
+                                   : t < 0.0f      ? 1u
+                                   : t < kDecision ? 2u
+                                                   : 3u);
+}
+__device__ __forceinline__ std::uint8_t KvI2QuantKey(float v,
+                                                     std::uint16_t header) {
+  const float sigma = KvI2HeaderSigma(header);
+  if (!(sigma > 0.0f))
+    return 1;
+  constexpr float kDecision = 0.9815988f;
+  const float t = (v - KvI2HeaderMean(header)) / sigma;
+  return static_cast<std::uint8_t>(t < -kDecision ? 0u
+                                   : t < 0.0f      ? 1u
+                                   : t < kDecision ? 2u
+                                                   : 3u);
+}
+__device__ __forceinline__ float KvI2DequantKey(std::uint32_t code,
+                                                std::uint16_t header) {
+  return KvI2HeaderMean(header) +
+         KvI2HeaderSigma(header) * KvI2Level(code & 3u);
+}
+__device__ __forceinline__ uint4 KvI2ToHalf8Key(std::uint16_t packed,
+                                                std::uint16_t header) {
+  const float mean = KvI2HeaderMean(header);
+  const float sigma = KvI2HeaderSigma(header);
+  float f[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    f[i] = mean + sigma * KvI2Level((packed >> (2 * i)) & 3u);
+  uint4 out;
+  out.x = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(f[0], f[1]));
+  out.y = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(f[2], f[3]));
+  out.z = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(f[4], f[5]));
+  out.w = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(f[6], f[7]));
+  return out;
+}
+__device__ __forceinline__ void KvI2Unpack8Key(std::uint16_t packed,
+                                               std::uint16_t header,
+                                               float* out8) {
+  const float mean = KvI2HeaderMean(header);
+  const float sigma = KvI2HeaderSigma(header);
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    out8[i] = mean + sigma * KvI2Level((packed >> (2 * i)) & 3u);
+}
+
+/// Fast-mode indexer int8 row codec. Raw rows dequantize directly to F32;
+/// pooled block rows round the reconstructed key to F16 (the exact scorer's
+/// canonical key value) so scalar, repair and WMMA paths agree bit for bit.
+template<bool kInt8>
+__device__ __forceinline__ float IndexRawLoad(const float* raw,
+                                              std::uint32_t row,
+                                              std::uint32_t col,
+                                              std::uint32_t dim) {
+  if constexpr (kInt8) {
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(raw) +
+                        static_cast<std::size_t>(row) * (dim + 4u);
+    const float scale = *reinterpret_cast<const float*>(bytes + dim);
+    return static_cast<float>(static_cast<std::int8_t>(bytes[col])) * scale;
+  } else {
+    return raw[static_cast<std::size_t>(row) * dim + col];
+  }
+}
+__device__ __forceinline__ std::int8_t IndexRawInt8Quant(float v,
+                                                         float scale) {
+  const int q = __float2int_rn(v / scale);
+  return static_cast<std::int8_t>(q < -127 ? -127 : q > 127 ? 127 : q);
+}
+__device__ __forceinline__ float IndexBlockInt8Key(std::int8_t q,
+                                                   float scale) {
+  return __half2float(__float2half_rn(static_cast<float>(q) * scale));
+}
+__device__ __forceinline__ std::uint32_t IndexBlockInt8Pair(std::int8_t q0,
+                                                            std::int8_t q1,
+                                                            float scale) {
+  return __builtin_bit_cast(
+      std::uint32_t,
+      __floats2half2_rn(static_cast<float>(q0) * scale,
+                        static_cast<float>(q1) * scale));
+}
+__device__ __forceinline__ std::int8_t IndexBlockInt8Quant(float v,
+                                                           float scale) {
+  const int q = __float2int_rn(v / scale);
+  return static_cast<std::int8_t>(q < -127 ? -127 : q > 127 ? 127 : q);
+}
+
+/// Position-tagged F16 side cache lookup: returns the slot when `side` holds
+/// the exact token at `pos` and false when the packed row must be used.
+__device__ __forceinline__ bool KvSideLookup(const KvSideCache& side,
+                                             std::uint32_t pos,
+                                             std::uint32_t* slot) {
+  if (side.k == nullptr || side.v == nullptr || side.tags == nullptr ||
+      side.recent == 0)
+    return false;
+  const std::uint32_t at =
+      pos < side.sink
+          ? pos
+          : side.sink + ((pos - side.sink) & (side.recent - 1u));
+  if (slot != nullptr)
+    *slot = at;
+  return side.tags[at] == pos;
+}
+__device__ __forceinline__ bool KvSideWriteSlot(const KvSideCache& side,
+                                                std::uint32_t pos,
+                                                std::uint32_t* slot) {
+  if (side.k == nullptr || side.v == nullptr || side.tags == nullptr ||
+      side.recent == 0)
+    return false;
+  *slot = pos < side.sink
+              ? pos
+              : side.sink + ((pos - side.sink) & (side.recent - 1u));
+  return true;
+}
+
+/// Normalized 128-point Walsh-Hadamard transform for one warp: lane l holds
+/// the four floats at columns l, l+32, l+64, l+96. The transform is symmetric
+/// (H^2 = I), so the same call rotates keys/queries or undoes the rotation.
+/// Int2 attention stores K and Q in this rotated basis; an orthogonal
+/// transform leaves every Q.K dot product unchanged while spreading channel
+/// outliers before quantization.
+__device__ __forceinline__ void Hadamard128Reg(float (&v)[4],
+                                               std::uint32_t lane) {
+  float a = v[0] + v[1];
+  float b = v[0] - v[1];
+  v[0] = a;
+  v[1] = b;
+  a = v[2] + v[3];
+  b = v[2] - v[3];
+  v[2] = a;
+  v[3] = b;
+  a = v[0] + v[2];
+  b = v[0] - v[2];
+  v[0] = a;
+  v[2] = b;
+  a = v[1] + v[3];
+  b = v[1] - v[3];
+  v[1] = a;
+  v[3] = b;
+#pragma unroll
+  for (std::uint32_t mask = 1; mask < 32; mask <<= 1) {
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      const float other = __shfl_xor(v[c], mask);
+      v[c] = (lane & mask) ? (other - v[c]) : (v[c] + other);
+    }
+  }
+  constexpr float kScale = 0.08838834764831845F;  // 1 / sqrt(128)
+#pragma unroll
+  for (int c = 0; c < 4; ++c)
+    v[c] *= kScale;
+}
+
+/// Hadamard128Reg on one 128-float shared-memory block; all 32 lanes of a
+/// warp call it together.
+__device__ __forceinline__ void Hadamard128Shared(float* block,
+                                                  std::uint32_t lane) {
+  float v[4];
+#pragma unroll
+  for (int c = 0; c < 4; ++c)
+    v[c] = block[c * 32 + lane];
+  Hadamard128Reg(v, lane);
+#pragma unroll
+  for (int c = 0; c < 4; ++c)
+    block[c * 32 + lane] = v[c];
+}
+
+/// Rotates every live head's d-wide shared row in 128-element blocks. With
+/// 256 threads, warps take the head/block slots round-robin.
+template <std::uint32_t kHeads>
+__device__ __forceinline__ void RotateSharedHeads(float (&norm)[kHeads][256],
+                                                  std::uint32_t live,
+                                                  std::uint32_t d,
+                                                  std::uint32_t lane,
+                                                  std::uint32_t wave) {
+  if (d % 128u != 0)
+    return;
+  const std::uint32_t blocks = d / 128u;
+  const std::uint32_t warps = 256u / 32u;
+  for (std::uint32_t slot = wave; slot < kHeads * blocks; slot += warps) {
+    const std::uint32_t j = slot / blocks;
+    const std::uint32_t b = slot % blocks;
+    if (j < live)
+      Hadamard128Shared(&norm[j][b * 128u], lane);
+  }
+}
+
 /// Converts eight int8 values from one packed 8-byte load to eight F16
 /// values (one uint4) after applying the head's scale.
 __device__ __forceinline__ uint4 KvI8ToHalf8(uint2 packed, __half scale) {

@@ -7,6 +7,7 @@
 #include <span>
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_engine/kv_format.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
@@ -32,6 +33,8 @@ enum class ContinuationPart {
   kDraftValue,
   kDraftPooledKeys,
   kDraftRawKeys,
+  /// Fast-mode predictor ring: fixed draft K and V rings in one private blob.
+  kDraftRing,
   kDraftResidual,
   kKeptHidden,
   /// The DFlash2 drafter's context window (Dflash2::WindowHeader and rows).
@@ -64,7 +67,9 @@ public:
                      std::uint32_t kept_rows,
                      std::size_t draft_window_bytes = 0,
                      std::uint32_t trunk_shards = 1,
-                     bool kv_int8 = false);
+                     KvFormat kv = KvFormat::kF16,
+                     std::uint32_t draft_ring_rows = 0,
+                     bool index_raw_int8 = false, bool block_int8 = false);
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;
   }

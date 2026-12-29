@@ -85,6 +85,7 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   rocm/executor_layers.cpp
   rocm/executor_pair.cpp
   rocm/executor_passes.cpp
+  rocm/executor_mtp.cpp
   rocm/executor_two_bank.cpp
   rocm/executor_dflash.cpp
   rocm/executor_linear_attention.cpp

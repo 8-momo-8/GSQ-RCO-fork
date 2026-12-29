@@ -1573,6 +1573,11 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       auto& at = s->attention_[il];
       at.k_cache = state.data<__half>(ids.k);
       at.v_cache = state.data<__half>(ids.v);
+      if (ids.k_side != 0) {
+        at.k_side = state.data<__half>(ids.k_side);
+        at.v_side = state.data<__half>(ids.v_side);
+        at.side_tags = state.data<std::uint32_t>(ids.side_tags);
+      }
       at.index_k = state.data<float>(ids.index_k);
       at.block_k = state.data<__half>(ids.block_k);
       if (ids.stride_mask != 0)
@@ -1590,22 +1595,39 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
                         kPackedLoraFloats};
   if (layout.mtp) {
     const auto& ids = *layout.mtp;
+    const bool mtp_ring = options_.fast_mode && options_.mtp_window != 0;
+    s->mtp_.window = mtp_ring ? options_.mtp_window : 0;
+    s->mtp_.ring_rows = mtp_ring ? MtpRingRows(s->max_context_) : 0;
+    s->mtp_.ring_mask = mtp_ring ? s->mtp_.ring_rows - 1 : 0;
     s->mtp_.target_hidden = state.data<float>(layout.mtp_target_hidden);
     s->mtp_.k_cache = state.data<__half>(ids.k);
     s->mtp_.v_cache = state.data<__half>(ids.v);
-    s->mtp_.index_k = state.data<float>(ids.index_k);
-    s->mtp_.block_k = state.data<__half>(ids.block_k);
+    if (ids.k_side != 0) {
+      s->mtp_.k_side = state.data<__half>(ids.k_side);
+      s->mtp_.v_side = state.data<__half>(ids.v_side);
+      s->mtp_.side_tags = state.data<std::uint32_t>(ids.side_tags);
+    }
+    if (ids.index_k != 0)
+      s->mtp_.index_k = state.data<float>(ids.index_k);
+    if (ids.block_k != 0)
+      s->mtp_.block_k = state.data<__half>(ids.block_k);
     if (ids.stride_mask != 0)
       s->mtp_.stride_mask = state.data<std::uint32_t>(ids.stride_mask);
     s->mtp_.h = state.data<float>(layout.mtp_h);
-    s->mtp_kv_regions_.push_back(state.region(ids.k));
-    s->mtp_kv_regions_.push_back(state.region(ids.v));
-    s->mtp_pooled_regions_.push_back(state.region(ids.block_k));
+    if (!mtp_ring) {
+      s->mtp_kv_regions_.push_back(state.region(ids.k));
+      s->mtp_kv_regions_.push_back(state.region(ids.v));
+      s->mtp_pooled_regions_.push_back(state.region(ids.block_k));
+    }
     if (layout.mtp_draft_rows) {
       s->mtp_.draft_rows = state.data<std::uint8_t>(*layout.mtp_draft_rows);
       s->mtp_.draft_ids = state.data<std::int32_t>(layout.mtp_draft_ids);
     }
   }
+  // Side-cache tags start as a sentinel no position can match; a slot only
+  // becomes readable when a writer stores its row together with its tag.
+  if (!InvalidateKvSide(*s, error_msg))
+    return nullptr;
   // The zero fills above run on the null stream; nothing may read the new
   // buffers until they have landed.
   if (!Check(hipDeviceSynchronize(), "session init", error_msg)) {
@@ -2039,8 +2061,10 @@ bool Executor::EnsureKv(Session& session, std::uint32_t trunk_end,
       return region->Ensure(region->shape().rows, error);
     });
   };
+  const bool mtp_ring = session.mtp_.ring_mask != 0;
   return ensure(session.kv_regions_, trunk_end) &&
-         ensure(session.mtp_kv_regions_, mtp_end) &&
+         (mtp_ring ? whole(session.mtp_kv_regions_)
+                   : ensure(session.mtp_kv_regions_, mtp_end)) &&
          whole(session.pooled_regions_) && whole(session.mtp_pooled_regions_);
 }
 
@@ -2050,6 +2074,24 @@ void Executor::MapKvAhead(Session& session, std::uint32_t trunk_end,
     region->MapAhead(trunk_end + kKvAheadRows);
   for (const auto& region : session.mtp_kv_regions_)
     region->MapAhead(mtp_end + kKvAheadRows);
+}
+
+bool Executor::InvalidateKvSide(Session& session,
+                                std::string* error_msg) const {
+  if (options_.kv != KvFormat::kInt2 || options_.kv_side_recent == 0)
+    return true;
+  const std::size_t rows =
+      std::size_t{options_.kv_side_sink} + options_.kv_side_recent;
+  const auto invalidate = [&](std::uint32_t* tags) {
+    if (tags == nullptr)
+      return true;
+    return Check(hipMemset(tags, 0xFF, rows * sizeof(std::uint32_t)),
+                 "int2 side-cache tags", error_msg);
+  };
+  for (auto& attention : session.attention_)
+    if (!invalidate(attention.side_tags))
+      return false;
+  return invalidate(session.mtp_.side_tags);
 }
 
 bool Executor::UnshareKv(Session& session, bool draft, std::uint32_t first,
@@ -2077,25 +2119,45 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
   SessionStateLayout layout(kKvTileRows);
   auto& state = layout.state;
   const std::size_t kv_row = KvCacheRowBytes(heads.attn_kv, heads.attn_dim,
-                                             options_.kv_int8);
+                                             options_.kv);
   const std::size_t index_bytes =
       std::size_t{IndexerCapacity(c, options_.max_batch, max_context)} *
-      c.indexer_head_dim * sizeof(float);
+      IndexRawRowBytes(c.indexer_head_dim, options_.index_raw_int8);
   // Every pass pools the blocks it completes, so only an incomplete block
   // precedes the current batch in the raw ring (index_k); completed block
   // keys stay in block_k, one row per compressed block. The ring keeps room
   // for an older snapshot's pre-budget backlog (Executor::PoolBacklog).
   const gufo::mem::RegionShape pooled{
-      .row_bytes = c.indexer_head_dim * sizeof(__half),
+      .row_bytes = IndexBlockRowBytes(c.indexer_head_dim, options_.block_int8),
       .rows = std::size_t{max_context} / c.compress_ratio + 1};
   const bool stride =
       options_.fast_mode && options_.kv_stride > 1 && c.compress_ratio > 0;
   const std::size_t stride_bytes =
       std::size_t{c.SparseMaskWords(context_capacity_)} * sizeof(std::uint32_t);
-  const auto attention = [&](std::size_t row_bytes) {
+  const bool side = options_.kv == KvFormat::kInt2 &&
+                    options_.kv_side_recent != 0;
+  const auto attention = [&](std::size_t row_bytes, std::uint32_t kv_heads,
+                             std::uint32_t d, bool mtp_ring = false) {
     SessionStateLayout::Layer ids;
+    if (mtp_ring) {
+      // The predictor's ring is a small fixed allocation: its window is
+      // bounded and never grows with context.
+      const std::size_t ring_rows = MtpRingRows(max_context);
+      ids.k = state.Fixed(ring_rows * row_bytes);
+      ids.v = state.Fixed(ring_rows * row_bytes);
+      return ids;
+    }
     ids.k = state.Context({.row_bytes = row_bytes, .rows = max_context});
     ids.v = state.Context({.row_bytes = row_bytes, .rows = max_context});
+    if (side) {
+      const std::size_t side_rows = std::size_t{options_.kv_side_sink} +
+                                    options_.kv_side_recent;
+      const std::size_t side_bytes =
+          side_rows * kv_heads * d * sizeof(__half);
+      ids.k_side = state.Fixed(side_bytes);
+      ids.v_side = state.Fixed(side_bytes);
+      ids.side_tags = state.Fixed(side_rows * sizeof(std::uint32_t));
+    }
     ids.index_k = state.Fixed(index_bytes);
     ids.block_k = state.Whole(pooled);
     if (stride)
@@ -2111,7 +2173,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
       ids.state = state.Fixed(std::size_t{heads.ssm_v} * heads.ssm_dim *
                               heads.ssm_dim * sizeof(float));
     } else {
-      ids = attention(kv_row);
+      ids = attention(kv_row, heads.attn_kv, heads.attn_dim);
     }
   }
   if (c.ple_layer >= 0)
@@ -2139,9 +2201,12 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
         std::size_t{std::max(options_.max_speculative, max_copy_rows())} *
         c.HcDim() * sizeof(float));
     const MixerHeads& draft_heads = model_->draft_heads();
+    const bool mtp_ring = options_.fast_mode && options_.mtp_window != 0;
     layout.mtp = attention(KvCacheRowBytes(draft_heads.attn_kv,
                                            draft_heads.attn_dim,
-                                           options_.kv_int8));
+                                           options_.kv),
+                           draft_heads.attn_kv, draft_heads.attn_dim,
+                           mtp_ring);
     layout.mtp_h = state.Fixed(std::size_t{c.HcDim()} * sizeof(float));
     if (!model_->draft_output().empty()) {
       layout.mtp_draft_rows = state.Fixed(
@@ -2317,7 +2382,12 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
   // forward, which this precedes.
   for (auto& a : s.attention_) {
     if (a.k_cache != nullptr && s.position_ != 0) {
-      if (options_.kv_int8)
+      if (options_.kv == KvFormat::kInt2)
+        RerotateKeysInt2(a.k_cache, a.k_cache, 0, s.position_,
+                         model_->trunk_heads().attn_kv, c.head_dim,
+                         c.rotary_dim, 1, c.rope_theta, a.rope, from, to,
+                         stream_);
+      else if (options_.kv == KvFormat::kInt8)
         RerotateKeysInt8(a.k_cache, a.k_cache, 0, s.position_,
                          model_->trunk_heads().attn_kv, c.head_dim,
                          c.rotary_dim, 1, c.rope_theta, a.rope, from, to,
@@ -2327,26 +2397,53 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
                      model_->trunk_heads().attn_kv, c.head_dim, c.rotary_dim,
                      1, c.rope_theta, a.rope, from, to, stream_);
     }
-    if (a.block_k != nullptr && s.blocks_ != 0 && c.compress_ratio != 0)
-      RerotateKeys(a.block_k, a.block_k, 0, s.blocks_, 1, c.indexer_head_dim,
-                   c.rotary_dim, c.compress_ratio, c.rope_theta, a.rope, from,
-                   to, stream_);
+    if (a.block_k != nullptr && s.blocks_ != 0 && c.compress_ratio != 0) {
+      if (options_.block_int8)
+        RerotateIndexBlocksInt8(a.block_k, a.block_k, 0, s.blocks_,
+                                c.indexer_head_dim, c.rotary_dim,
+                                c.compress_ratio, c.rope_theta, a.rope, from,
+                                to, stream_);
+      else
+        RerotateKeys(a.block_k, a.block_k, 0, s.blocks_, 1, c.indexer_head_dim,
+                     c.rotary_dim, c.compress_ratio, c.rope_theta, a.rope, from,
+                     to, stream_);
+    }
   }
   const auto* mtp_rope = s.vision_input_.rope();
   if (s.mtp_.k_cache != nullptr && s.mtp_.position != 0) {
-    if (options_.kv_int8)
-      RerotateKeysInt8(s.mtp_.k_cache, s.mtp_.k_cache, 0, s.mtp_.position,
+    const std::uint32_t mtp_rows =
+        s.mtp_.ring_mask != 0
+            ? std::min(s.mtp_.position, s.mtp_.ring_rows)
+            : s.mtp_.position;
+    const std::uint32_t mtp_first =
+        s.mtp_.ring_mask != 0 ? s.mtp_.position - mtp_rows : 0u;
+    if (options_.kv == KvFormat::kInt2)
+      RerotateKeysInt2(s.mtp_.k_cache, s.mtp_.k_cache, mtp_first, mtp_rows,
                        model_->draft_heads().attn_kv, c.head_dim, c.rotary_dim,
-                       1, c.rope_theta, mtp_rope, from, to, stream_);
+                       1, c.rope_theta, mtp_rope, from, to, stream_,
+                       s.mtp_.ring_mask);
+    else if (options_.kv == KvFormat::kInt8)
+      RerotateKeysInt8(s.mtp_.k_cache, s.mtp_.k_cache, mtp_first, mtp_rows,
+                       model_->draft_heads().attn_kv, c.head_dim, c.rotary_dim,
+                       1, c.rope_theta, mtp_rope, from, to, stream_,
+                       s.mtp_.ring_mask);
     else
-      RerotateKeys(s.mtp_.k_cache, s.mtp_.k_cache, 0, s.mtp_.position,
+      RerotateKeys(s.mtp_.k_cache, s.mtp_.k_cache, mtp_first, mtp_rows,
                    model_->draft_heads().attn_kv, c.head_dim, c.rotary_dim, 1,
+                   c.rope_theta, mtp_rope, from, to, stream_,
+                   s.mtp_.ring_mask);
+  }
+  if (s.mtp_.block_k != nullptr && s.mtp_.blocks != 0 && c.compress_ratio != 0) {
+    if (options_.block_int8)
+      RerotateIndexBlocksInt8(s.mtp_.block_k, s.mtp_.block_k, 0, s.mtp_.blocks,
+                              c.indexer_head_dim, c.rotary_dim,
+                              c.compress_ratio, c.rope_theta, mtp_rope, from,
+                              to, stream_);
+    else
+      RerotateKeys(s.mtp_.block_k, s.mtp_.block_k, 0, s.mtp_.blocks, 1,
+                   c.indexer_head_dim, c.rotary_dim, c.compress_ratio,
                    c.rope_theta, mtp_rope, from, to, stream_);
   }
-  if (s.mtp_.block_k != nullptr && s.mtp_.blocks != 0 && c.compress_ratio != 0)
-    RerotateKeys(s.mtp_.block_k, s.mtp_.block_k, 0, s.mtp_.blocks, 1,
-                 c.indexer_head_dim, c.rotary_dim, c.compress_ratio,
-                 c.rope_theta, mtp_rope, from, to, stream_);
   if (hipStreamSynchronize(stream_) != hipSuccess ||
       hipGetLastError() != hipSuccess) {
     AssignError(error_msg, "dynamic YaRN re-rotation failed");
@@ -2377,20 +2474,40 @@ void Executor::CopyNativeKeys(const Session& s, const __half* rows,
                c.rope_theta, rope, s.yarn_rope_, YarnRope{}, stream);
 }
 
-void Executor::CopyNativeKeysInt8(
+void Executor::CopyNativeKeysLowBit(
     const Session& s, const __half* rows, std::uint32_t first,
     std::uint32_t count, bool draft, const qwen::vision::DeviceRope* rope,
     __half* destination, hipStream_t stream) const {
   const Config& c = config();
   const auto heads = draft ? model_->draft_heads().attn_kv
                            : model_->trunk_heads().attn_kv;
-  const std::uint32_t row_bytes = KvInt8RowBytes(heads, c.head_dim);
+  const std::uint32_t row_bytes =
+      KvCacheRowBytes(heads, c.head_dim, options_.kv);
   const auto* source = reinterpret_cast<const __half*>(
       reinterpret_cast<const std::uint8_t*>(rows) +
       std::size_t{first} * row_bytes);
-  RerotateKeysInt8(source, destination, first, count, heads, c.head_dim,
-                   c.rotary_dim, 1, c.rope_theta, rope, s.yarn_rope_,
-                   YarnRope{}, stream);
+  if (options_.kv == KvFormat::kInt2)
+    RerotateKeysInt2(source, destination, first, count, heads, c.head_dim,
+                     c.rotary_dim, 1, c.rope_theta, rope, s.yarn_rope_,
+                     YarnRope{}, stream);
+  else
+    RerotateKeysInt8(source, destination, first, count, heads, c.head_dim,
+                     c.rotary_dim, 1, c.rope_theta, rope, s.yarn_rope_,
+                     YarnRope{}, stream);
+}
+
+void Executor::CopyNativeIndexKeysInt8(
+    const Session& s, const __half* rows, std::uint32_t first,
+    std::uint32_t count, const qwen::vision::DeviceRope* rope,
+    void* destination, hipStream_t stream) const {
+  const Config& c = config();
+  const auto* source = reinterpret_cast<const __half*>(
+      reinterpret_cast<const std::uint8_t*>(rows) +
+      std::size_t{first} * IndexBlockRowBytes(c.indexer_head_dim, true));
+  RerotateIndexBlocksInt8(source, static_cast<__half*>(destination), first,
+                          count, c.indexer_head_dim, c.rotary_dim,
+                          c.compress_ratio, c.rope_theta, rope, s.yarn_rope_,
+                          YarnRope{}, stream);
 }
 
 void Executor::AdoptYarnFactor(Session& s, float factor) {

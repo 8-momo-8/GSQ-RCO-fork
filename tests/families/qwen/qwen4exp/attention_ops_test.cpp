@@ -1,6 +1,5 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
-
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -390,12 +389,13 @@ void CheckPreparationStreams(std::uint32_t n, std::uint32_t start,
             gate8.get(), reinterpret_cast<__half*>(k8_ref.get()),
             reinterpret_cast<__half*>(v8_ref.get()), n, kHeads, kKvHeads, kDim,
             rotary, pos.get(), 1e7F, 1e-6F, nullptr, nullptr, true, yarn,
-            {}, true) ||
+            {}, q::KvFormat::kInt8) ||
         !q::PrepareAttentionStreams(
             d_table.get(), slices, 4096, stride, q_gamma.get(), k_gamma.get(),
             q_out.get(), gate_out.get(), reinterpret_cast<__half*>(k8.get()),
             reinterpret_cast<__half*>(v8.get()), n, kHeads, kKvHeads, kDim,
-            rotary, pos.get(), 1e7F, 1e-6F, nullptr, nullptr, yarn, true))
+            rotary, pos.get(), 1e7F, 1e-6F, nullptr, nullptr, yarn,
+            q::KvFormat::kInt8))
       throw std::runtime_error("stream int8 preparation rejected");
     CheckHip(hipDeviceSynchronize(), "stream int8 preparation");
     same(q_ref.get(), q8.get(), count, "int8 queries");
@@ -686,7 +686,8 @@ void CheckInt8KvCase(std::uint32_t heads, std::uint32_t n,
                              k_gamma.get(), d_q.get(), d_gate.get(), k_dst,
                              v_dst, n, heads, kKvHeads, kDim, 64, pos.get(),
                              1e7F, 1e-6F, nullptr, nullptr, false, {}, {},
-                             int8))
+                             int8 ? q::KvFormat::kInt8
+                                  : q::KvFormat::kF16))
       throw std::runtime_error("int8 PrepareAttention rejected geometry");
   };
   prepare(false);
@@ -753,7 +754,7 @@ void CheckInt8KvCase(std::uint32_t heads, std::uint32_t n,
                  reinterpret_cast<const __half*>(vb.get()), nullptr, 0,
                  out.get(), nullptr, 1, n, pos.get(), heads, kKvHeads, kDim,
                  kRatio, nullptr, nullptr, nullptr, 0, 0, false, nullptr,
-                 nullptr, true);
+                 nullptr, q::KvFormat::kInt8);
     CheckHip(hipDeviceSynchronize(), "int8 scalar attention");
     const auto a = Download(&ref, q_count), b = Download(&out, q_count);
     double worst = 0.0;
@@ -783,12 +784,13 @@ void CheckInt8KvCase(std::uint32_t heads, std::uint32_t n,
     if (!q::WmmaCausalAttention(d_q.get(), d_gate.get(), kh.get(), vh.get(), m,
                                 mask_words, ref.get(), n, start, heads,
                                 kKvHeads, kDim, kRatio, nullptr, false,
-                                false) ||
+                                q::KvFormat::kF16) ||
         !q::WmmaCausalAttention(d_q.get(), d_gate.get(),
                                 reinterpret_cast<const __half*>(kb.get()),
                                 reinterpret_cast<const __half*>(vb.get()), m,
                                 mask_words, out.get(), n, start, heads,
-                                kKvHeads, kDim, kRatio, nullptr, false, true))
+                                kKvHeads, kDim, kRatio, nullptr, false,
+                                q::KvFormat::kInt8))
       throw std::runtime_error(std::string("int8 WMMA ") + name + " rejected");
     CheckHip(hipDeviceSynchronize(), "int8 WMMA attention");
     const auto a = Download(&ref, q_count), b = Download(&out, q_count);
@@ -807,12 +809,12 @@ void CheckInt8KvCase(std::uint32_t heads, std::uint32_t n,
     if (!q::WmmaCausalAttentionDense8(d_q.get(), d_gate.get(), kh.get(), vh.get(),
                                       nullptr, mask_words, ref.get(), n, start,
                                       16, kKvHeads, kDim, kRatio, nullptr,
-                                      false, false) ||
+                                     false, q::KvFormat::kF16) ||
         !q::WmmaCausalAttentionDense8(
             d_q.get(), d_gate.get(), reinterpret_cast<const __half*>(kb.get()),
             reinterpret_cast<const __half*>(vb.get()), nullptr, mask_words,
             out.get(), n, start, 16, kKvHeads, kDim, kRatio, nullptr, false,
-            true))
+            q::KvFormat::kInt8))
       throw std::runtime_error("int8 packed8 dense rejected");
     CheckHip(hipDeviceSynchronize(), "int8 packed8 dense");
     const auto a = Download(&ref, q_count), b = Download(&out, q_count);
@@ -900,6 +902,395 @@ void CheckInt8Kv() {
   CheckInt8KvCase(16, 6, 20);
   CheckInt8KvCase(16, 40, 20);
   CheckInt8KvCase(24, 6, 20);
+}
+
+// Packed Lloyd-Max 2-bit KV cache: row stride, writers, readers, rotation,
+// side cache and re-rotation.
+float DecodeE4M3(std::uint8_t encoded) {
+  const std::uint32_t e = (encoded >> 3) & 15U;
+  const std::uint32_t m = encoded & 7U;
+  if (e == 0)
+    return static_cast<float>(m) * (1.0F / 512.0F);
+  const std::uint32_t bits = ((e + 120U) << 23) | (m << 20);
+  float out;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
+float Int2Level(std::uint32_t code) {
+  constexpr float kInner = 0.45278003F * 1.13217F;
+  constexpr float kOuter = 1.5104176F * 1.13217F;
+  const float mag = ((code ^ (code >> 1)) & 1U) ? kInner : kOuter;
+  return code < 2U ? -mag : mag;
+}
+
+void Wht128(float* block) {
+  float v[128];
+  for (int i = 0; i < 128; ++i)
+    v[i] = block[i];
+  for (int h = 1; h < 128; h <<= 1) {
+    for (int i = 0; i < 128; i += 2 * h) {
+      for (int j = 0; j < h; ++j) {
+        const float a = v[i + j], b = v[i + j + h];
+        v[i + j] = a + b;
+        v[i + j + h] = a - b;
+      }
+    }
+  }
+  const float scale = 1.0F / std::sqrt(128.0F);
+  for (int i = 0; i < 128; ++i)
+    block[i] = v[i] * scale;
+}
+
+std::vector<float> RotateHeads(const std::vector<float>& in,
+                               std::uint32_t rows, std::uint32_t heads,
+                               std::uint32_t d) {
+  std::vector<float> out = in;
+  for (std::uint32_t r = 0; r < rows; ++r)
+    for (std::uint32_t h = 0; h < heads; ++h)
+      for (std::uint32_t b = 0; b < d; b += 128)
+        Wht128(out.data() + (std::size_t{r} * heads + h) * d + b);
+  return out;
+}
+
+std::vector<float> DequantInt2Rows(const std::vector<std::uint8_t>& raw,
+                                   std::uint32_t rows, std::uint32_t heads,
+                                   std::uint32_t d) {
+  const std::uint32_t stride = q::KvInt2RowBytes(heads, d);
+  const std::uint32_t kv_width = heads * d;
+  const std::uint32_t blocks = q::KvInt2Blocks(d);
+  const std::uint32_t data_bytes = q::KvInt2DataBytes(heads, d);
+  const std::uint32_t head_bytes = d / 4;
+  if (raw.size() != std::size_t{rows} * stride)
+    throw std::runtime_error("int2 cache payload size mismatch");
+  std::vector<float> out(std::size_t{rows} * kv_width);
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    const auto* row = raw.data() + std::size_t{r} * stride;
+    for (std::uint32_t h = 0; h < heads; ++h) {
+      for (std::uint32_t c = 0; c < d; ++c) {
+        const std::uint32_t block = c / q::KvInt2BlockSize;
+        const std::size_t off = data_bytes + (h * blocks + block) * 2;
+        const std::uint8_t low = row[off];
+        const float mean = (low & 0x80U) ? -DecodeE4M3(low & 0x7FU)
+                                         : DecodeE4M3(low & 0x7FU);
+        const float sigma = DecodeE4M3(row[off + 1]);
+        const std::uint8_t byte = row[h * head_bytes + c / 4];
+        const std::uint32_t code = (byte >> (2 * (c % 4))) & 3U;
+        out[std::size_t{r} * kv_width + h * d + c] =
+            mean + sigma * Int2Level(code);
+      }
+    }
+  }
+  return out;
+}
+
+void CheckInt2KvCase(std::uint32_t heads, std::uint32_t n,
+                     std::uint32_t start) {
+  const std::uint32_t stride = 2 * (heads + kKvHeads) * kDim;
+  const std::uint32_t rows = start + n;
+  const std::size_t q_count = std::size_t{n} * heads * kDim;
+  const std::size_t kv_count = std::size_t{rows} * kKvWidth;
+  const std::uint32_t i2_stride = q::KvInt2RowBytes(kKvHeads, kDim);
+  if (kKvHeads == 2 && kDim == 256 && i2_stride != 136)
+    throw std::runtime_error("int2 row stride changed");
+  HipBuffer<float> packed(std::size_t{n} * stride);
+  HipBuffer<float> q_gamma(kDim), k_gamma(kDim);
+  HipBuffer<float> d_q(q_count), d_gate(q_count);
+  Upload(&packed, MakeValues(std::size_t{n} * stride, 0x18F0, 4.0F));
+  auto qg = MakeValues(kDim, 37, 0.5F);
+  auto kg = MakeValues(kDim, 91, 0.5F);
+  for (auto& x : qg)
+    x += 1.0F;
+  for (auto& x : kg)
+    x += 1.0F;
+  Upload(&q_gamma, qg);
+  Upload(&k_gamma, kg);
+  HipBuffer<std::uint32_t> pos(1);
+  Upload(&pos, std::vector<std::uint32_t>{start});
+  HipBuffer<__half> kh(kv_count), vh(kv_count);
+  HipBuffer<std::uint8_t> kb(std::size_t{rows} * i2_stride),
+      vb(std::size_t{rows} * i2_stride);
+  constexpr std::uint32_t kSideRecent = 64;
+  HipBuffer<__half> side_k(std::size_t{kSideRecent} * kKvWidth),
+      side_v(std::size_t{kSideRecent} * kKvWidth);
+  HipBuffer<std::uint32_t> side_tags(kSideRecent);
+  CheckHip(hipMemset(side_tags.get(), 0xFF, side_tags.bytes()),
+           "int2 side tag init");
+  const q::KvSideCache side{side_k.get(), side_v.get(), side_tags.get(), 0,
+                            kSideRecent};
+  const auto prepare = [&](q::KvFormat fmt) {
+    const bool int2 = fmt == q::KvFormat::kInt2;
+    __half* k_dst = int2 ? reinterpret_cast<__half*>(kb.get()) : kh.get();
+    __half* v_dst = int2 ? reinterpret_cast<__half*>(vb.get()) : vh.get();
+    if (!q::PrepareAttention(packed.get(), stride, q_gamma.get(),
+                             k_gamma.get(), d_q.get(), d_gate.get(), k_dst,
+                             v_dst, n, heads, kKvHeads, kDim, 64, pos.get(),
+                             1e7F, 1e-6F, nullptr, nullptr, false, {}, {},
+                             fmt, int2 ? side : q::KvSideCache{}))
+      throw std::runtime_error("int2 PrepareAttention rejected geometry");
+  };
+  prepare(q::KvFormat::kF16);
+  CheckHip(hipDeviceSynchronize(), "prepare f16");
+  std::vector<float> q_ref(q_count), gate_ref(q_count);
+  CheckHip(hipMemcpy(q_ref.data(), d_q.get(), q_count * sizeof(float),
+                     hipMemcpyDeviceToHost),
+           "read prepared q");
+  CheckHip(hipMemcpy(gate_ref.data(), d_gate.get(), gate_ref.size() * 4,
+                     hipMemcpyDeviceToHost),
+           "read prepared gate");
+  prepare(q::KvFormat::kInt2);
+  CheckHip(hipDeviceSynchronize(), "prepare int2");
+  {
+    std::vector<float> q_after(q_count), gate_after(q_count);
+    CheckHip(hipMemcpy(q_after.data(), d_q.get(), q_count * 4,
+                       hipMemcpyDeviceToHost),
+             "read int2 q");
+    CheckHip(hipMemcpy(gate_after.data(), d_gate.get(), gate_after.size() * 4,
+                       hipMemcpyDeviceToHost),
+             "read int2 gate");
+    if (std::memcmp(gate_ref.data(), gate_after.data(),
+                    gate_after.size() * 4) != 0)
+      throw std::runtime_error("int2 cache changed gate");
+    const auto q_rot = RotateHeads(q_ref, n, heads, kDim);
+    double worst = 0.0, magnitude = 0.0;
+    for (std::size_t i = 0; i < q_count; ++i) {
+      worst = std::max(worst, std::abs(double(q_after[i]) -
+                                       double(q_rot[i])));
+      magnitude = std::max(magnitude, std::abs(double(q_rot[i])));
+    }
+    if (worst > 1e-4 * magnitude + 1e-5)
+      throw std::runtime_error("int2 rotated q diverged from F16 q");
+  }
+  const auto deq = [&](HipBuffer<std::uint8_t>& buffer) {
+    std::vector<std::uint8_t> raw(buffer.bytes());
+    CheckHip(hipMemcpy(raw.data(), buffer.get(), raw.size(),
+                       hipMemcpyDeviceToHost),
+             "download int2 cache");
+    return DequantInt2Rows(raw, rows, kKvHeads, kDim);
+  };
+  const auto dk = deq(kb), dv = deq(vb);
+  std::vector<__half> kfh(kv_count), vfh(kv_count);
+  CheckHip(hipMemcpy(kfh.data(), kh.get(), kv_count * sizeof(__half),
+                     hipMemcpyDeviceToHost),
+           "download fp16 k");
+  CheckHip(hipMemcpy(vfh.data(), vh.get(), kv_count * sizeof(__half),
+                     hipMemcpyDeviceToHost),
+           "download fp16 v");
+  std::vector<float> khf(kv_count), vhf(kv_count);
+  for (std::size_t i = 0; i < kv_count; ++i) {
+    khf[i] = __half2float(kfh[i]);
+    vhf[i] = __half2float(vfh[i]);
+  }
+  const auto kh_rot = RotateHeads(khf, rows, kKvHeads, kDim);
+  const auto vh_rot = RotateHeads(vhf, rows, kKvHeads, kDim);
+  std::vector<__half> side_k_host(side_k.bytes() / sizeof(__half)),
+      side_v_host(side_v.bytes() / sizeof(__half));
+  CheckHip(hipMemcpy(side_k_host.data(), side_k.get(), side_k.bytes(),
+                     hipMemcpyDeviceToHost),
+           "download int2 side k");
+  CheckHip(hipMemcpy(side_v_host.data(), side_v.get(), side_v.bytes(),
+                     hipMemcpyDeviceToHost),
+           "download int2 side v");
+  std::vector<std::uint32_t> side_tags_host(kSideRecent);
+  CheckHip(hipMemcpy(side_tags_host.data(), side_tags.get(),
+                     side_tags.bytes(), hipMemcpyDeviceToHost),
+           "download int2 side tags");
+  double worst_k = 0.0, worst_v = 0.0, max_k = 0.0, max_v = 0.0;
+  double side_err = 0.0;
+  for (std::uint32_t t = 0; t < n; ++t) {
+    const std::uint32_t p0 = start + t;
+    const std::uint32_t slot = p0 & (kSideRecent - 1);
+    if (side_tags_host[slot] != p0)
+      throw std::runtime_error("int2 side tag mismatch");
+    for (std::uint32_t c = 0; c < kKvWidth; ++c) {
+      const std::size_t idx = std::size_t{p0} * kKvWidth + c;
+      const std::size_t sidx = std::size_t{slot} * kKvWidth + c;
+      const float sk = __half2float(side_k_host[sidx]);
+      const float sv = __half2float(side_v_host[sidx]);
+      max_k = std::max(max_k, std::abs(double(sk)));
+      max_v = std::max(max_v, std::abs(double(sv)));
+      side_err = std::max({side_err, std::abs(double(sk) - kh_rot[idx]),
+                           std::abs(double(sv) - vh_rot[idx])});
+      worst_k = std::max(worst_k, std::abs(double(dk[idx]) - sk));
+      worst_v = std::max(worst_v, std::abs(double(dv[idx]) - sv));
+    }
+  }
+  if (side_err > 0.004 * std::max(max_k, max_v) + 2e-3)
+    throw std::runtime_error("int2 side cache diverged from rotated F16");
+  if (worst_k > 0.8 * max_k + 0.02 || worst_v > 0.8 * max_v + 0.02)
+    throw std::runtime_error("int2 cache error exceeds its quantization bound");
+
+  const std::vector<float> q_ref_host = q_ref;
+  HipBuffer<float> q_ref_dev(q_count);
+  Upload(&q_ref_dev, q_ref_host);
+  const auto compare_attention = [&](const char* name, float limit,
+                                     std::vector<float>* scalar_out) {
+    HipBuffer<float> ref(q_count), out(q_count);
+    q::Attention(q_ref_dev.get(), kh.get(), vh.get(), nullptr, 0, ref.get(),
+                 nullptr, 1, n, pos.get(), heads, kKvHeads, kDim, kRatio,
+                 nullptr);
+    q::Attention(d_q.get(), reinterpret_cast<const __half*>(kb.get()),
+                 reinterpret_cast<const __half*>(vb.get()), nullptr, 0,
+                 out.get(), nullptr, 1, n, pos.get(), heads, kKvHeads, kDim,
+                 kRatio, nullptr, nullptr, nullptr, 0, 0, false, nullptr,
+                 nullptr, q::KvFormat::kInt2, side);
+    CheckHip(hipDeviceSynchronize(), "int2 scalar attention");
+    const auto a = Download(&ref, q_count), b = Download(&out, q_count);
+    double worst = 0.0, magnitude = 0.0;
+    for (std::size_t i = 0; i < q_count; ++i) {
+      worst = std::max(worst, std::abs(double(a[i]) - double(b[i])));
+      magnitude = std::max(magnitude, std::abs(double(a[i])));
+    }
+    if (!(worst <= limit * magnitude + 0.05))
+      throw std::runtime_error(std::string("int2 ") + name +
+                               " attention exceeds its error limit");
+    if (scalar_out != nullptr)
+      *scalar_out = std::move(b);
+  };
+  std::vector<float> scalar_i2;
+  compare_attention("scalar", 0.6f, &scalar_i2);
+
+  const std::uint32_t max_blocks = (rows + kRatio - 1) / kRatio;
+  const std::uint32_t mask_words = (max_blocks + 31) / 32;
+  std::vector<std::uint32_t> mask(std::size_t{n} * mask_words, 0);
+  for (std::uint32_t t = 0; t < n; ++t) {
+    const std::uint32_t complete = (start + t + 1) / kRatio;
+    auto* row = mask.data() + std::size_t{t} * mask_words;
+    for (std::uint32_t b = 0; b < complete; ++b)
+      row[b / 32] |= 1U << (b % 32);
+  }
+  HipBuffer<std::uint32_t> d_mask(mask.size());
+  Upload(&d_mask, mask);
+  const auto compare_wmma = [&](const char* name, bool masked) {
+    HipBuffer<float> out(q_count), scalar_ref(q_count);
+    const std::uint32_t* m = masked ? d_mask.get() : nullptr;
+    q::Attention(d_q.get(), reinterpret_cast<const __half*>(kb.get()),
+                 reinterpret_cast<const __half*>(vb.get()), m, mask_words,
+                 scalar_ref.get(), nullptr, 1, n, pos.get(), heads, kKvHeads,
+                 kDim, kRatio, nullptr, nullptr, nullptr, 0, 0, false, nullptr,
+                 nullptr, q::KvFormat::kInt2, side);
+    if (!q::WmmaCausalAttention(
+            d_q.get(), d_gate.get(), reinterpret_cast<const __half*>(kb.get()),
+            reinterpret_cast<const __half*>(vb.get()), m, mask_words, out.get(),
+            n, start, heads, kKvHeads, kDim, kRatio, nullptr, false,
+            q::KvFormat::kInt2, side))
+      throw std::runtime_error(std::string("int2 WMMA ") + name + " rejected");
+    CheckHip(hipDeviceSynchronize(), "int2 WMMA attention");
+    const auto b = Download(&out, q_count);
+    const auto s = Download(&scalar_ref, q_count);
+    double vs_scalar = 0.0, magnitude = 0.0;
+    for (std::size_t i = 0; i < q_count; ++i) {
+      const double gated =
+          double(s[i]) * (1.0 / (1.0 + std::exp(-double(gate_ref[i]))));
+      vs_scalar = std::max(vs_scalar, std::abs(double(b[i]) - gated));
+      magnitude = std::max(magnitude, std::abs(gated));
+    }
+    if (!(vs_scalar <= 0.02 * magnitude + 0.01))
+      throw std::runtime_error(std::string("int2 WMMA ") + name +
+                               " disagrees with scalar int2");
+  };
+  compare_wmma("dense", false);
+  compare_wmma("masked", true);
+  if (heads == 16) {
+    HipBuffer<float> out(q_count);
+    if (!q::WmmaCausalAttentionDense8(
+            d_q.get(), d_gate.get(), reinterpret_cast<const __half*>(kb.get()),
+            reinterpret_cast<const __half*>(vb.get()), nullptr, mask_words,
+            out.get(), n, start, 16, kKvHeads, kDim, kRatio, nullptr, false,
+            q::KvFormat::kInt2, side))
+      throw std::runtime_error("int2 packed8 dense rejected");
+    CheckHip(hipDeviceSynchronize(), "int2 packed8 dense");
+    const auto b = Download(&out, q_count);
+    double worst = 0.0, magnitude = 0.0;
+    for (std::size_t i = 0; i < q_count; ++i) {
+      const double gated = double(scalar_i2[i]) *
+                           (1.0 / (1.0 + std::exp(-double(gate_ref[i]))));
+      worst = std::max(worst, std::abs(double(b[i]) - gated));
+      magnitude = std::max(magnitude, std::abs(gated));
+    }
+    if (!(worst <= 0.02 * magnitude + 0.01))
+      throw std::runtime_error("int2 packed8 dense disagrees with scalar");
+  }
+  // StoreKvInt2 writes the layout without rotation; Lloyd-dequant matches
+  // the source within the codebook bound.
+  {
+    HipBuffer<float> src(kv_count);
+    Upload(&src, MakeValues(kv_count, 0x57A6, 1.0F));
+    HipBuffer<std::uint8_t> stored(std::size_t{rows} * i2_stride);
+    HipBuffer<std::uint32_t> zero(1);
+    Upload(&zero, std::vector<std::uint32_t>{0});
+    q::StoreKvInt2(src.get(), reinterpret_cast<__half*>(stored.get()), rows,
+                   kKvHeads, kDim, zero.get(), nullptr, false);
+    CheckHip(hipDeviceSynchronize(), "store int2");
+    const auto got = deq(stored);
+    const auto want = Download(&src, kv_count);
+    double worst = 0.0, magnitude = 0.0;
+    for (std::size_t i = 0; i < kv_count; ++i) {
+      worst = std::max(worst, std::abs(double(got[i]) - double(want[i])));
+      magnitude = std::max(magnitude, std::abs(double(want[i])));
+    }
+    if (worst > 0.8 * magnitude + 0.02)
+      throw std::runtime_error("StoreKvInt2 exceeds quantization error");
+  }
+  // RerotateKeysInt2 re-rotates in the rotated basis and matches F16 rotation.
+  {
+    const auto from = Yarn(1.5625F), to = Yarn(2.5F);
+    const std::uint32_t stored_rows = 8;
+    const std::size_t stored_count = std::size_t{stored_rows} * kKvWidth;
+    const std::uint32_t stored_bytes = std::size_t{stored_rows} * i2_stride;
+    HipBuffer<float> src(stored_count);
+    Upload(&src, MakeValues(stored_count, 0xDEAD, 1.0F));
+    HipBuffer<__half> f16(stored_count);
+    HipBuffer<std::uint8_t> i2(stored_bytes);
+    HipBuffer<std::uint32_t> zero(1);
+    Upload(&zero, std::vector<std::uint32_t>{0});
+    q::Rope(src.get(), stored_rows, kKvHeads, kDim, 64, zero.get(), 1e7F,
+            nullptr, nullptr, from);
+    HipBuffer<float> roped(stored_count);
+    CheckHip(hipMemcpy(roped.get(), src.get(), src.bytes(),
+                       hipMemcpyDeviceToDevice),
+             "rope for int2 rerotate");
+    q::StoreKv(roped.get(), f16.get(), stored_rows, kKvWidth, zero.get(),
+               nullptr);
+    q::StoreKvInt2(roped.get(), reinterpret_cast<__half*>(i2.get()),
+                   stored_rows, kKvHeads, kDim, zero.get(), nullptr);
+    q::RerotateKeys(f16.get(), f16.get(), 0, stored_rows, kKvHeads, kDim, 64,
+                    1, 1e7F, nullptr, from, to, nullptr);
+    q::RerotateKeysInt2(reinterpret_cast<const __half*>(i2.get()),
+                        reinterpret_cast<__half*>(i2.get()), 0, stored_rows,
+                        kKvHeads, kDim, 64, 1, 1e7F, nullptr, from, to,
+                        nullptr);
+    CheckHip(hipDeviceSynchronize(), "rerotate int2");
+    std::vector<std::uint8_t> raw(stored_bytes);
+    CheckHip(hipMemcpy(raw.data(), i2.get(), raw.size(),
+                       hipMemcpyDeviceToHost),
+             "download rerotated int2");
+    const auto got = DequantInt2Rows(raw, stored_rows, kKvHeads, kDim);
+    std::vector<__half> want(stored_count);
+    CheckHip(hipMemcpy(want.data(), f16.get(), want.size() * sizeof(__half),
+                       hipMemcpyDeviceToHost),
+             "download rerotated fp16");
+    std::vector<float> want_f(stored_count);
+    for (std::size_t i = 0; i < stored_count; ++i)
+      want_f[i] = __half2float(want[i]);
+    const auto want_rot = RotateHeads(want_f, stored_rows, kKvHeads, kDim);
+    double worst = 0.0, magnitude = 0.0;
+    for (std::size_t i = 0; i < stored_count; ++i) {
+      worst = std::max(worst, std::abs(double(got[i]) -
+                                       double(want_rot[i])));
+      magnitude = std::max(magnitude, std::abs(double(want_rot[i])));
+    }
+    if (worst > 0.8 * magnitude + 0.02)
+      throw std::runtime_error("RerotateKeysInt2 exceeds error limit");
+  }
+  std::cout << "int2 KV heads=" << heads << " n=" << n << " start=" << start
+            << ": K maxdiff " << worst_k << "/" << max_k << " V maxdiff "
+            << worst_v << "/" << max_v << '\n';
+}
+
+void CheckInt2Kv() {
+  CheckInt2KvCase(16, 6, 20);
+  CheckInt2KvCase(24, 6, 20);
 }
 
 // mRoPE: pair i reads T, H or W exactly as qwen::vision::RopePosition does.
@@ -2061,6 +2452,7 @@ int main() {
     CheckRerotation({1.5625F, 1.0F}, 300000, 262144);
     CheckRerotation({1.0F, 1.5625F, 1.0F, 1.5625F}, 300000);
     CheckInt8Kv();
+    CheckInt2Kv();
     CheckOracleRms();
     // Structured selections against the sparse path's 1024-block compaction
     // windows and 64-block key tiles. At 131069 the last 512 blocks sit in

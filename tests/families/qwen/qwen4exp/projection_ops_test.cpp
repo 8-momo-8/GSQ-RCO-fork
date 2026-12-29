@@ -375,7 +375,8 @@ void CheckAttentionProjection(
             static_cast<float*>(expected[0]) + 8,
             static_cast<float*>(expected[1]) + 8, row_ptr(expected8[0]),
             row_ptr(expected8[1]), batch, heads, kv_heads, 256, 64, position,
-            1e7F, 1e-6F, nullptr, nullptr, false, yarn, {}, true))
+            1e7F, 1e-6F, nullptr, nullptr, false, yarn, {},
+            q::KvFormat::kInt8))
       throw std::runtime_error(
           "int8 attention preparation rejected the model shape");
     if (!q::AttentionF16Gemm(
@@ -383,7 +384,7 @@ void CheckAttentionProjection(
             static_cast<float*>(actual[0]) + 8,
             static_cast<float*>(actual[1]) + 8, row_ptr(actual8[0]),
             row_ptr(actual8[1]), batch, position, 1e7F, 1e-6F, heads, 2560,
-            nullptr, nullptr, yarn, kv_heads, 0, true))
+            nullptr, nullptr, yarn, kv_heads, 0, q::KvFormat::kInt8))
       throw std::runtime_error(
           "int8 attention fusion rejected the model shape");
     CheckHip(hipDeviceSynchronize(), "int8 attention fusion wait");
@@ -410,7 +411,7 @@ void CheckAttentionProjection(
         const auto* row = raw.data() + r * i8_stride;
         for (std::uint32_t h = 0; h < kv_heads; ++h) {
           for (std::uint32_t c = 0; c < 256; ++c) {
-            const std::uint32_t blk = c / 64;
+            const std::uint32_t blk = c / q::KvInt8BlockSize;
             __half scale;
             std::memcpy(&scale,
                         row + kv_heads * 256 + (h * blocks + blk) * 2, 2);
@@ -470,9 +471,182 @@ void CheckAttentionProjection(
                             static_cast<float*>(actual[1]) + 8,
                             row_ptr(actual8[0]), row_ptr(actual8[1]), 0,
                             position, 1e7F, 1e-6F, heads, 2560, nullptr,
-                            nullptr, yarn, kv_heads, 0, true))
+                            nullptr, yarn, kv_heads, 0,
+                            q::KvFormat::kInt8))
       throw std::runtime_error(
           "int8 attention fusion accepted an empty batch");
+  }
+  // Packed Lloyd-Max 2-bit KV rows: the fused projection and
+  // PrepareAttention agree on queries/gates, write the same rotated side
+  // rows, and keep both the packed caches and side caches in bounds.
+  {
+    const std::uint32_t i2_stride = q::KvInt2RowBytes(kv_heads, 256);
+    const std::uint32_t i2_blocks = q::KvInt2Blocks(256);
+    const std::uint32_t i2_data = q::KvInt2DataBytes(kv_heads, 256);
+    const std::size_t i2_rows = std::size_t(start) + batch;
+    const std::size_t i2_bytes = 16 + i2_rows * i2_stride + 16;
+    std::uint32_t kSideRecent = 1;
+    while (kSideRecent < batch) kSideRecent <<= 1;
+    const std::size_t side_width = std::size_t{kv_heads} * 256;
+    const std::size_t side_bytes =
+        std::size_t{kSideRecent} * side_width * sizeof(__half);
+    const auto make_side = [&]() {
+      void* k = buffers.Make(side_bytes);
+      void* v = buffers.Make(side_bytes);
+      void* tags = buffers.Make(kSideRecent * sizeof(std::uint32_t));
+      CheckHip(hipMemset(tags, 0xFF, kSideRecent * sizeof(std::uint32_t)),
+               "int2 side tag init");
+      return q::KvSideCache{k, v, static_cast<std::uint32_t*>(tags), 0,
+                            kSideRecent};
+    };
+    const q::KvSideCache side_exp = make_side();
+    const q::KvSideCache side_act = make_side();
+    void* expected2[2] = {buffers.Make(i2_bytes), buffers.Make(i2_bytes)};
+    void* actual2[2] = {buffers.Make(i2_bytes), buffers.Make(i2_bytes)};
+    const auto row_ptr = [](void* base) {
+      return reinterpret_cast<__half*>(static_cast<std::uint8_t*>(base) + 16);
+    };
+    if (!q::PrepareAttention(
+            projected, rows, device_gamma, device_gamma + 256,
+            static_cast<float*>(expected[0]) + 8,
+            static_cast<float*>(expected[1]) + 8, row_ptr(expected2[0]),
+            row_ptr(expected2[1]), batch, heads, kv_heads, 256, 64, position,
+            1e7F, 1e-6F, nullptr, nullptr, false, yarn, {},
+            q::KvFormat::kInt2, side_exp))
+      throw std::runtime_error(
+          "int2 attention preparation rejected the model shape");
+    if (!q::AttentionF16Gemm(
+            weights, input, device_gamma, device_gamma + 256,
+            static_cast<float*>(actual[0]) + 8,
+            static_cast<float*>(actual[1]) + 8, row_ptr(actual2[0]),
+            row_ptr(actual2[1]), batch, position, 1e7F, 1e-6F, heads, 2560,
+            nullptr, nullptr, yarn, kv_heads, 0, q::KvFormat::kInt2,
+            side_act))
+      throw std::runtime_error(
+          "int2 attention fusion rejected the model shape");
+    CheckHip(hipDeviceSynchronize(), "int2 attention fusion wait");
+    for (unsigned i = 0; i < 2; ++i) {
+      std::vector<std::byte> a(query_bytes), b(query_bytes);
+      CheckHip(hipMemcpy(a.data(), expected[i], query_bytes,
+                         hipMemcpyDeviceToHost),
+               "int2 attention reference download");
+      CheckHip(hipMemcpy(b.data(), actual[i], query_bytes,
+                         hipMemcpyDeviceToHost),
+               "int2 attention output download");
+      if (a != b)
+        throw std::runtime_error(
+            "int2 attention fusion changed queries or gates");
+    }
+    const auto e4m3 = [](std::uint8_t encoded) -> float {
+      const std::uint32_t e = (encoded >> 3) & 15U;
+      const std::uint32_t m = encoded & 7U;
+      if (e == 0)
+        return static_cast<float>(m) * (1.0F / 512.0F);
+      const std::uint32_t bits = ((e + 120U) << 23) | (m << 20);
+      float out;
+      std::memcpy(&out, &bits, sizeof(out));
+      return out;
+    };
+    const auto level = [](std::uint32_t code) -> float {
+      constexpr float kInner = 0.45278003F * 1.13217F;
+      constexpr float kOuter = 1.5104176F * 1.13217F;
+      const float mag = ((code ^ (code >> 1)) & 1U) ? kInner : kOuter;
+      return code < 2U ? -mag : mag;
+    };
+    const auto dequant = [&](void* base) {
+      void* row0 = row_ptr(base);
+      std::vector<std::uint8_t> raw(i2_rows * i2_stride);
+      CheckHip(hipMemcpy(raw.data(), row0, raw.size(), hipMemcpyDeviceToHost),
+               "int2 cache download");
+      std::vector<float> out(i2_rows * side_width, 0.0F);
+      for (std::size_t r = 0; r < i2_rows; ++r) {
+        const auto* row = raw.data() + r * i2_stride;
+        for (std::uint32_t h = 0; h < kv_heads; ++h) {
+          for (std::uint32_t c = 0; c < 256; ++c) {
+            const std::uint32_t blk = c / q::KvInt2BlockSize;
+            const std::size_t off = i2_data + (h * i2_blocks + blk) * 2;
+            const std::uint8_t low = row[off];
+            const float mean = (low & 0x80U) ? -e4m3(low & 0x7FU)
+                                             : e4m3(low & 0x7FU);
+            const float sigma = e4m3(row[off + 1]);
+            const std::uint8_t byte = row[h * 64 + c / 4];
+            const std::uint32_t code = (byte >> (2 * (c % 4))) & 3U;
+            out[r * side_width + h * 256 + c] =
+                mean + sigma * level(code);
+          }
+        }
+      }
+      return out;
+    };
+    const auto read_side = [&](const q::KvSideCache& side, bool key) {
+      std::vector<__half> values(side_bytes / sizeof(__half));
+      CheckHip(hipMemcpy(values.data(), key ? side.k : side.v, side_bytes,
+                         hipMemcpyDeviceToHost),
+               "int2 side download");
+      return values;
+    };
+    const auto& exp_k = dequant(expected2[0]);
+    const auto& exp_v = dequant(expected2[1]);
+    const auto& act_k = dequant(actual2[0]);
+    const auto& act_v = dequant(actual2[1]);
+    const auto exp_side_k = read_side(side_exp, true);
+    const auto exp_side_v = read_side(side_exp, false);
+    const auto act_side_k = read_side(side_act, true);
+    const auto act_side_v = read_side(side_act, false);
+    std::vector<std::uint32_t> tags(kSideRecent);
+    CheckHip(hipMemcpy(tags.data(), side_act.tags,
+                       kSideRecent * sizeof(std::uint32_t),
+                       hipMemcpyDeviceToHost),
+             "int2 side tags");
+    double gap_exp = 0.0, gap_act = 0.0, gap_side = 0.0, magnitude = 0.0;
+    for (std::uint32_t t = 0; t < batch; ++t) {
+      const std::uint32_t pos = start + t;
+      const std::uint32_t slot = pos & (kSideRecent - 1);
+      if (tags[slot] != pos)
+        throw std::runtime_error("int2 side cache tag mismatch");
+      for (std::uint32_t h = 0; h < kv_heads; ++h) {
+        for (std::uint32_t c = 0; c < 256; ++c) {
+          const std::size_t idx =
+              std::size_t{pos} * side_width + h * 256 + c;
+          const std::size_t sidx =
+              std::size_t{slot} * side_width + h * 256 + c;
+          const float ekh = __half2float(exp_side_k[sidx]);
+          const float evh = __half2float(exp_side_v[sidx]);
+          const float akh = __half2float(act_side_k[sidx]);
+          const float avh = __half2float(act_side_v[sidx]);
+          magnitude = std::max({magnitude, std::abs(double(ekh)),
+                                std::abs(double(evh))});
+          gap_exp = std::max({gap_exp, std::abs(double(exp_k[idx]) - ekh),
+                              std::abs(double(exp_v[idx]) - evh)});
+          gap_act = std::max({gap_act, std::abs(double(act_k[idx]) - akh),
+                              std::abs(double(act_v[idx]) - avh)});
+          gap_side = std::max({gap_side, std::abs(double(ekh) - akh),
+                               std::abs(double(evh) - avh)});
+        }
+      }
+    }
+    const double tolerance = 0.8 * magnitude + 0.02;
+    if (gap_exp > tolerance || gap_act > tolerance)
+      throw std::runtime_error("int2 attention cache diverged from side");
+    if (gap_side > 0.002 * magnitude + 1e-3)
+      throw std::runtime_error("int2 side cache diverged between writers");
+    for (unsigned i = 0; i < 2; ++i) {
+      for (void* buffer : {expected2[i], actual2[i]}) {
+        std::array<std::uint8_t, 16> before{}, after{};
+        before.fill(0xA5);
+        after.fill(0xA5);
+        std::array<std::uint8_t, 16> got_before{}, got_after{};
+        const auto bytes = static_cast<std::uint8_t*>(buffer);
+        CheckHip(hipMemcpy(got_before.data(), bytes, 16,
+                           hipMemcpyDeviceToHost),
+                 "int2 guard head download");
+        CheckHip(hipMemcpy(got_after.data(), bytes + i2_bytes - 16, 16,
+                           hipMemcpyDeviceToHost),
+                 "int2 guard tail download");
+        if (got_before != before || got_after != after)
+          throw std::runtime_error("int2 attention cache overwrote its guard");
+      }
+    }
   }
   if (q::AttentionF16Gemm(weights, input, device_gamma, device_gamma + 256,
                           static_cast<float*>(actual[0]) + 8,

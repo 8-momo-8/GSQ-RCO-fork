@@ -1840,7 +1840,8 @@ constexpr std::uint32_t kIndexerDim = 128;
 /// (token, head) of the queries followed by RopeKernel's pairs of that head;
 /// then PoolBlocksKernel's blocks once every raw key row is stored. Every
 /// wave, block and element keeps its kernel's arithmetic.
-template<WeightType type, unsigned tokens, bool kYarn>
+template<WeightType type, unsigned tokens, bool kYarn,
+         bool kRawInt8 = false, bool kBlockInt8 = false>
 __launch_bounds__(kThreads) __global__ void IndexerDecodeFusedKernel(
     const void* wk, const void* wq, const float* x, std::uint32_t k, float* ik,
     float* iq, float* ring, const float* q_gamma, const float* k_gamma,
@@ -1851,6 +1852,8 @@ __launch_bounds__(kThreads) __global__ void IndexerDecodeFusedKernel(
     [[maybe_unused]] YarnRope yarn, IndexerFusedState* st) {
   __shared__ float shared[32];
   __shared__ float v[256];
+  __shared__ float wave_max[8];
+  __shared__ float row_scale;
   constexpr std::uint32_t kRows = kThreads / 32;
   constexpr std::uint32_t d = kIndexerDim;
   constexpr std::uint32_t k_blocks = d / kRows;
@@ -1876,9 +1879,38 @@ __launch_bounds__(kThreads) __global__ void IndexerDecodeFusedKernel(
     FusedWait(&st->k_done, k_blocks);
     const std::uint32_t t = block;
     const std::uint32_t row = (*start_pos + t) & (capacity - 1);
-    for (std::uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
-      ring[static_cast<std::size_t>(row) * d + i] =
-          ik[static_cast<std::size_t>(t) * d + i];
+    if constexpr (!kRawInt8) {
+      for (std::uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
+        ring[static_cast<std::size_t>(row) * d + i] =
+            ik[static_cast<std::size_t>(t) * d + i];
+      }
+    } else {
+      auto* out = reinterpret_cast<std::uint8_t*>(ring) +
+                  static_cast<std::size_t>(row) * (d + 4u);
+      float amax = 0.0f;
+      for (std::uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
+        const float value = ik[static_cast<std::size_t>(t) * d + i];
+        amax = fmaxf(amax, fabsf(value));
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1)
+        amax = fmaxf(amax, XorLane(amax, offset));
+      const std::uint32_t lane = threadIdx.x & 31u, wave = threadIdx.x >> 5u;
+      if (lane == 0)
+        wave_max[wave] = amax;
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        float m = 0.0f;
+        for (std::uint32_t w = 0; w < blockDim.x / 32u; ++w)
+          m = fmaxf(m, wave_max[w]);
+        row_scale = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+        *reinterpret_cast<float*>(out + d) = row_scale;
+      }
+      __syncthreads();
+      for (std::uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
+        out[i] = static_cast<std::uint8_t>(IndexRawInt8Quant(
+            ik[static_cast<std::size_t>(t) * d + i], row_scale));
+      }
     }
     FusedDone(&st->stored);
   } else if ((block -= tokens) < norm_blocks) {
@@ -1926,8 +1958,7 @@ __launch_bounds__(kThreads) __global__ void IndexerDecodeFusedKernel(
       if (i < d) {
         for (std::uint32_t r = 0; r < ratio; ++r) {
           const std::uint32_t row = (b * ratio + r) & (capacity - 1);
-          mean =
-              Materialize(mean + ring[static_cast<std::size_t>(row) * d + i]);
+          mean = Materialize(mean + IndexRawLoad<kRawInt8>(ring, row, i, d));
         }
         mean /= static_cast<float>(ratio);
       }
@@ -1956,8 +1987,33 @@ __launch_bounds__(kThreads) __global__ void IndexerDecodeFusedKernel(
         outv = i < half ? __fmaf_rn(a, cs, -__fmul_rn(bb, sn))
                         : __fmaf_rn(a, sn, __fmul_rn(bb, cs));
       }
-      if (i < d) {
-        blocks[static_cast<std::size_t>(b) * d + i] = __float2half_rn(outv);
+      if constexpr (!kBlockInt8) {
+        if (i < d) {
+          blocks[static_cast<std::size_t>(b) * d + i] = __float2half_rn(outv);
+        }
+      } else {
+        const float val = __half2float(__float2half_rn(outv));
+        float amax = i < d ? fabsf(val) : 0.0f;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+          amax = fmaxf(amax, XorLane(amax, offset));
+        const std::uint32_t lane = threadIdx.x & 31u,
+                            wave = threadIdx.x >> 5u;
+        if (lane == 0)
+          wave_max[wave] = amax;
+        __syncthreads();
+        auto* row = reinterpret_cast<std::uint8_t*>(blocks) +
+                    static_cast<std::size_t>(b) * (d + 4u);
+        if (threadIdx.x == 0) {
+          float m = 0.0f;
+          for (std::uint32_t w = 0; w < blockDim.x / 32u; ++w)
+            m = fmaxf(m, wave_max[w]);
+          row_scale = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+          *reinterpret_cast<float*>(row + d) = row_scale;
+        }
+        __syncthreads();
+        if (i < d)
+          row[i] = static_cast<std::uint8_t>(IndexBlockInt8Quant(val, row_scale));
       }
     }
   }
@@ -1978,35 +2034,39 @@ std::size_t IndexerFusedStateBytes() {
 
 namespace {
 
-template<WeightType type, unsigned tokens>
+template<WeightType type, unsigned tokens, bool kRawInt8, bool kBlockInt8>
 void LaunchIndexerFused(const IndexerFusedArgs& a, hipStream_t stream) {
   constexpr std::uint32_t kRows = kThreads / 32;
   const std::uint32_t grid =
       (kIndexerDim + kIndexerHeads * kIndexerDim) / kRows +
       tokens * (1 + kIndexerHeads) + a.pool_blocks;
   auto* st = static_cast<IndexerFusedState*>(a.state);
+  const auto launch = [&]<bool kYarn>() {
+    hipLaunchKernelGGL(
+        (IndexerDecodeFusedKernel<type, tokens, kYarn, kRawInt8, kBlockInt8>),
+                       dim3(grid), dim3(kThreads), 0, stream, a.wk, a.wq, a.x,
+                       a.k, a.ik, a.iq, a.ring, a.q_gamma, a.k_gamma, a.blocks,
+                       a.first_block, a.start_pos, a.ratio, a.rotary_dim,
+                       a.theta, a.eps, a.capacity, a.pool_blocks, a.rope,
+                       a.yarn, st);
+  };
   if (a.yarn.enabled != 0)
-    hipLaunchKernelGGL((IndexerDecodeFusedKernel<type, tokens, true>),
-                       dim3(grid), dim3(kThreads), 0, stream, a.wk, a.wq, a.x,
-                       a.k, a.ik, a.iq, a.ring, a.q_gamma, a.k_gamma, a.blocks,
-                       a.first_block, a.start_pos, a.ratio, a.rotary_dim,
-                       a.theta, a.eps, a.capacity, a.pool_blocks, a.rope,
-                       a.yarn, st);
+    launch.template operator()<true>();
   else
-    hipLaunchKernelGGL((IndexerDecodeFusedKernel<type, tokens, false>),
-                       dim3(grid), dim3(kThreads), 0, stream, a.wk, a.wq, a.x,
-                       a.k, a.ik, a.iq, a.ring, a.q_gamma, a.k_gamma, a.blocks,
-                       a.first_block, a.start_pos, a.ratio, a.rotary_dim,
-                       a.theta, a.eps, a.capacity, a.pool_blocks, a.rope,
-                       a.yarn, st);
+    launch.template operator()<false>();
 }
 
 template<WeightType type>
 void IndexerFusedForType(const IndexerFusedArgs& a, hipStream_t stream) {
   switch (a.n_tokens) {
-#define GUFO_INDEXER_FUSED(n) \
-  case n:                     \
-    return LaunchIndexerFused<type, n>(a, stream)
+#define GUFO_INDEXER_FUSED(n)                                             \
+  case n:                                                                 \
+    if (a.raw_int8)                                                       \
+      return a.block_int8 ? LaunchIndexerFused<type, n, true, true>(a, stream) \
+                          : LaunchIndexerFused<type, n, true, false>(a, stream); \
+    return a.block_int8                                                   \
+               ? LaunchIndexerFused<type, n, false, true>(a, stream)      \
+               : LaunchIndexerFused<type, n, false, false>(a, stream)
     GUFO_INDEXER_FUSED(1);
     GUFO_INDEXER_FUSED(2);
     GUFO_INDEXER_FUSED(3);

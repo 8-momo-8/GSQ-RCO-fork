@@ -1418,7 +1418,7 @@ void DynamicYarnKvChecks() {
          .max_logit_rows = 1U,
          .max_speculative = 1U,
          .max_context = 256U,
-         .kv_int8 = int8},
+         .kv = int8 ? rocm::KvFormat::kInt8 : rocm::KvFormat::kF16},
         &error);
   };
   auto ref = make_exec(false), i8 = make_exec(true);
@@ -1574,8 +1574,13 @@ int main(int argc, char** argv) {
          .fast_mode = std::getenv("GUFO_TEST_FAST") != nullptr,
          .sparse_top_k = EnvU32("GUFO_TEST_SPARSE_TOPK", 0),
          .kv_stride = std::max<std::uint32_t>(1, EnvU32("GUFO_TEST_KV_STRIDE", 1)),
-         .kv_int8 = std::getenv("GUFO_TEST_KV_INT8") != nullptr,
-         .kv_recent = EnvU32("GUFO_TEST_KV_RECENT", 0)},
+         .kv = std::getenv("GUFO_TEST_KV_INT8") != nullptr
+                   ? rocm::KvFormat::kInt8
+                   : rocm::KvFormat::kF16,
+         .index_raw_int8 = std::getenv("GUFO_TEST_INDEX_INT8") != nullptr,
+         .block_int8 = std::getenv("GUFO_TEST_INDEX_INT8") != nullptr,
+         .kv_recent = EnvU32("GUFO_TEST_KV_RECENT", 0),
+         .mtp_window = EnvU32("GUFO_TEST_MTP_WINDOW", 0)},
         &error);
     if (!exec)
       Throw("executor", error);
