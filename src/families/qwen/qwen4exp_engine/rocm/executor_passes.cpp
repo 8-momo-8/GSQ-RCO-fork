@@ -43,6 +43,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
     } join{this};
     return pass();
   };
+  const std::uint32_t read_ahead = std::exchange(read_step_, 0);
   // A batch shape runs eagerly once before it is captured: the first pass
   // grows the GEMM tier's arena, which capture forbids.
   if (graph && session.warmed_.contains(key)) {
@@ -66,6 +67,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
         dispatch = before;
         enqueued = true;
       }
+      const bool planned = read_ahead != 0 && ReserveStepPlan(key);
       hipGraph_t captured = nullptr;
       // Frozen peer sessions can copy snapshots on independent nonblocking
       // streams while the scheduler records this session's decode graph.
@@ -86,6 +88,7 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
         bool active{true};
         ~CaptureScope() {
           executor->capturing_ = false;
+          executor->step_reader_.End();
           if (active) {
             hipGraph_t abandoned = nullptr;
             (void)hipStreamEndCapture(origin, &abandoned);
@@ -95,12 +98,14 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
         }
       } capture_scope{this, stream_};
       capturing_ = true;
+      const bool reading = planned && BeginStepReader(key, read_ahead);
       const bool ok = body();
       capturing_ = false;
       const auto capture_status =
           hipStreamEndCapture(capture_scope.origin, &captured);
       capture_scope.active = false;
-      if (!Check(capture_status, "graph capture end", error_msg) || !ok) {
+      if (!Check(capture_status, "graph capture end", error_msg) || !ok ||
+          (reading && !EndStepReader(key, error_msg))) {
         if (captured != nullptr) {
           (void)hipGraphDestroy(captured);
         }
@@ -524,6 +529,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       if (plan != nullptr)
         submission.emplace(*plan, stream_);
       step_prefetch_ = graph && decode_prefetch_ && !speculative && n == 1;
+      if (graph && reads_steps_ && plan == nullptr && default_stages_ &&
+          n <= kVecBatch)
+        read_step_ = n;
       struct ScreenScope {
         const Executor* executor;
         ~ScreenScope() { executor->screen_selections_ = nullptr; }
@@ -1403,6 +1411,10 @@ bool Executor::ReadLoraStatus(const float* logits, std::uint32_t rows,
   if (!Check(hipMemsetAsync(flags, 0, rows * sizeof(*flags), stream_),
              "adapter status reset", error_msg))
     return false;
+  // A screened head quantizes s_.mixed with fmaxf, which can hide a NaN row
+  // before bounds are written; check the F32 head input before checking bounds.
+  if (screen_selections_ != nullptr)
+    hip::CheckLoraLogits(s_.mixed, flags, rows, config().hidden_size, stream_);
   pass_lora_->check_logits(logits, flags, rows, config().vocab_size, stream_);
   return Check(hipMemcpyAsync(tokens_host_, flags, rows * sizeof(*flags),
                               hipMemcpyDeviceToHost, stream_),

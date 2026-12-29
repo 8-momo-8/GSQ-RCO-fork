@@ -750,6 +750,7 @@ Executor::~Executor() {
     (void)ngram_->WaitRead();
   }
   (void)hipFree(batch_logits_);
+  (void)hipFree(batch_steer_scales_);
   (void)hipFree(attn_batch_table_);
   (void)hipFree(attn_batch_partials_);
   (void)hipFree(attn_batch_lists_);
@@ -764,6 +765,8 @@ Executor::~Executor() {
   for (void* p : allocations_) {
     (void)hipFree(p);
   }
+  for (const auto& [key, plan] : step_plans_)
+    (void)hipFree(plan.device);
   host_allocations_.Reset();
   if (blas_ != nullptr) {
     (void)hipblasDestroy(blas_);
@@ -881,6 +884,7 @@ bool Executor::TakeBuffers(hip::BufferSink& sink) {
   mix_zeros_ = sink.Take<float>(std::size_t{kFusedMixerRows} * hidden);
   gdn_fused_state_ = sink.Take<std::uint8_t>(GdnFusedStateBytes());
   c11_claims_ = sink.Take<std::uint32_t>(1);
+  step_progress_ = sink.Take<StepProgress>(1);
   // One independent counter block per active GDN request.
   gdn_batch_fused_state_ =
       sink.Take<std::uint8_t>(kDecodeSessions * GdnFusedStateBytes());
@@ -1045,7 +1049,7 @@ bool Executor::TakeBuffers(hip::BufferSink& sink) {
       verification_penalty_host_.reserve(verification_penalty_capacity_);
     }
   }
-  if (model_->head_planar() && !AllocateScreen(sink))
+  if (model_->head_screens() && !AllocateScreen(sink))
     return false;
   return sink.ok();
 }
@@ -1183,10 +1187,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   Scratch& s = e->s_;
   // The wide mixer route (F16 norm for the epilogue, tiled Q8 norm for the
   // W8A8 down projection) needs the four-stream geometry, 32-wide blocks and
-  // a Q8_0 down projection.
+  // a Q8_0 down projection, or packed BF16 ones, which read the F16 norm.
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
-                   model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
+                   (model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0 ||
+                    model.layers()[0].hc_ffn.down.packed());
 #ifdef GUFO_NPU
   (void)e->EnsureNpuBuffers();
 #endif
@@ -1283,6 +1288,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // the shared-expert overlap; where those cost more than the overlap saves
   // (issue #1107), the prefetch would too.
   e->decode_prefetch_ = e->decode_overlap_;
+  // Strix Point has no cache behind L2 to read a step's weights into.
+  e->reads_steps_ = e->decode_prefetch_ && e->halo_wave32_ &&
+                    StepReaderCovers(model, e->options_.reads_stored_steps);
   return e;
 }
 
@@ -1586,8 +1594,6 @@ bool Executor::CalibrateDecodeOverlap(std::string* error_msg) {
         // every layer converts its input instead of reusing the previous
         // layer's copy of the same s_.mixed.
         DropReadyQ8();
-        q8t_src_ = nullptr;
-        half_src_ = nullptr;
         if (!Moe(l, s_.mixed, s_.block_out, 1, error_msg))
           return false;
       }
@@ -2448,6 +2454,10 @@ std::size_t Executor::DeferredScratchBytes() const {
     bytes += HookParkBytes();
   if (!batch_controls_)
     bytes += kDecodeSessions * sizeof(Session::Control);
+  if (!batch_steer_scales_host_)
+    bytes += kDecodeBatchRows * sizeof(float);
+  if (!batch_steer_scales_)
+    bytes += kDecodeBatchRows * sizeof(float);
   if (has_mtp() && !batch_candidates_host_)
     bytes += kDecodeSessions * sizeof(MtpCandidateLogits);
   if (!batch_gdn_host_ && c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4)
@@ -2494,6 +2504,10 @@ void Executor::DropReadyQ8() const {
   xn_q8_ready_ = {};
   mixed_q8_ready_ = {};
   pending_combine_ = {};  // a cancelled pass may have left one
+  // Scratch rows are reused: the draft embeddings share the mixed row's buffer,
+  // so a wide pass would otherwise read the previous pass's activations.
+  q8t_src_ = nullptr;
+  half_src_ = nullptr;
 }
 
 bool Executor::Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,

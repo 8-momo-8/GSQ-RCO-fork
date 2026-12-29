@@ -80,6 +80,12 @@
         "a fixed table of the first pass that needs it, not by the load"
       ]
     },
+    "rocm/executor_prefetch.cpp": {
+      "ReserveStepPlan": [
+        1,
+        "made by the first pass that needs it, not by the load"
+      ]
+    },
     "rocm/executor_screen.cpp": {
       "PrepareScreen": [
         1,
@@ -100,7 +106,7 @@
         "made by the first pass that needs it, not by the load"
       ],
       "ForwardBatchImpl": [
-        2,
+        4,
         "made by the first pass that needs it, not by the load"
       ],
       "BatchVerificationSelections": [

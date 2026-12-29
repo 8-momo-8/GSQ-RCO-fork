@@ -699,6 +699,7 @@ struct RouterFusedState {
 /// A decode pass's router in one launch: SmallGemmKernel's whole-pass rows
 /// (eight per block) and then RouterTopKKernel's block per token, which waits
 /// for every logit row. Each wave and block keeps its kernel's arithmetic.
+/// A selection block, which has to wait anyway, stores `mark`.
 template<WeightType type, unsigned tokens, unsigned MaxExperts>
 __launch_bounds__(kThreads) __global__
     void RouterFusedKernel(const void* w, const float* x, float* logits,
@@ -706,7 +707,7 @@ __launch_bounds__(kThreads) __global__
                            float* weights, std::uint32_t n_experts,
                            std::uint32_t top_k, std::uint32_t top_ref,
                            RouterFusedState* st, std::uint32_t* counts,
-                           std::int32_t* groups) {
+                           std::int32_t* groups, StepMark mark) {
   __shared__ union {
     float probs[1024];
     unsigned masks[2][256];
@@ -731,6 +732,7 @@ __launch_bounds__(kThreads) __global__
     FusedDone(&st->done);
     return;
   }
+  MarkStart(mark, gemm_blocks);
   FusedWait(&st->done, gemm_blocks);
   RouterTopKToken<MaxExperts>(logits, m, ids, weights, n_experts, top_k,
                               top_ref, blockIdx.x - gemm_blocks, scratch.probs,
@@ -819,13 +821,13 @@ void LaunchRouterFused(const void* w, const float* x, float* logits,
                        float* weights, std::uint32_t n_experts,
                        std::uint32_t top_k, std::uint32_t top_ref, void* state,
                        hipStream_t stream, std::uint32_t* counts,
-                       std::int32_t* groups) {
+                       std::int32_t* groups, StepMark mark) {
   constexpr std::uint32_t kRows = kThreads / 32;
   hipLaunchKernelGGL((RouterFusedKernel<type, tokens, 512>),
                      dim3((m + kRows - 1) / kRows + tokens), dim3(kThreads), 0,
                      stream, w, x, logits, m, k, ids, weights, n_experts, top_k,
                      top_ref, static_cast<RouterFusedState*>(state), counts,
-                     groups);
+                     groups, mark);
 }
 
 template<WeightType type>
@@ -834,13 +836,14 @@ void RouterFusedForType(const void* w, const float* x, float* logits,
                         std::int32_t* ids, float* weights,
                         std::uint32_t n_experts, std::uint32_t top_k,
                         std::uint32_t top_ref, void* state, hipStream_t stream,
-                        std::uint32_t* counts, std::int32_t* groups) {
+                        std::uint32_t* counts, std::int32_t* groups,
+                        StepMark mark) {
   switch (tokens) {
-#define GUFO_ROUTER_FUSED(n)                                                   \
-  case n:                                                                      \
-    return LaunchRouterFused<type, n>(w, x, logits, m, k, ids, weights,        \
-                                      n_experts, top_k, top_ref, state, stream, \
-                                      counts, groups)
+#define GUFO_ROUTER_FUSED(n)                                            \
+  case n:                                                               \
+    return LaunchRouterFused<type, n>(w, x, logits, m, k, ids, weights, \
+                                      n_experts, top_k, top_ref, state, \
+                                      stream, counts, groups, mark)
     GUFO_ROUTER_FUSED(1);
     GUFO_ROUTER_FUSED(2);
     GUFO_ROUTER_FUSED(3);
@@ -862,7 +865,7 @@ bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
                  std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
                  std::uint32_t top_k, std::uint32_t top_ref, void* state,
                  hipStream_t stream, std::uint32_t* counts,
-                 std::int32_t* groups) {
+                 std::int32_t* groups, StepMark mark) {
   // The shapes LaunchSmallGemm gives its whole-pass rows, at the widths
   // RouterTopKKernel<512> selects from.
   const bool aligned = (reinterpret_cast<std::uintptr_t>(w) |
@@ -877,17 +880,17 @@ bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
     case WeightType::kF32:
       RouterFusedForType<WeightType::kF32>(w, x, logits, n_tokens, m, k, ids,
                                            weights, n_experts, top_k, top_ref,
-                                           state, stream, counts, groups);
+                                           state, stream, counts, groups, mark);
       return true;
     case WeightType::kBF16:
-      RouterFusedForType<WeightType::kBF16>(w, x, logits, n_tokens, m, k, ids,
-                                            weights, n_experts, top_k, top_ref,
-                                            state, stream, counts, groups);
+      RouterFusedForType<WeightType::kBF16>(
+          w, x, logits, n_tokens, m, k, ids, weights, n_experts, top_k, top_ref,
+          state, stream, counts, groups, mark);
       return true;
     case WeightType::kF16:
       RouterFusedForType<WeightType::kF16>(w, x, logits, n_tokens, m, k, ids,
                                            weights, n_experts, top_k, top_ref,
-                                           state, stream, counts, groups);
+                                           state, stream, counts, groups, mark);
       return true;
     default:
       return false;

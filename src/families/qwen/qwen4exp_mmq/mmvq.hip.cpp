@@ -7,19 +7,65 @@ namespace qwen4exp_mmq {
 #include "q8_planar.hpp"
 #include "mmvq_moe.hpp"
 
+namespace {
+
+/// The kernel argument of a launch nothing follows: its code has no trace of
+/// the reports.
+struct Untracked {};
+
+/// What a launch reports of itself (qwen4exp_mmq_progress), by value.
+struct LaunchProgress {
+  uint32_t* stage{nullptr};
+  uint32_t value{0};
+  uint32_t* done{nullptr};
+};
+
+/// Calls `launch` with the kernel argument for a launch of `blocks` blocks;
+/// its type selects the kernel.
+template<class Launch>
+void Track(qwen4exp_mmq_progress* progress, uint32_t blocks, Launch&& launch) {
+  if (progress == nullptr) {
+    launch(Untracked{});
+    return;
+  }
+  progress->blocks = blocks;
+  launch(LaunchProgress{progress->stage, progress->value, progress->done});
+}
+
+__device__ __forceinline__ void Report(const Untracked&) {}
+
+/// First thing in a tracked kernel. Blocks start in the order of the grid, so
+/// one in 64 says enough.
+__device__ __forceinline__ void Report(const LaunchProgress& progress) {
+  if (threadIdx.x != 0 || threadIdx.y != 0)
+    return;
+  const uint32_t block =
+      blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
+  if (block == 0)
+    __hip_atomic_store(progress.stage, progress.value, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_AGENT);
+  else if (block % 64 == 0)
+    __hip_atomic_fetch_max(progress.done, block, __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_AGENT);
+}
+
+}  // namespace
+
 // Each wave handles up to eight dense inputs for one weight row on gfx1151.
 // `scatter` reduces the inputs' sums together and stores them from one lane
 // each (same bits as reducing each sum on every lane and storing from lane 0).
 // `planar` weights are a planar Q8_0 head (q8_planar.hpp).
 template<int ncols_dst, bool has_gate, int token_waves = 1, bool ragged = false,
-         bool scatter = false, bool planar = false>
+         bool scatter = false, bool planar = false, class Progress = Untracked>
 __launch_bounds__(32 * token_waves, 1) static __global__
     void mul_mat_vec_q8(const void* __restrict__ weights,
                         const void* __restrict__ gate,
                         const block_q8_1* __restrict__ input,
                         float* __restrict__ output, const uint32_t ncols_x,
                         const uint32_t nrows_x, const uint32_t stride_col_y,
-                        const uint32_t valid_tokens = ncols_dst) {
+                        const uint32_t valid_tokens = ncols_dst,
+                        const Progress progress = {}) {
+  Report(progress);
   constexpr int qi = QI8_0;
   constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
   constexpr int blocks_per_iter = vdr * 32 / qi;
@@ -229,12 +275,14 @@ __launch_bounds__(64, 1) static __global__
 // loads `steps` of its blocks before the first product. The lane's
 // blocks, products and order are the one-row kernel's, spelled out as it
 // compiles them: d0 * sumi, then one fma with d1 into the sum.
-template<int steps, bool planar = false>
+template<int steps, bool planar = false, class Progress = Untracked>
 __launch_bounds__(32, 1) static __global__
     void mul_mat_vec_q8_ahead(const void* __restrict__ weights,
                               const block_q8_1* __restrict__ input,
                               float* __restrict__ output,
-                              const uint32_t ncols_x) {
+                              const uint32_t ncols_x,
+                              const Progress progress = {}) {
+  Report(progress);
   constexpr int qi = QI8_0;
   constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
   constexpr int blocks_per_iter = vdr * 32 / qi;
@@ -582,22 +630,22 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
   }
 }
 
-template<ggml_type type, int c_rows_per_block, bool gated = false>
+template<ggml_type type, int c_rows_per_block, bool gated = false,
+         class Progress = Untracked>
 __launch_bounds__(mmvq_moe_max_batch(type) * (gated ? 64 : 32),
                   1) static __global__
-    void mul_mat_vec_q_moe(const void* __restrict__ weights,
-                           const void* __restrict__ vy,
-                           const int32_t* __restrict__ ids,
-                           float* __restrict__ dst, const uint32_t ncols_x,
-                           const uint32_t nrows_x, const uint32_t stride_row_x,
-                           const uint32_t stride_col_y,
-                           const uint32_t stride_col_dst,
-                           const uint32_t stride_channel_x,
-                           const uint32_t stride_channel_dst,
-                           const uint32_t ncols_dst, const uint32_t ids_stride,
-                           const void* __restrict__ up_weights = nullptr,
-                           const int32_t* __restrict__ dst_slots = nullptr,
-                           MoeDownQ8 down_q8 = {}) {
+    void mul_mat_vec_q_moe(
+        const void* __restrict__ weights, const void* __restrict__ vy,
+        const int32_t* __restrict__ ids, float* __restrict__ dst,
+        const uint32_t ncols_x, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y,
+        const uint32_t stride_col_dst, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_dst, const uint32_t ncols_dst,
+        const uint32_t ids_stride,
+        const void* __restrict__ up_weights = nullptr,
+        const int32_t* __restrict__ dst_slots = nullptr, MoeDownQ8 down_q8 = {},
+        const Progress progress = {}) {
+  Report(progress);
   constexpr int qk = ggml_hip_type_traits<type>::qk;
   constexpr int qi = ggml_hip_type_traits<type>::qi;
   constexpr int vdr = get_vdr_mmvq(type);
@@ -1322,7 +1370,7 @@ static __global__ void group_moe_slots(const int32_t* ids, int32_t* groups,
 constexpr int kVoteTokens = 3;
 
 template<ggml_type type, int tokens, bool single_request = false,
-         bool reuse = false, bool coupled = false>
+         bool reuse = false, bool coupled = false, class Progress = Untracked>
 __launch_bounds__(64) static __global__
     void mul_mat_vec_moe_grouped(const void* __restrict__ gate,
                                  const void* __restrict__ up,
@@ -1330,7 +1378,9 @@ __launch_bounds__(64) static __global__
                                  const int32_t* __restrict__ groups,
                                  const int32_t* __restrict__ list,
                                  float* __restrict__ output, int k, int rows,
-                                 int experts_used, int input_stride) {
+                                 int experts_used, int input_stride,
+                                 const Progress progress = {}) {
+  Report(progress);
   constexpr int qk = ggml_hip_type_traits<type>::qk;
   constexpr int qi = ggml_hip_type_traits<type>::qi;
   constexpr int vdr = get_vdr_mmvq(type);
@@ -1554,13 +1604,13 @@ static __global__ void group_moe_batch_split(const int32_t* ids,
   moe_batch_split_anchor(ids, storage, tokens, experts_used, anchor);
 }
 
-
 template<ggml_type type, int tokens = 2>
 static void launch_moe_grouped(const void* gate, const void* up,
                                const block_q8_1* input, const int32_t* groups,
                                float* output, int k, int rows, int n_tokens,
                                int experts_used, int input_stride,
-                               hipStream_t stream, bool reuse = false) {
+                               hipStream_t stream, bool reuse = false,
+                               qwen4exp_mmq_progress* progress = nullptr) {
   if (n_tokens == tokens) {
     const int anchors = tokens * experts_used;
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
@@ -1569,13 +1619,19 @@ static void launch_moe_grouped(const void* gate, const void* up,
         const auto* list = tokens <= kVoteTokens ? nullptr
                                                  : groups + anchors * (tokens + 1);
         if (k == 2048 && rows == 512 && experts_used == 8) {
-          mul_mat_vec_moe_grouped<type, tokens, false, true, true>
-              <<<grid, 64, 0, stream>>>(gate, up, input, groups, list, output,
-                                        k, rows, experts_used, input_stride);
+          Track(progress, grid.x * grid.y, [&](auto tracked) {
+            mul_mat_vec_moe_grouped<type, tokens, false, true, true,
+                                    decltype(tracked)><<<grid, 64, 0, stream>>>(
+                gate, up, input, groups, list, output, k, rows, experts_used,
+                input_stride, tracked);
+          });
         } else {
-          mul_mat_vec_moe_grouped<type, tokens, false, true>
-              <<<grid, 64, 0, stream>>>(gate, up, input, groups, list, output,
-                                        k, rows, experts_used, input_stride);
+          Track(progress, grid.x * grid.y, [&](auto tracked) {
+            mul_mat_vec_moe_grouped<type, tokens, false, true, false,
+                                    decltype(tracked)><<<grid, 64, 0, stream>>>(
+                gate, up, input, groups, list, output, k, rows, experts_used,
+                input_stride, tracked);
+          });
         }
         return;
       }
@@ -1600,9 +1656,12 @@ static void launch_moe_grouped(const void* gate, const void* up,
     }
     const dim3 grid((rows + 1) / 2,
                     listed ? std::min(kListRows, anchors) : anchors);
-    mul_mat_vec_moe_grouped<type, tokens><<<grid, 64, 0, stream>>>(
-        gate, up, input, groups, lists, output, k, rows, experts_used,
-        input_stride);
+    Track(progress, grid.x * grid.y, [&](auto tracked) {
+      mul_mat_vec_moe_grouped<type, tokens, false, false, false,
+                              decltype(tracked)>
+          <<<grid, 64, 0, stream>>>(gate, up, input, groups, lists, output, k,
+                                    rows, experts_used, input_stride, tracked);
+    });
     if constexpr (split) {
       mul_mat_vec_moe_grouped<type, tokens, true><<<grid, 64, 0, stream>>>(
           gate, up, input, groups, lists + anchors + 1, output, k, rows,
@@ -1613,7 +1672,7 @@ static void launch_moe_grouped(const void* gate, const void* up,
                                      : MMVQ_MAX_BATCH_SIZE)) {
     launch_moe_grouped<type, tokens + 1>(gate, up, input, groups, output, k,
                                          rows, n_tokens, experts_used,
-                                         input_stride, stream, reuse);
+                                         input_stride, stream, reuse, progress);
   } else {
     GGML_ABORT("invalid gated vector batch width");
   }
@@ -1640,91 +1699,100 @@ static void launch_q8_rows(const void* weights, const void* gate,
                                    input_stride);
 }
 
-template <int tokens, bool planar = false>
-static void launch_q8(const void* weights, const void* gate, const block_q8_1* input,
-                      float* output, int k, int rows, int input_stride, hipStream_t stream) {
-    if constexpr (planar) {
-      // The ungated routes below, over a planar head. One row's lane
-      // arithmetic does not depend on how many of its steps load ahead: a
-      // planar head loads a whole K 2560 or 2048 row at once.
-      if (tokens == 1 && k == 32 * 8 * 10) {
-        mul_mat_vec_q8_ahead<10, true><<<rows, 32, 0, stream>>>(
-            weights, input, output, k);
-      } else if (tokens == 1 && k == 32 * 8 * 8) {
-        mul_mat_vec_q8_ahead<8, true><<<rows, 32, 0, stream>>>(
-            weights, input, output, k);
-      } else if (tokens == 1 && rows <= 64 && k % (32 * 8 * 20) == 0) {
-        mul_mat_vec_q8_ahead<20, true><<<rows, 32, 0, stream>>>(
-            weights, input, output, k);
-      } else if (tokens == 1 && k % (32 * 8 * 5) == 0) {
-        mul_mat_vec_q8_ahead<5, true><<<rows, 32, 0, stream>>>(
-            weights, input, output, k);
-      } else if (tokens == 1 && k % (32 * 8 * 4) == 0) {
-        mul_mat_vec_q8_ahead<4, true><<<rows, 32, 0, stream>>>(
-            weights, input, output, k);
-      } else if (tokens > 1) {
-        mul_mat_vec_q8<tokens, false, 1, false, true, true>
-            <<<rows, 32, 0, stream>>>(weights, nullptr, input, output, k, rows,
-                                      input_stride);
-      } else {
-        mul_mat_vec_q8<tokens, false, 1, false, false, true>
-            <<<rows, 32, 0, stream>>>(weights, nullptr, input, output, k, rows,
-                                      input_stride);
-      }
+template<int tokens, bool planar = false>
+static void launch_q8(const void* weights, const void* gate,
+                      const block_q8_1* input, float* output, int k, int rows,
+                      int input_stride, hipStream_t stream,
+                      qwen4exp_mmq_progress* progress = nullptr) {
+  if constexpr (planar) {
+    // The ungated routes below, over a planar head. One row's lane
+    // arithmetic does not depend on how many of its steps load ahead: a
+    // planar head loads a whole K 2560 or 2048 row at once.
+    if (tokens == 1 && k == 32 * 8 * 10) {
+      mul_mat_vec_q8_ahead<10, true>
+          <<<rows, 32, 0, stream>>>(weights, input, output, k);
+    } else if (tokens == 1 && k == 32 * 8 * 8) {
+      mul_mat_vec_q8_ahead<8, true>
+          <<<rows, 32, 0, stream>>>(weights, input, output, k);
+    } else if (tokens == 1 && rows <= 64 && k % (32 * 8 * 20) == 0) {
+      mul_mat_vec_q8_ahead<20, true>
+          <<<rows, 32, 0, stream>>>(weights, input, output, k);
+    } else if (tokens == 1 && k % (32 * 8 * 5) == 0) {
+      mul_mat_vec_q8_ahead<5, true>
+          <<<rows, 32, 0, stream>>>(weights, input, output, k);
+    } else if (tokens == 1 && k % (32 * 8 * 4) == 0) {
+      mul_mat_vec_q8_ahead<4, true>
+          <<<rows, 32, 0, stream>>>(weights, input, output, k);
+    } else if (tokens > 1) {
+      mul_mat_vec_q8<tokens, false, 1, false, true, true>
+          <<<rows, 32, 0, stream>>>(weights, nullptr, input, output, k, rows,
+                                    input_stride);
+    } else {
+      mul_mat_vec_q8<tokens, false, 1, false, false, true>
+          <<<rows, 32, 0, stream>>>(weights, nullptr, input, output, k, rows,
+                                    input_stride);
+    }
+    return;
+  }
+  if constexpr (tokens == 2 || tokens == 3) {
+    if (gate && k == 2048 && rows == 512 && input_stride == 64 &&
+        is_gfx1151_wave32()) {
+      mul_mat_q8_gate_pair<tokens>
+          <<<rows / 2, 128, 0, stream>>>(weights, gate, input, output);
       return;
     }
-    if constexpr (tokens == 2 || tokens == 3) {
-        if (gate && k == 2048 && rows == 512 && input_stride == 64 &&
-            is_gfx1151_wave32()) {
-            mul_mat_q8_gate_pair<tokens><<<rows / 2, 128, 0, stream>>>(
-                weights, gate, input, output);
-            return;
-        }
-    }
-    if (gate && tokens > 1) {
-        const int group = Q8DenseRows();
-        if (group == 2) {
-            launch_q8_rows<tokens, 2, true>(weights, gate, input, output, k,
-                                            rows, input_stride, stream);
-        } else if (group == 4) {
-            launch_q8_rows<tokens, 4, true>(weights, gate, input, output, k,
-                                            rows, input_stride, stream);
-        } else {
-            mul_mat_vec_q8<tokens, true, 1, false, true><<<rows, 32, 0, stream>>>(
-                weights, gate, input, output, k, rows, input_stride);
-        }
-    } else if (gate) {
-        mul_mat_vec_q8<tokens, true><<<rows, 32, 0, stream>>>(
-            weights, gate, input, output, k, rows, input_stride);
-    } else if (tokens == 1 && rows <= 64 && k % (32 * 8 * 20) == 0) {
-        // Few rows cannot hide a lane's load latency behind other waves.
-        mul_mat_vec_q8_ahead<20><<<rows, 32, 0, stream>>>(weights, input,
-                                                          output, k);
-    } else if (tokens == 1 && k % (32 * 8 * 5) == 0) {
-        // One decode row: five (K 2560) or four (K 6144) of a lane's
-        // iterations in flight. The plain loop leaves these row counts
-        // waiting on single loads, also from the MALL prefetch.
-        mul_mat_vec_q8_ahead<5><<<rows, 32, 0, stream>>>(weights, input,
-                                                         output, k);
-    } else if (tokens == 1 && k % (32 * 8 * 4) == 0) {
-        mul_mat_vec_q8_ahead<4><<<rows, 32, 0, stream>>>(weights, input,
-                                                         output, k);
-    } else if (tokens > 1) {
-        const int group = Q8DenseRows();
-        if (group == 2) {
-            launch_q8_rows<tokens, 2, false>(weights, nullptr, input, output, k,
-                                             rows, input_stride, stream);
-        } else if (group == 4) {
-            launch_q8_rows<tokens, 4, false>(weights, nullptr, input, output, k,
-                                             rows, input_stride, stream);
-        } else {
-            mul_mat_vec_q8<tokens, false, 1, false, true><<<rows, 32, 0, stream>>>(
-                weights, nullptr, input, output, k, rows, input_stride);
-        }
+  }
+  if (gate && tokens > 1) {
+    const int group = Q8DenseRows();
+    if (group == 2) {
+      launch_q8_rows<tokens, 2, true>(weights, gate, input, output, k, rows,
+                                      input_stride, stream);
+    } else if (group == 4) {
+      launch_q8_rows<tokens, 4, true>(weights, gate, input, output, k, rows,
+                                      input_stride, stream);
     } else {
-        mul_mat_vec_q8<tokens, false><<<rows, 32, 0, stream>>>(
-            weights, nullptr, input, output, k, rows, input_stride);
+      mul_mat_vec_q8<tokens, true, 1, false, true><<<rows, 32, 0, stream>>>(
+          weights, gate, input, output, k, rows, input_stride);
     }
+  } else if (gate) {
+    mul_mat_vec_q8<tokens, true><<<rows, 32, 0, stream>>>(
+        weights, gate, input, output, k, rows, input_stride);
+  } else if (tokens == 1 && rows <= 64 && k % (32 * 8 * 20) == 0) {
+    // Few rows cannot hide a lane's load latency behind other waves.
+    mul_mat_vec_q8_ahead<20>
+        <<<rows, 32, 0, stream>>>(weights, input, output, k);
+  } else if (tokens == 1 && k % (32 * 8 * 5) == 0) {
+    // One decode row: five (K 2560) or four (K 6144) of a lane's
+    // iterations in flight. The plain loop leaves these row counts
+    // waiting on single loads, also from the MALL prefetch.
+    Track(progress, rows, [&](auto tracked) {
+      mul_mat_vec_q8_ahead<5, false, decltype(tracked)>
+          <<<rows, 32, 0, stream>>>(weights, input, output, k, tracked);
+    });
+  } else if (tokens == 1 && k % (32 * 8 * 4) == 0) {
+    Track(progress, rows, [&](auto tracked) {
+      mul_mat_vec_q8_ahead<4, false, decltype(tracked)>
+          <<<rows, 32, 0, stream>>>(weights, input, output, k, tracked);
+    });
+  } else if (tokens > 1) {
+    const int group = Q8DenseRows();
+    if (group == 2) {
+      launch_q8_rows<tokens, 2, false>(weights, nullptr, input, output, k, rows,
+                                       input_stride, stream);
+    } else if (group == 4) {
+      launch_q8_rows<tokens, 4, false>(weights, nullptr, input, output, k, rows,
+                                       input_stride, stream);
+    } else {
+      Track(progress, rows, [&](auto tracked) {
+        mul_mat_vec_q8<tokens, false, 1, false, true, false, decltype(tracked)>
+            <<<rows, 32, 0, stream>>>(weights, nullptr, input, output, k, rows,
+                                      input_stride, tokens, tracked);
+      });
+    }
+  } else {
+    mul_mat_vec_q8<tokens, false><<<rows, 32, 0, stream>>>(
+        weights, nullptr, input, output, k, rows, input_stride);
+  }
 }
 
 template<int waves, bool has_gate = false>
@@ -2422,7 +2490,8 @@ static int Q8MatrixMinTokens() {
 void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
                              const block_q8_1* input, float* output, int k,
                              int rows, int tokens, int input_stride,
-                             hipStream_t stream) {
+                             hipStream_t stream,
+                             qwen4exp_mmq_progress* progress) {
   // Every ungated projection of at least 256 rows (k is a multiple of QK8_0)
   // keeps the eight-row vector arithmetic in the integer matrix tiles.
   const bool matrix_shape = rows >= 256 && k % QK8_0 == 0;
@@ -2493,34 +2562,41 @@ void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
   }
   switch (tokens) {
     case 1:
-      launch_q8<1>(weights, gate, input, output, k, rows, input_stride, stream);
+      launch_q8<1>(weights, gate, input, output, k, rows, input_stride, stream,
+                   progress);
       break;
     case 2:
-      launch_q8<2>(weights, gate, input, output, k, rows, input_stride, stream);
+      launch_q8<2>(weights, gate, input, output, k, rows, input_stride, stream,
+                   progress);
       break;
     case 3:
-      launch_q8<3>(weights, gate, input, output, k, rows, input_stride, stream);
+      launch_q8<3>(weights, gate, input, output, k, rows, input_stride, stream,
+                   progress);
       break;
     case 4:
-      launch_q8<4>(weights, gate, input, output, k, rows, input_stride, stream);
+      launch_q8<4>(weights, gate, input, output, k, rows, input_stride, stream,
+                   progress);
       break;
     case 5:
-      launch_q8<5>(weights, gate, input, output, k, rows, input_stride, stream);
+      launch_q8<5>(weights, gate, input, output, k, rows, input_stride, stream,
+                   progress);
       break;
     case 6:
-      launch_q8<6>(weights, gate, input, output, k, rows, input_stride, stream);
+      launch_q8<6>(weights, gate, input, output, k, rows, input_stride, stream,
+                   progress);
       break;
     case 7:
-      launch_q8<7>(weights, gate, input, output, k, rows, input_stride, stream);
+      launch_q8<7>(weights, gate, input, output, k, rows, input_stride, stream,
+                   progress);
       break;
     case 8:
-      launch_q8<8>(weights, gate, input, output, k, rows, input_stride, stream);
+      launch_q8<8>(weights, gate, input, output, k, rows, input_stride, stream,
+                   progress);
       break;
     default:
       GGML_ABORT("invalid vector batch width");
   }
 }
-
 
 void mul_mat_vec_q8p_dispatch(const void* weights, const block_q8_1* input,
                               float* output, int k, int rows, int tokens,
@@ -2595,160 +2671,162 @@ template<ggml_type type, int rows_per_wave = 2>
 static void launch_moe(const void* weights, const block_q8_1* input,
                        const int32_t* ids, float* output, int k, int rows,
                        int tokens, int experts_used, int input_stride,
-                       hipStream_t stream,
-                       const int32_t* dst_slots = nullptr) {
+                       hipStream_t stream, const int32_t* dst_slots = nullptr,
+                       qwen4exp_mmq_progress* progress = nullptr) {
   GGML_ASSERT(k % ggml_blck_size(type) == 0 && rows > 0);
   GGML_ASSERT(tokens > 0);
   const int block_tokens = std::min(tokens, mmvq_moe_max_batch(type));
   const int row_stride = k / ggml_blck_size(type);
-  mul_mat_vec_q_moe<type, rows_per_wave>
-      <<<dim3((rows + rows_per_wave - 1) / rows_per_wave, experts_used,
-              (tokens + block_tokens - 1) / block_tokens),
-         dim3(32, block_tokens), 0, stream>>>(
-          weights, input, ids, output, k, rows, row_stride, input_stride,
-          rows * experts_used, rows * row_stride, rows, tokens, experts_used,
-          nullptr, dst_slots);
+  const dim3 grid((rows + rows_per_wave - 1) / rows_per_wave, experts_used,
+                  (tokens + block_tokens - 1) / block_tokens);
+  Track(progress, grid.x * grid.y * grid.z, [&](auto tracked) {
+    mul_mat_vec_q_moe<type, rows_per_wave, false, decltype(tracked)>
+        <<<grid, dim3(32, block_tokens), 0, stream>>>(
+            weights, input, ids, output, k, rows, row_stride, input_stride,
+            rows * experts_used, rows * row_stride, rows, tokens, experts_used,
+            nullptr, dst_slots, MoeDownQ8{}, tracked);
+  });
 }
 
 void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
-                             const block_q8_1* input, const int32_t* ids, float* output,
-                             int k, int rows, int tokens, int experts_used,
-                             int input_stride, hipStream_t stream,
-                             const int32_t* dst_slots) {
-    // dst_slots (expert-ordered slot rows) is only used by the down view.
-    const bool down_view = qwen4exp_mmq_moe_down_view(k) && experts_used == 1 &&
-                           tokens > 1;
-    GGML_ASSERT(!dst_slots ||
-                (down_view &&
-                 (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
-                  type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
-                  type == GGML_TYPE_Q4_K)));
-    switch (type) {
-        case GGML_TYPE_Q5_1:
-          // Down projection slots have independent inputs. Wider row tiles
-          // reuse each short input without changing its dot-product sum.
-          if (down_view) {
-            if (tokens > 20) {
-              launch_moe<GGML_TYPE_Q5_1, 8>(
-                  weights, input, ids, output, k, rows, tokens, experts_used,
-                  input_stride, stream, dst_slots);
-            } else {
-              launch_moe<GGML_TYPE_Q5_1, 4>(
-                  weights, input, ids, output, k, rows, tokens, experts_used,
-                  input_stride, stream, dst_slots);
-            }
-            break;
-          }
-            launch_moe<GGML_TYPE_Q5_1>(weights, input, ids, output, k, rows, tokens,
-                                          experts_used, input_stride, stream);
-            break;
-        case GGML_TYPE_Q8_0:
-          // Down projection slots have independent inputs. Four rows (eight
-          // past 64 slots: paired multi-session chunks, DFlash2 blocks) reuse
-          // each short input across more weights without changing its sum.
-          if (down_view) {
-            if (tokens > 64) {
-              launch_moe<GGML_TYPE_Q8_0, 8>(weights, input, ids, output, k,
-                                            rows, tokens, experts_used,
-                                            input_stride, stream, dst_slots);
-              break;
-            }
-            launch_moe<GGML_TYPE_Q8_0, 4>(weights, input, ids, output, k, rows,
-                                          tokens, experts_used, input_stride,
-                                          stream, dst_slots);
-            break;
-          }
-            launch_moe<GGML_TYPE_Q8_0>(weights, input, ids, output, k, rows, tokens,
-                                          experts_used, input_stride, stream);
-            break;
-        case GGML_TYPE_Q4_K:
-          if (down_view) {
-            launch_moe<GGML_TYPE_Q4_K, 4>(weights, input, ids, output, k, rows,
-                                          tokens, experts_used, input_stride,
-                                          stream, dst_slots);
-            break;
-          }
-            launch_moe<GGML_TYPE_Q4_K>(weights, input, ids, output, k, rows, tokens,
-                                          experts_used, input_stride, stream);
-            break;
-        case GGML_TYPE_Q5_K:
-          if (down_view) {
-            launch_moe<GGML_TYPE_Q5_K, 4>(weights, input, ids, output, k, rows,
-                                          tokens, experts_used, input_stride,
-                                          stream, dst_slots);
-            break;
-          }
-            launch_moe<GGML_TYPE_Q5_K>(weights, input, ids, output, k, rows, tokens,
-                                          experts_used, input_stride, stream);
-            break;
-        case GGML_TYPE_Q6_K:
-          // The model file's Q6_K down projections (Qwen4-35B-A3B).
-          if (down_view) {
-            launch_moe<GGML_TYPE_Q6_K, 4>(weights, input, ids, output, k, rows,
-                                          tokens, experts_used, input_stride,
-                                          stream, dst_slots);
-            break;
-          }
-          launch_moe<GGML_TYPE_Q6_K>(weights, input, ids, output, k, rows,
-                                     tokens, experts_used, input_stride, stream);
+                              const block_q8_1* input, const int32_t* ids,
+                              float* output, int k, int rows, int tokens,
+                              int experts_used, int input_stride,
+                              hipStream_t stream, const int32_t* dst_slots,
+                              qwen4exp_mmq_progress* progress) {
+  // dst_slots (expert-ordered slot rows) is only used by the down view.
+  const bool down_view =
+      qwen4exp_mmq_moe_down_view(k) && experts_used == 1 && tokens > 1;
+  GGML_ASSERT(!dst_slots ||
+              (down_view && (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
+                             type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+                             type == GGML_TYPE_Q4_K)));
+  switch (type) {
+    case GGML_TYPE_Q5_1:
+      // Down projection slots have independent inputs. Wider row tiles
+      // reuse each short input without changing its dot-product sum.
+      if (down_view) {
+        if (tokens > 20) {
+          launch_moe<GGML_TYPE_Q5_1, 8>(weights, input, ids, output, k, rows,
+                                        tokens, experts_used, input_stride,
+                                        stream, dst_slots, progress);
+        } else {
+          launch_moe<GGML_TYPE_Q5_1, 4>(weights, input, ids, output, k, rows,
+                                        tokens, experts_used, input_stride,
+                                        stream, dst_slots, progress);
+        }
+        break;
+      }
+      launch_moe<GGML_TYPE_Q5_1>(weights, input, ids, output, k, rows, tokens,
+                                 experts_used, input_stride, stream, nullptr,
+                                 progress);
+      break;
+    case GGML_TYPE_Q8_0:
+      // Down projection slots have independent inputs. Four rows (eight
+      // past 64 slots: paired multi-session chunks, DFlash2 blocks) reuse
+      // each short input across more weights without changing its sum.
+      if (down_view) {
+        if (tokens > 64) {
+          launch_moe<GGML_TYPE_Q8_0, 8>(weights, input, ids, output, k, rows,
+                                        tokens, experts_used, input_stride,
+                                        stream, dst_slots, progress);
           break;
-        case GGML_TYPE_IQ4_XS:
-          launch_moe<GGML_TYPE_IQ4_XS>(weights, input, ids, output, k, rows,
-                                       tokens, experts_used, input_stride,
-                                       stream);
-          break;
-        case GGML_TYPE_IQ2_XXS:
-          if (k == 512 && dst_slots == nullptr &&
-              mmvq_launch_moe_iq_down_pairs_if_enabled(
-                  GGML_TYPE_IQ2_XXS, weights, input, ids, output, rows, tokens,
-                  experts_used, input_stride, stream))
-            break;
-          launch_moe<GGML_TYPE_IQ2_XXS>(weights, input, ids, output, k, rows,
+        }
+        launch_moe<GGML_TYPE_Q8_0, 4>(weights, input, ids, output, k, rows,
                                       tokens, experts_used, input_stride,
-                                      stream);
-          break;
-        case GGML_TYPE_IQ2_XS:
-          if (k == 512 && dst_slots == nullptr &&
-              mmvq_launch_moe_iq_down_pairs_if_enabled(
-                  GGML_TYPE_IQ2_XS, weights, input, ids, output, rows, tokens,
-                  experts_used, input_stride, stream))
-            break;
-          launch_moe<GGML_TYPE_IQ2_XS>(weights, input, ids, output, k, rows,
+                                      stream, dst_slots, progress);
+        break;
+      }
+      launch_moe<GGML_TYPE_Q8_0>(weights, input, ids, output, k, rows, tokens,
+                                 experts_used, input_stride, stream, nullptr,
+                                 progress);
+      break;
+    case GGML_TYPE_Q4_K:
+      if (down_view) {
+        launch_moe<GGML_TYPE_Q4_K, 4>(weights, input, ids, output, k, rows,
                                       tokens, experts_used, input_stride,
-                                      stream);
-          break;
-        case GGML_TYPE_IQ2_S:
-          if (k == 512 && dst_slots == nullptr &&
-              mmvq_launch_moe_iq_down_pairs_if_enabled(
-                  GGML_TYPE_IQ2_S, weights, input, ids, output, rows, tokens,
-                  experts_used, input_stride, stream))
-            break;
-          launch_moe<GGML_TYPE_IQ2_S>(weights, input, ids, output, k, rows,
+                                      stream, dst_slots);
+        break;
+      }
+      launch_moe<GGML_TYPE_Q4_K>(weights, input, ids, output, k, rows, tokens,
+                                 experts_used, input_stride, stream, nullptr,
+                                 progress);
+      break;
+    case GGML_TYPE_Q5_K:
+      if (down_view) {
+        launch_moe<GGML_TYPE_Q5_K, 4>(weights, input, ids, output, k, rows,
                                       tokens, experts_used, input_stride,
-                                      stream);
-          break;
-        case GGML_TYPE_IQ3_XXS:
-          if (k == 512 && dst_slots == nullptr &&
-              mmvq_launch_moe_iq_down_pairs_if_enabled(
-                  GGML_TYPE_IQ3_XXS, weights, input, ids, output, rows, tokens,
-                  experts_used, input_stride, stream))
-            break;
-          launch_moe<GGML_TYPE_IQ3_XXS>(weights, input, ids, output, k, rows,
+                                      stream, dst_slots, progress);
+        break;
+      }
+      launch_moe<GGML_TYPE_Q5_K>(weights, input, ids, output, k, rows, tokens,
+                                 experts_used, input_stride, stream, nullptr,
+                                 progress);
+      break;
+    case GGML_TYPE_Q6_K:
+      // The model file's Q6_K down projections (Qwen4-35B-A3B).
+      if (down_view) {
+        launch_moe<GGML_TYPE_Q6_K, 4>(weights, input, ids, output, k, rows,
                                       tokens, experts_used, input_stride,
-                                      stream);
-          break;
-        case GGML_TYPE_IQ3_S:
-          if (k == 512 && dst_slots == nullptr &&
-              mmvq_launch_moe_iq_down_pairs_if_enabled(
-                  GGML_TYPE_IQ3_S, weights, input, ids, output, rows, tokens,
-                  experts_used, input_stride, stream))
-            break;
-          launch_moe<GGML_TYPE_IQ3_S>(weights, input, ids, output, k, rows,
-                                      tokens, experts_used, input_stride,
-                                      stream);
-          break;
-        default: GGML_ABORT("unsupported vector weight format");
-    }
+                                      stream, dst_slots, progress);
+        break;
+      }
+      launch_moe<GGML_TYPE_Q6_K>(weights, input, ids, output, k, rows, tokens,
+                                 experts_used, input_stride, stream, nullptr,
+                                 progress);
+      break;
+    case GGML_TYPE_IQ4_XS:
+      launch_moe<GGML_TYPE_IQ4_XS>(weights, input, ids, output, k, rows, tokens,
+                                   experts_used, input_stride, stream);
+      break;
+    case GGML_TYPE_IQ2_XXS:
+      if (k == 512 && dst_slots == nullptr &&
+          mmvq_launch_moe_iq_down_pairs_if_enabled(
+              GGML_TYPE_IQ2_XXS, weights, input, ids, output, rows, tokens,
+              experts_used, input_stride, stream))
+        break;
+      launch_moe<GGML_TYPE_IQ2_XXS>(weights, input, ids, output, k, rows,
+                                    tokens, experts_used, input_stride, stream);
+      break;
+    case GGML_TYPE_IQ2_XS:
+      if (k == 512 && dst_slots == nullptr &&
+          mmvq_launch_moe_iq_down_pairs_if_enabled(
+              GGML_TYPE_IQ2_XS, weights, input, ids, output, rows, tokens,
+              experts_used, input_stride, stream))
+        break;
+      launch_moe<GGML_TYPE_IQ2_XS>(weights, input, ids, output, k, rows, tokens,
+                                   experts_used, input_stride, stream);
+      break;
+    case GGML_TYPE_IQ2_S:
+      if (k == 512 && dst_slots == nullptr &&
+          mmvq_launch_moe_iq_down_pairs_if_enabled(
+              GGML_TYPE_IQ2_S, weights, input, ids, output, rows, tokens,
+              experts_used, input_stride, stream))
+        break;
+      launch_moe<GGML_TYPE_IQ2_S>(weights, input, ids, output, k, rows, tokens,
+                                  experts_used, input_stride, stream);
+      break;
+    case GGML_TYPE_IQ3_XXS:
+      if (k == 512 && dst_slots == nullptr &&
+          mmvq_launch_moe_iq_down_pairs_if_enabled(
+              GGML_TYPE_IQ3_XXS, weights, input, ids, output, rows, tokens,
+              experts_used, input_stride, stream))
+        break;
+      launch_moe<GGML_TYPE_IQ3_XXS>(weights, input, ids, output, k, rows,
+                                    tokens, experts_used, input_stride, stream);
+      break;
+    case GGML_TYPE_IQ3_S:
+      if (k == 512 && dst_slots == nullptr &&
+          mmvq_launch_moe_iq_down_pairs_if_enabled(
+              GGML_TYPE_IQ3_S, weights, input, ids, output, rows, tokens,
+              experts_used, input_stride, stream))
+        break;
+      launch_moe<GGML_TYPE_IQ3_S>(weights, input, ids, output, k, rows, tokens,
+                                  experts_used, input_stride, stream);
+      break;
+    default:
+      GGML_ABORT("unsupported vector weight format");
+  }
 }
 
 template<ggml_type type>
@@ -2771,7 +2849,7 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
                            int32_t* groups, float* output, int k, int rows,
                            int tokens, int experts_used, int input_stride,
                            hipStream_t stream, MoeDownQ8 down_q8,
-                           bool groups_ready) {
+                           bool groups_ready, qwen4exp_mmq_progress* progress) {
   GGML_ASSERT(down_q8.y == nullptr ||
               (tokens == 1 && rows % QK8_1 == 0 && down_q8.counters &&
                down_q8.sorted_ids && down_q8.slot_of_rank &&
@@ -2811,56 +2889,56 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
           type == GGML_TYPE_Q4_K && tokens >= 3 && !reuse);
     switch (type) {
       case GGML_TYPE_Q4_K:
-        launch_moe_grouped<GGML_TYPE_Q4_K>(gate, up, input, routing, output,
-                                           k, rows, tokens, experts_used,
-                                           input_stride, stream, reuse);
+        launch_moe_grouped<GGML_TYPE_Q4_K>(
+            gate, up, input, routing, output, k, rows, tokens, experts_used,
+            input_stride, stream, reuse, progress);
         break;
       case GGML_TYPE_Q8_0:
-        launch_moe_grouped<GGML_TYPE_Q8_0>(gate, up, input, groups, output, k,
-                                           rows, tokens, experts_used,
-                                           input_stride, stream);
+        launch_moe_grouped<GGML_TYPE_Q8_0>(
+            gate, up, input, groups, output, k, rows, tokens, experts_used,
+            input_stride, stream, false, progress);
         break;
       case GGML_TYPE_Q5_K:
-        launch_moe_grouped<GGML_TYPE_Q5_K>(gate, up, input, routing, output,
-                                           k, rows, tokens, experts_used,
-                                           input_stride, stream, reuse);
+        launch_moe_grouped<GGML_TYPE_Q5_K>(
+            gate, up, input, routing, output, k, rows, tokens, experts_used,
+            input_stride, stream, reuse, progress);
         break;
       case GGML_TYPE_Q6_K:
-        launch_moe_grouped<GGML_TYPE_Q6_K>(gate, up, input, groups, output, k,
-                                           rows, tokens, experts_used,
-                                           input_stride, stream);
+        launch_moe_grouped<GGML_TYPE_Q6_K>(
+            gate, up, input, groups, output, k, rows, tokens, experts_used,
+            input_stride, stream, false, progress);
         break;
       case GGML_TYPE_IQ4_XS:
-        launch_moe_grouped<GGML_TYPE_IQ4_XS>(gate, up, input, groups, output,
-                                            k, rows, tokens, experts_used,
-                                            input_stride, stream);
+        launch_moe_grouped<GGML_TYPE_IQ4_XS>(
+            gate, up, input, groups, output, k, rows, tokens, experts_used,
+            input_stride, stream, false, progress);
         break;
       // GSQ-RCO's IQ experts: the grouped kernel takes each format's traits,
       // so gate and up share one Q8_1 read of the batch's activations.
       case GGML_TYPE_IQ2_XXS:
-        launch_moe_grouped<GGML_TYPE_IQ2_XXS>(gate, up, input, groups, output,
-                                              k, rows, tokens, experts_used,
-                                              input_stride, stream);
+        launch_moe_grouped<GGML_TYPE_IQ2_XXS>(
+            gate, up, input, groups, output, k, rows, tokens, experts_used,
+            input_stride, stream, false, progress);
         break;
       case GGML_TYPE_IQ2_XS:
-        launch_moe_grouped<GGML_TYPE_IQ2_XS>(gate, up, input, groups, output,
-                                             k, rows, tokens, experts_used,
-                                             input_stride, stream);
+        launch_moe_grouped<GGML_TYPE_IQ2_XS>(
+            gate, up, input, groups, output, k, rows, tokens, experts_used,
+            input_stride, stream, false, progress);
         break;
       case GGML_TYPE_IQ2_S:
-        launch_moe_grouped<GGML_TYPE_IQ2_S>(gate, up, input, groups, output, k,
-                                            rows, tokens, experts_used,
-                                            input_stride, stream);
+        launch_moe_grouped<GGML_TYPE_IQ2_S>(
+            gate, up, input, groups, output, k, rows, tokens, experts_used,
+            input_stride, stream, false, progress);
         break;
       case GGML_TYPE_IQ3_XXS:
-        launch_moe_grouped<GGML_TYPE_IQ3_XXS>(gate, up, input, groups, output,
-                                              k, rows, tokens, experts_used,
-                                              input_stride, stream);
+        launch_moe_grouped<GGML_TYPE_IQ3_XXS>(
+            gate, up, input, groups, output, k, rows, tokens, experts_used,
+            input_stride, stream, false, progress);
         break;
       case GGML_TYPE_IQ3_S:
-        launch_moe_grouped<GGML_TYPE_IQ3_S>(gate, up, input, groups, output, k,
-                                            rows, tokens, experts_used,
-                                            input_stride, stream);
+        launch_moe_grouped<GGML_TYPE_IQ3_S>(
+            gate, up, input, groups, output, k, rows, tokens, experts_used,
+            input_stride, stream, false, progress);
         break;
       default:
         GGML_ABORT("unsupported gated vector weight format");

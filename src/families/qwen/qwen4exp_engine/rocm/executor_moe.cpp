@@ -505,13 +505,32 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       AssignError(error_msg, "routed expert vector projections failed");
       return false;
     }
+    if (step_reader_.active() && OneExpertLaunch(l, n_tokens)) {
+      std::uint32_t units = 0;
+      const std::uint32_t* taken = qwen4exp_mmq_moe_one_launch_taken(
+          static_cast<const std::uint32_t*>(moe_down_q8_state_),
+          static_cast<int>(n_tokens), &units);
+      const std::size_t expert =
+          (WeightBytes(l.ffn_gate_exps) + WeightBytes(l.ffn_up_exps) +
+           WeightBytes(l.ffn_down_exps)) /
+          l.ffn_gate_exps.experts;
+      step_reader_.Counts(taken, units, slots * expert, false);
+    }
     if (lora)
       AddLoraSlots(*lora, s_.gate_e, s_.down_e, slots, s_.ids);
   } else {
-    if (!gated_ready_ &&
-        !GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, s_.ids, s_.gate_e,
-                      n_tokens, used, error_msg)) {
-      return false;
+    const auto expert_bytes = [](const DeviceTensor& w) {
+      return w.rows * core::QuantizedRowBytes(w.type, w.cols);
+    };
+    if (!gated_ready_) {
+      auto* const launch = TrackLaunch();
+      if (!GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, s_.ids, s_.gate_e,
+                        n_tokens, used, error_msg, launch)) {
+        return false;
+      }
+      TrackedReads(launch, nullptr,
+                   slots * (expert_bytes(l.ffn_gate_exps) +
+                            expert_bytes(l.ffn_up_exps)));
     }
     // The routed gate left its masks at the start of up_e. The second
     // half has 1024 bytes per slot, enough for a 576-byte Q8_1 row.
@@ -526,9 +545,13 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
         AssignError(error_msg, "grouped down projection failed");
         return false;
       }
-    } else if (!down_ready_ && !Experts(down, s_.gate_e, s_.ids, s_.down_e,
-                                        slots, 1, n_tokens, error_msg)) {
-      return false;
+    } else if (!down_ready_) {
+      auto* const launch = TrackLaunch();
+      if (!Experts(down, s_.gate_e, s_.ids, s_.down_e, slots, 1, n_tokens,
+                   error_msg, launch)) {
+        return false;
+      }
+      TrackedReads(launch, nullptr, slots * expert_bytes(down));
     }
     if (lora)
       AddLoraSlots(*lora, s_.gate_e, s_.down_e, slots, s_.ids);

@@ -290,16 +290,20 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       const auto* input = split ? ReadyQ8(x, n_tokens, w.cols) : nullptr;
       if (input) {
         const auto prefix = w.rows - GdnZTail::kRows;
+        const std::size_t row_bytes = core::QuantizedRowBytes(w.type, w.cols);
+        auto* const launch = TrackLaunch();
         if (qwen4exp_mmq_q8_0_dense_vec_preq(w.data, nullptr, input, s_.qkvz,
-                                             prefix, n_tokens, w.cols,
-                                             stream_)) {
+                                             prefix, n_tokens, w.cols, stream_,
+                                             launch)) {
           AssignError(error_msg, "Q8_0 QKV/Z prefix projection failed");
           return false;
         }
+        TrackedReads(launch, w.data, prefix * row_bytes);
         qkv_stride = z_stride = prefix;
-        tail = {static_cast<const std::byte*>(w.data) +
-                    prefix * core::QuantizedRowBytes(w.type, w.cols),
+        tail = {static_cast<const std::byte*>(w.data) + prefix * row_bytes,
                 input, s_.qkvz + n_tokens * prefix};
+        // The recurrence beside them takes the rest.
+        step_reader_.Reads(tail.weights, GdnZTail::kRows * row_bytes);
       } else if (!Dense(w, x, s_.qkvz, n_tokens, error_msg)) {
         return false;
       }
