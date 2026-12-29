@@ -140,7 +140,8 @@ bool DefaultStages::MoeDefersEpilogue(const StageContext& ctx) const {
   const auto& e = *impl_->executor;
   return !e.KeepsOutputs() &&
          (e.WmmaExperts(LayerAccess::Device(ctx.layer), ctx.n_tokens) ||
-          e.FusedMoeF32(LayerAccess::Device(ctx.layer), ctx.n_tokens));
+          e.FusedMoeF32(LayerAccess::Device(ctx.layer), ctx.n_tokens) ||
+          e.Int8Experts(LayerAccess::Device(ctx.layer)));
 }
 
 bool DefaultStages::MoeFfn(const StageContext& ctx, const MoeRouting& routing,

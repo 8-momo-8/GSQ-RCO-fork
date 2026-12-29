@@ -20,6 +20,7 @@ struct Executor::PinnedInputGuard {
       executor->defer_residual_ = false;
       executor->res_deferred_ = false;
       executor->moe_pending_ = false;
+      executor->moe_pending_f32_ = false;
       executor->moe_vec_pending_ = false;
       executor->DropReadyQ8();
     }

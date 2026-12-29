@@ -326,8 +326,12 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   if (!projections_ready && !convolved)
     AddMixerInputs(l, x, n_tokens, LoraRegime(n_tokens));
   if (project_output && !PrefetchOutputEarly(l.ssm_in, n_tokens))
-    Prefetch(n_tokens, &l.ssm_out,
-             n_tokens == 1 ? kPrefetchOutputBytes : kPrefetchRowsOutputBytes);
+    Prefetch(
+        n_tokens, &l.ssm_out,
+        n_tokens == 1 || l.ssm_out.c12 ? kPrefetchOutputBytes
+                                       : kPrefetchRowsOutputBytes,
+        nullptr, 0,
+        n_tokens == 1 && l.ssm_out.c12 ? kPrefetchBf16Blocks : kPrefetchBlocks);
   // GatedDeltaNet runs a decode pass's alpha/beta projection itself, inside
   // its fused launch where it has one.
   GdnAlphaBeta alpha_beta;

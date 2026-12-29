@@ -207,7 +207,7 @@ __launch_bounds__(64) static __global__
         }
       } else if constexpr (type == GGML_TYPE_Q8_0 && !single_request) {
         int v[row_tile][vdr];
-        float d0[row_tile];
+        half d0[row_tile];
 #pragma unroll
         for (int r = 0; r < row_tile; ++r) {
           const block_q8_0* b =
@@ -227,15 +227,10 @@ __launch_bounds__(64) static __global__
 #pragma unroll
           for (int i = 0; i < vdr; ++i)
             u[i] = get_int_b4(x->qs, kqs + i);
-          const float d1 = __low2half(x->ds);
+          const half d1 = __low2half(x->ds);
 #pragma unroll
-          for (int r = 0; r < row_tile; ++r) {
-            int sumi = 0;
-#pragma unroll
-            for (int i = 0; i < vdr; ++i)
-              sumi = ggml_hip_dp4a(v[r][i], u[i], sumi);
-            sum[t][r] += (d0[r] * d1) * static_cast<float>(sumi);
-          }
+          for (int r = 0; r < row_tile; ++r)
+            sum[t][r] = Q8BlockDot(sum[t][r], v[r], u, d0[r], d1);
         }
       } else if constexpr (type == GGML_TYPE_IQ3_S && !single_request) {
         Iq3MoeFragment<type> w[row_tile];

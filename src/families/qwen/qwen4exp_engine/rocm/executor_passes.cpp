@@ -136,7 +136,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                        std::string* error_msg,
                        std::span<PrefillCheckpoint* const> checkpoints,
                        std::span<const std::int32_t> next,
-                       const ScreenPlan* plan_rows) const {
+                       const ScreenPlan* plan_rows,
+                       const HiddenSink* hidden) const {
   // s_.logits holds this pass's rows from here on (ScreenedPass).
   screened_rows_ = 0;
   session.screen_pass_ = 0;
@@ -156,6 +157,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const bool speculative =
       mode == ForwardMode::kVerify || mode == ForwardMode::kVerifyShared;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
+  hidden_pass_ = hidden != nullptr;
   selected_logits_ = nullptr;
   wide_rows_ = 0;
   DropReadyQ8();
@@ -222,6 +224,12 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       AssignError(error_msg, "token out of range");
       return false;
     }
+  }
+  if (hidden != nullptr &&
+      (mode != ForwardMode::kPrefill || lead != 0 || n_logits != 0 ||
+       !checkpoints.empty() || session.mtp_enabled_)) {
+    AssignError(error_msg, "this pass cannot return its hidden rows");
+    return false;
   }
   const std::uint32_t start_pos = session.position_;
   if (!session.CheckCancellation(error_msg))
@@ -499,7 +507,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
                          sparse, start_pos, graph ? graph_pool_grid : pool_grid,
                          first_layer, c.num_layers, error_msg, checkpoints,
-                         graph, shared ? session.mapped_frontier_ : nullptr) &&
+                         graph, shared ? session.mapped_frontier_ : nullptr,
+                         nullptr, nullptr, nullptr, 0, hidden) &&
              (plan == nullptr || n_logits == 0 ||
               ReadLoraStatus(s_.logits, n_logits, error_msg));
     };
@@ -621,16 +630,19 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   const auto mixed_ready = mixed_q8_ready_;
   const auto pending = pending_combine_;
   const auto moe_pending = moe_pending_;
+  const bool moe_pending_f32 = moe_pending_f32_;
   const auto defer = defer_residual_;
   const auto deferred = res_deferred_;
   const auto shexp_half = shexp_half_ready_;
   const auto selected = selected_logits_;
   const auto wide_rows = wide_rows_;
+  const bool hidden_pass = hidden_pass_;
   const auto prefetch_next = prefetch_next_;
   // A decode's Forward clears both on return.
   const bool prefetch_deferred = prefetch_deferred_;
   const auto routed_max_rows = routed_max_rows_;
   const auto routed_n_tiles = routed_n_tiles_;
+  const auto routed_int8_tiles = routed_int8_tiles_;
   const auto routed_wide_tiles = routed_wide_tiles_;
   const auto routed_down_tiles = routed_down_tiles_;
   const auto routed_iq_tiles = routed_iq_tiles_;
@@ -717,14 +729,17 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   mixed_q8_ready_ = mixed_ready;
   pending_combine_ = pending;
   moe_pending_ = moe_pending;
+  moe_pending_f32_ = moe_pending_f32;
   defer_residual_ = defer;
   res_deferred_ = deferred;
   shexp_half_ready_ = shexp_half;
   selected_logits_ = selected;
   wide_rows_ = wide_rows;
+  hidden_pass_ = hidden_pass;
   prefetch_next_ = prefetch_next;
   routed_max_rows_ = routed_max_rows;
   routed_n_tiles_ = routed_n_tiles;
+  routed_int8_tiles_ = routed_int8_tiles;
   routed_wide_tiles_ = routed_wide_tiles;
   routed_down_tiles_ = routed_down_tiles;
   routed_iq_tiles_ = routed_iq_tiles;
@@ -767,7 +782,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            bool embeddings_ready, float* shared_logits,
                            bool* normed_io, bool* res16_io,
                            const PreparedNpu* prepared,
-                           std::uint32_t token_offset) const {
+                           std::uint32_t token_offset,
+                           const HiddenSink* hidden) const {
   UseYarn(session);
   const Config& c = config();
   // The control block uploads on every range: two-bank prefill swaps in
@@ -828,7 +844,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
   } res16_scope{this, res16_io};
   const bool res16_pass = options_.bf16_prefill_residual && s_.res16 &&
-                          prefill_phase && WideProjections(n) && wide_mixer_ &&
+                          prefill_phase && wide_mixer_ &&
                           !prompt_layer_hook_ && !reduce_output_hook_;
   // A bank whose chain is not live must not inherit the other bank's
   // res16_live_: its first unnormed mixer would expand the wrong bank's
@@ -1034,7 +1050,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // the full attention row set.
     const bool last_attention = prefill_phase && !session.mtp_enabled_ &&
                                 il + 1 == c.num_layers && n_logits == 1 &&
-                                bank_checkpoints.empty();
+                                bank_checkpoints.empty() && hidden == nullptr;
     begin_stage();
     if (l.linear) {
       GdnCheckpoint capture;
@@ -1076,7 +1092,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // the wide arithmetic.
     const auto needed = std::max(96U, n_logits);
     const auto skipped = prefill_phase && !session.mtp_enabled_ &&
-                                 il + 1 == c.num_layers && n > needed
+                                 hidden == nullptr && il + 1 == c.num_layers &&
+                                 n > needed
                              ? (n - needed) / 128 * 128
                              : 0U;
     // Each row window's FFN combine reads the mixer write: give every one
@@ -1171,6 +1188,12 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     *normed_io = normed;
   if (end_layer < c.num_layers) {
     return true;
+  }
+  if (hidden != nullptr) {
+    return HcMix(model_->hc_head(), s_.res, false, s_.mixed, nullptr, n,
+                 error_msg) &&
+           (*hidden)({start_pos, n, c.hidden_size, s_.mixed, stream_},
+                     error_msg);
   }
   // The checkpoints' last rows and the requested tail share one head pass:
   // the head is bound by its 400 MB of weights, and each row's logits do
@@ -1338,7 +1361,8 @@ bool Executor::FfnOutput(const DeviceLayer& l, std::uint32_t rows,
   // experts) and the shared expert's tiled Q8 rows, or its F16 rows
   // too when its projections are BF16 ones uploaded as F16 (Q8_K_XL):
   // then the mixer writes F16 rows alone. Custom MoeFfn stages and
-  // shared gate and up updates can read the F32 rows directly.
+  // shared gate and up updates can read the F32 rows directly, and the
+  // routed Q4_K kernel's quantizer does.
   const bool shexp_half =
       l.shexp_gate.f16_projection && l.shexp_up.f16_projection &&
       l.shexp_down.f16_projection && DenseF16Route(l.shexp_gate, rows) &&
@@ -1349,7 +1373,8 @@ bool Executor::FfnOutput(const DeviceLayer& l, std::uint32_t rows,
                       ((l.shexp_gate.type == GgmlType::kQ8_0 &&
                         l.shexp_up.type == GgmlType::kQ8_0) ||
                        shexp_half) &&
-                      !HasSharedInputLora(l) && !FusedMoeF32(l, rows);
+                      !HasSharedInputLora(l) && !FusedMoeF32(l, rows) &&
+                      !Int8Experts(l);
   Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
           &l.hc_ffn);
   mix_next_ = &l.router;

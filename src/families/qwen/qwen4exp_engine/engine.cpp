@@ -308,7 +308,9 @@ std::shared_ptr<Model> Model::Load(
       [&](rocm::DeviceModel& planned) {
         configure_npu_prefill(planned.WantsNpu());
         m->Announce(planned, vocab);
-      });
+      },
+      m->builtin_traversal_ ? rocm::DeviceModel::RowUse::kBuiltinStages
+                            : rocm::DeviceModel::RowUse::kExtension);
   if (!m->device_) {
     return nullptr;
   }
@@ -475,11 +477,16 @@ void Model::Announce(rocm::DeviceModel& planned,
   ext::MemoryNeed announced{
       .weight_bytes = planned.held_bytes() + drafter.bytes() + vision_bytes,
       .managed_bytes = planned.planned_managed_bytes(),
-      .buffer_bytes = need.buffer_bytes + kRuntimeBytes,
+      .buffer_bytes =
+          need.buffer_bytes + kRuntimeBytes + options_.companion_bytes,
       .state_bytes = sessions * (need.session_bytes + drafter_state.bytes()),
       .host_bytes = need.host_bytes + drafter.host_bytes() +
                     sessions * need.session_host_bytes,
-      .growth_bytes = sessions * need.session_growth_bytes};
+      .growth_bytes =
+          sessions * need.session_growth_bytes +
+          rocm::Executor::PackGrowthBytes(
+              planned, exec, options_.pack_sessions, options_.pack_context,
+              0)};
   // The upload allocates by the decision that is announced here. Whatever else
   // finds the heap nearly full falls back to managed memory on its own, and
   // ext::CorrectManaged() tells it at ready.

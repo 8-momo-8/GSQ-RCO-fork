@@ -2056,6 +2056,11 @@ void CheckMarkedAdapter(q::Model& m, std::span<const Site> sites,
 
 void CheckUnsupportedInputs(q::Model& m, const std::filesystem::path& dir) {
   const auto& c = m.config();
+  auto& weights = q::LoraTestAccess::Weights(m);
+  const bool fused_beta_alpha =
+      !weights.layers.empty() &&
+      weights.layers.front().ssm_alpha.name.ends_with(
+          "ssm_beta_alpha.weight");
   const auto refused = dir / "fixture-unsupported.gguf";
   const auto reject = [&](std::string name, unsigned width,
                           bool experts = false) {
@@ -2086,11 +2091,12 @@ void CheckUnsupportedInputs(q::Model& m, const std::filesystem::path& dir) {
   }
   reject("ssm_alpha", c.ssm_num_v_heads);
   reject("ssm_beta", c.ssm_num_v_heads);
-  reject("ssm_beta_alpha", 2 * c.ssm_num_v_heads);
+  if (!fused_beta_alpha)
+    reject("ssm_beta_alpha", 2 * c.ssm_num_v_heads);
   for (const auto* role : {"ffn_gate_exps", "ffn_up_exps"})
     reject(role, c.expert_ff, true);
   // Mirror the binder's fallback when output.weight is absent.
-  auto& w = q::LoraTestAccess::Weights(m);
+  auto& w = weights;
   const auto head = w.output;
   w.output = w.token_embd;
   reject("output.weight", c.vocab_size);

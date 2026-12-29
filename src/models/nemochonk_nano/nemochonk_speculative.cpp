@@ -399,8 +399,10 @@ NemoChonkTargetExecutor::ForwardVerificationBatch(
     const auto m = executors[i]->VerifyScreen();
     screen = m ? std::optional<float>(std::min(*screen, *m)) : std::nullopt;
   }
-  shared_->engine().VerifyBatch(sessions, spans, shared_->verify_logits(),
-                                screen);
+  std::array<bool, Engine::kMaxVerifyBatch> lora_failed{};
+  shared_->engine().VerifyBatch(
+      sessions, spans, shared_->verify_logits(), screen,
+      std::span<bool>(lora_failed.data(), items.size()));
   // Every session's picks in one launch of each kind (guided ones choose on
   // the host, row by row).
   std::vector<CoupledPicker::Row> coupled;
@@ -408,12 +410,12 @@ NemoChonkTargetExecutor::ForwardVerificationBatch(
   for (std::size_t i = 0, row = 0; i < items.size(); ++i) {
     const auto* x = executors[i];
     for (std::size_t r = 0; r < ids[i].size(); ++r, ++row)
-      if (!x->guided_ && x->coupled_)
+      if (!lora_failed[i] && !x->guided_ && x->coupled_)
         coupled.push_back(
             {static_cast<int>(row),
              items[i].position + 1 + static_cast<std::uint32_t>(r),
              &*x->coupled_});
-    plain = plain || (!x->guided_ && !x->coupled_);
+    plain = plain || (!lora_failed[i] && !x->guided_ && !x->coupled_);
   }
   std::int32_t picked[Engine::kMaxBatchRows];
   float values[Engine::kMaxBatchRows];
@@ -434,16 +436,20 @@ NemoChonkTargetExecutor::ForwardVerificationBatch(
   for (std::size_t i = 0; i < items.size(); ++i) {
     auto* x = executors[i];
     const int n = static_cast<int>(items[i].tokens.size());
-    x->pending_ = Pending{.pos0 = items[i].position,
-                          .rows = n,
-                          .row0 = row0,
-                          .keep = 0,
-                          .screened = screen.has_value()};
-    x->last_row0_ = row0;
-    shared_->pending_.push_back(x);
+    if (lora_failed[i]) {
+      hip::ReportNonfiniteLora(items[i].failure);
+    } else {
+      x->pending_ = Pending{.pos0 = items[i].position,
+                            .rows = n,
+                            .row0 = row0,
+                            .keep = 0,
+                            .screened = screen.has_value()};
+      x->last_row0_ = row0;
+      shared_->pending_.push_back(x);
+    }
     row0 += n;
   }
-  ListRows(*shared_, executors);
+  ListRows(*shared_, shared_->pending_);
   speculative::TargetVerificationBatch result;
   result.physical_width = items.size();
   row0 = 0;
@@ -451,6 +457,10 @@ NemoChonkTargetExecutor::ForwardVerificationBatch(
     auto* x = executors[i];
     const int n = static_cast<int>(items[i].tokens.size());
     auto& chunk = result.chunks.emplace_back();
+    if (lora_failed[i]) {
+      row0 += n;
+      continue;
+    }
     try {
       const float* logits =
           shared_->verify_logits() + static_cast<std::size_t>(row0) * kVocabRow;
@@ -458,6 +468,11 @@ NemoChonkTargetExecutor::ForwardVerificationBatch(
           x->guided_ ? x->RowPredictions(logits, ids[i], items[i].position)
                      : x->CheckedPicks(logits, n, picked + row0, values + row0);
     } catch (const sampling::NonfiniteLogits&) {
+      // VerifyBatch recorded this lane before picking failed. Remove both
+      // records, or the next pass will wait for an Accept that cannot come.
+      shared_->engine().RejectVerification(x->session());
+      x->pending_.reset();
+      std::erase(shared_->pending_, x);
       if (items[i].failure == nullptr)
         throw;
       *items[i].failure = std::current_exception();
@@ -510,51 +525,9 @@ std::string_view NemoChonkTargetExecutor::DecodeToken(
 
 namespace {
 
-/// Context lookup: the shortest and longest suffix of the context that a
-/// lookup matches, and how far back it searches.
-constexpr std::size_t kLookupMinMatch = 8, kLookupMaxMatch = 32;
-constexpr std::size_t kLookupWindow = 16384;
-/// A match of at least kLookupLong tokens drafts up to `long_depth` tokens,
-/// a shorter one `depth`.
-constexpr std::size_t kLookupLong = 16;
-
-/// The `depth` tokens that followed the earlier occurrence of the longest
-/// suffix of `ctx` (kLookupMinMatch..kLookupMaxMatch tokens, the latest of
-/// equal ones), or none. Model-free drafts: exact verification keeps the
-/// output that of plain decoding.
-std::vector<sampling::TokenId> LookupDrafts(
-    std::span<const sampling::TokenId> ctx, std::size_t depth,
-    std::size_t long_depth) {
-  std::vector<sampling::TokenId> out;
-  const std::size_t n = ctx.size();
-  if (depth == 0 || n < kLookupMinMatch + depth + 1)
-    return out;
-  // Occurrence ending at i (exclusive) with depth tokens after it: i <= n -
-  // depth; the suffix itself ends at n.
-  const std::size_t lo = n > kLookupWindow ? n - kLookupWindow : 0;
-  std::size_t best_len = 0, best_end = 0;
-  for (std::size_t i = n - depth; i > lo + kLookupMinMatch - 1; --i) {
-    if (i == n || ctx[i - 1] != ctx[n - 1])
-      continue;
-    std::size_t len = 0;
-    const std::size_t limit = std::min({kLookupMaxMatch, i - lo});
-    while (len < limit && ctx[i - 1 - len] == ctx[n - 1 - len])
-      ++len;
-    if (len >= kLookupMinMatch && len > best_len) {
-      best_len = len;
-      best_end = i;
-      if (len == kLookupMaxMatch)
-        break;
-    }
-  }
-  if (best_len == 0)
-    return out;
-  const std::size_t take =
-      std::min(best_len >= kLookupLong ? long_depth : depth, n - best_end);
-  out.assign(ctx.begin() + static_cast<std::ptrdiff_t>(best_end),
-             ctx.begin() + static_cast<std::ptrdiff_t>(best_end + take));
-  return out;
-}
+/// The shortest context match that drafts in ProposeBatch: up to
+/// Engine::kDraftDepth tokens, and Engine::kLookupDepth from kCopySure on.
+constexpr std::size_t kLookupLeast = 8;
 
 }  // namespace
 
@@ -568,18 +541,14 @@ NemoChonkTargetExecutor::TryVerifyGreedyTree(sampling::TokenId current_token,
   if (budget < 4 || pos0 == 0 || s.mtp_rows() + 1 != pos0 ||
       pos0 + 4 > e.max_context())
     return std::nullopt;
-  // Defer to the wider lookup=7 chain when context lookup matches.
-  {
-    const auto hist = s.history();
-    if (hist.size() == pos0) {
-      std::vector<sampling::TokenId> ctx(hist.begin(), hist.end());
-      ctx.push_back(current_token);
-      if (!LookupDrafts(ctx, Engine::kDraftDepth, Engine::kLookupDepth).empty())
-        return std::nullopt;
-    }
-  }
+  // The session's known context and the current token.
+  ContextCopy copy;
+  if (const auto hist = s.history(); hist.size() == pos0)
+    copy = FindCopy(hist, static_cast<std::int32_t>(current_token),
+                    guide != nullptr ? kGuidedCopyLeast : kCopyLeast,
+                    Engine::kCopyDepth);
   const auto max_rows = static_cast<int>(
-      std::min<std::size_t>({static_cast<std::size_t>(Engine::kMaxVerifyRows),
+      std::min<std::size_t>({static_cast<std::size_t>(Engine::kMaxCopyRows),
                              budget, e.max_context() - pos0}));
   const auto tree = RunNemoChonkTreeStep(
       e, s, static_cast<std::int32_t>(current_token), shared_->verify_logits(),
@@ -595,7 +564,8 @@ NemoChonkTargetExecutor::TryVerifyGreedyTree(sampling::TokenId current_token,
       },
       [&](std::int32_t t) {
         return IsStopToken(static_cast<sampling::TokenId>(t));
-      });
+      },
+      copy);
   speculative::SpeculativeVerifier::StepResult result;
   result.draft_count = tree.draft_count;
   result.physical_width = 1;
@@ -663,8 +633,8 @@ int NemoChonkMtpDraftBackend::Begin(
   const std::size_t vocab = shared_->tokenizer().VocabSize();
   if (sampled)
     proposal.candidates_per_token = kSampledCandidates;
-  // A context lookup hit drafts without the MTP head. Sampled, each draft
-  // is a certain proposal (probability 1), so verification stays exact.
+  // A context match drafts without the MTP head. Sampled, each draft is a
+  // certain proposal (probability 1), so verification stays exact.
   // The session's known context and the current token.
   const auto hist = s.history();
   std::vector<sampling::TokenId> hit;
@@ -675,10 +645,12 @@ int NemoChonkMtpDraftBackend::Begin(
       hit.assign(forced.begin(), forced.end());
   }
   if (hit.empty() && hist.size() == current_pos) {
-    std::vector<sampling::TokenId> ctx(hist.begin(), hist.end());
-    ctx.push_back(prompt_tokens.back());
-    hit = LookupDrafts(ctx, at_most(Engine::kDraftDepth),
-                       at_most(Engine::kLookupDepth));
+    const auto copy =
+        FindCopy(hist, static_cast<std::int32_t>(prompt_tokens.back()),
+                 kLookupLeast, at_most(Engine::kLookupDepth));
+    hit.assign(copy.tokens.begin(), copy.tokens.end());
+    if (copy.match < kCopySure)
+      hit.resize(std::min(hit.size(), at_most(Engine::kDraftDepth)));
   }
   if (hit.empty())
     return static_cast<int>(at_most(most));

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
@@ -181,9 +182,10 @@ bool Executor::GatedDense(const DeviceLayer& l, const float* x, float* out,
         SmallGemmC12Pair({gate.c12, gate.c12_side}, {up.c12, up.c12_side}, x,
                          out, s_.shexp_gate, n_tokens, gate.rows, up.rows,
                          gate.cols, stream_)) ||
-       SmallGemmPair(gate.data, up.data, WeightType::kF16, x, out,
-                     s_.shexp_gate, n_tokens, gate.rows, up.rows, gate.cols,
-                     stream_));
+       (gate.data != nullptr && up.data != nullptr &&
+        SmallGemmPair(gate.data, up.data, WeightType::kF16, x, out,
+                      s_.shexp_gate, n_tokens, gate.rows, up.rows, gate.cols,
+                      stream_)));
   if (!paired && (!Dense(gate, x, out, n_tokens, error_msg) ||
                   !Dense(up, x, s_.shexp_gate, n_tokens, error_msg))) {
     return false;
@@ -406,10 +408,17 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     return true;
   }
   if (!MatrixRows(n_tokens)) {
+    if (SmallGemmC11(w.c11, x, out, n_tokens, w.rows, w.cols, c11_claims_,
+                     stream_))
+      return true;
     if (w.c12 != nullptr &&
         SmallGemmC12({w.c12, w.c12_side, w.type == GgmlType::kBF16}, x, out,
                      n_tokens, w.rows, w.cols, stream_))
       return true;
+    if (w.data == nullptr) {
+      AssignError(error_msg, "C12 projection refused its input");
+      return false;
+    }
     SmallGemm(w.data, SmallType(w.type), x, out, n_tokens, w.rows, w.cols,
               stream_);
     return true;
@@ -473,8 +482,8 @@ bool Executor::WaitCounts(std::uint32_t n_tokens,
          Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg);
 }
 
-bool Executor::RouteHints(std::uint32_t n_tokens,
-                          std::string* error_msg) const {
+bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                          const DeviceLayer* layer) const {
   // Every column tile past an expert's bucket still costs a dispatch and a
   // full shared-memory reservation, so the grid is cut to the real largest
   // bucket. Counts are downloaded before the shared expert; wait only for
@@ -483,6 +492,7 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   const Config& c = config();
   routed_max_rows_ = 0;
   routed_n_tiles_ = 0;
+  routed_int8_tiles_ = 0;
   routed_wide_tiles_ = 0;
   routed_down_tiles_ = 0;
   routed_iq_tiles_ = 0;
@@ -531,7 +541,12 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
       }
     }
   };
-  if (prefill_phase) {
+  routed_tile_cols_ = qwen4exp_mmq_routed_tile_cols_for_counts(
+      counts_host_, static_cast<int>(c.num_experts));
+  if (layer != nullptr && Int8Experts(*layer)) {
+    append(RoutedInt8TileRows(static_cast<std::uint32_t>(routed_tile_cols_)));
+    routed_int8_tiles_ = n_tiles;
+  } else if (prefill_phase) {
     // Prefill batches: one map of 128-token tiles serves the paired gate/up
     // and the down projections.
     append(128);
@@ -723,6 +738,15 @@ bool Executor::FusedDownInput(const DeviceLayer& l) const {
           d.type == GgmlType::kQ4_K);
 }
 
+bool Executor::OneExpertLaunch(const DeviceLayer& l,
+                               std::uint32_t n_tokens) const {
+  const auto& g = l.ffn_gate_exps;
+  return qwen4exp_mmq_moe_one_launch(
+      static_cast<int>(g.type), static_cast<int>(l.ffn_down_exps.type),
+      static_cast<int>(g.rows), static_cast<int>(g.cols),
+      static_cast<int>(config().num_experts_used), static_cast<int>(n_tokens));
+}
+
 bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
   // Model geometry and Q8_0 projections only: a mixer in another format
   // keeps the separate kernels.
@@ -748,7 +772,11 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   const bool moe_vec = std::exchange(moe_vec_pending_, false);
   const bool fuse_next =
       next != nullptr && gamma != nullptr && FusedMixer(*next, n_tokens);
-  if (moe_vec && !fuse_next && !MatrixRows(n_tokens))
+  // Fork's wide-prefill F32 epilogue path below consumes moe_vec only in
+  // prefill; decode batches keep the single-row arithmetic even past eight
+  // rows (wide verification).
+  const bool prefill_matrix = prefill_phase && MatrixRows(n_tokens);
+  if (moe_vec && !fuse_next && !prefill_matrix)
     PendingMoeEpilogue(n_tokens);
   // Wide batches hand the next mixer an F16 norm for its epilogue and the
   // same norm quantized into the tiled Q8 layout for its W8A8 down
@@ -767,19 +795,27 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
     // The MoE epilogue was deferred to this combine (see Moe), and with it
     // the previous combine's residual update when that was deferred too.
     moe_pending_ = false;
+    const bool f32 = std::exchange(moe_pending_f32_, false);
     const auto* down = reinterpret_cast<const __half*>(s_.down_e);
     const float* fused_w = deferred ? fused_inject : nullptr;
-    std::uint16_t* res16 = res16_ok_ && res == s_.res ? s_.res16 : nullptr;
+    // Beside F32 expert rows the residual keeps its precision, too.
+    std::uint16_t* res16 =
+        res16_ok_ && !f32 && res == s_.res ? s_.res16 : nullptr;
     if (res16 == nullptr)
       EnsureRes32(n_tokens);
+    const auto combine = [&](auto launch, const auto* rows,
+                             std::size_t stride) {
+      return launch(res, rows, s_.weights, s_.shexp_out,
+                    s_.router + c.num_experts, c.num_experts + 1,
+                    c.num_experts_used, s_.inject, inject_parts_, gamma,
+                    s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
+                    c.rms_eps, stream_, deferred ? s_.block_out : nullptr,
+                    deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w,
+                    res16, res16_live_, steer, XnHalfPad(), stride);
+    };
     if (wide_mixer_ && MatrixRows(n_tokens) &&
-        HcCombineMoeF16(
-            res, down, s_.weights, s_.shexp_out, s_.router + c.num_experts,
-            c.num_experts + 1, c.num_experts_used, s_.inject, inject_parts_,
-            gamma, s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
-            c.rms_eps, stream_, deferred ? s_.block_out : nullptr,
-            deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w, res16,
-            res16_live_, steer, XnHalfPad(), expert_stride_)) {
+        (f32 ? combine(&HcCombineMoeF32, s_.down_e, 0)
+             : combine(&HcCombineMoeF16, down, expert_stride_))) {
       inject_fused_ = fused_w;
       if (res16 != nullptr)
         res16_live_ = true;
@@ -790,14 +826,21 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
       HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens, c.hidden_size,
                       stream_);
     }
-    MoeEpilogueVec4F16(down, s_.weights, s_.shexp_out,
-                       s_.router + c.num_experts, c.num_experts + 1,
-                       s_.block_out, n_tokens, c.num_experts_used,
-                       c.hidden_size, stream_, expert_stride_);
+    if (f32)
+      MoeEpilogueVec4(s_.down_e, s_.weights, s_.shexp_out,
+                      s_.router + c.num_experts, c.num_experts + 1,
+                      s_.block_out, n_tokens, c.num_experts_used, c.hidden_size,
+                      stream_);
+    else
+      MoeEpilogueVec4F16(down, s_.weights, s_.shexp_out,
+                         s_.router + c.num_experts, c.num_experts + 1,
+                         s_.block_out, n_tokens, c.num_experts_used,
+                         c.hidden_size, stream_, expert_stride_);
   }
-  if (moe_vec && MatrixRows(n_tokens)) {
+  if (moe_vec && prefill_matrix) {
     // The wide prefill F32 epilogue (MoeEpilogueVec4) fused into the combine
     // that follows, with the deferred attention update it owes.
+    // Non-prefill wide batches keep the decode epilogue above/in HcMix.
     EnsureRes32(n_tokens);
     const float* fused_w = deferred ? fused_inject : nullptr;
     if (wide_mixer_ && MatrixRows(n_tokens) &&
@@ -808,7 +851,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                         c.hc_count, c.rms_eps, stream_,
                         deferred ? s_.block_out : nullptr,
                         deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w,
-                        steer, XnHalfPad())) {
+                        nullptr, false, steer, XnHalfPad(), 0)) {
       inject_fused_ = fused_w;
       res16_live_ = false;
       return;
@@ -877,6 +920,26 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   if (!normed)
     EnsureRes32(n_tokens);  // the mixer's grouped norm reads the residual
   mixed_q8_ready_ = {};     // `mixed` is rewritten below
+  if (!normed && !half_only && !no_f32 && pending_combine_.mixer == nullptr &&
+      FusedMixer(m, n_tokens)) {
+    // The first mixer of a pass, the one after the PLE layer and the heads'
+    // follow no combine. Adding zero leaves `res` as it is, and the combine's
+    // norm is RmsNormRows', so they take the single launch as well.
+    pending_combine_ = {&m,
+                        const_cast<float*>(res),
+                        m.norm.f32(),
+                        mix_zeros_,
+                        mix_zeros_,
+                        1,
+                        s_.xn,
+                        s_.xn_q8_1,
+                        n_tokens,
+                        false,
+                        {}};
+    xn_half_ = false;
+    xn_q8_ready_ = {s_.xn, s_.xn_q8_1, n_tokens, c.HcDim()};
+    normed = true;
+  }
   if (pending_combine_.mixer != nullptr) {
     const PendingCombine p = pending_combine_;
     pending_combine_ = {};
@@ -911,9 +974,9 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
           c.rms_eps,
           1.0F / static_cast<float>(c.hc_count)};
       if (mix_next_ != nullptr && !mix_next_->empty()) {
-        mix.next = mix_next_->c12 != nullptr ? mix_next_->c12 : mix_next_->data;
-        mix.next_bytes =
-            std::min(kMixNextBytes, DecodeWeightBytes(*mix_next_)) / 16 * 16;
+        const auto [data, size] = DecodeWeights(*mix_next_, n_tokens);
+        mix.next = data;
+        mix.next_bytes = std::min(kMixNextBytes, size) / 16 * 16;
       }
       mix.steer = p.steer;
       if (p.moe) {
@@ -2474,7 +2537,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   if (decode_overlap_ && SharedExpertOverlaps(l, n_tokens) &&
       (n_tokens == 1 || l.shexp_gate.type == GgmlType::kQ8_0))
     Prefetch(n_tokens, &l.shexp_gate, WeightBytes(l.shexp_gate), &l.shexp_up,
-             WeightBytes(l.shexp_up));
+             WeightBytes(l.shexp_up),
+             l.shexp_gate.c12 ? kPrefetchBf16Blocks : kPrefetchBlocks);
   // Router logits and the shared-expert gate come out of one GEMM.
   // A decode pass projects and selects in one launch (see RouterFusedKernel).
   const bool fused =
@@ -2780,95 +2844,6 @@ bool Executor::DefaultMoeFfn(const DeviceLayer& l,
     }
   }
   return MoeExperts(l, x, out, n_tokens, error_msg) && JoinSide(error_msg);
-}
-
-namespace executor_detail {
-
-/// Bytes of a weight in its stored layout (0 for an unhandled type).
-std::size_t WeightBytes(const DeviceTensor& w) {
-  const std::size_t n = std::size_t{w.rows} * w.cols * w.experts;
-  switch (w.type) {
-    case GgmlType::kQ8_0:
-      return n / 32 * 34;
-    case GgmlType::kF16:
-    case GgmlType::kBF16:
-      return n * 2;
-    case GgmlType::kF32:
-      return n * 4;
-    default:
-      return 0;
-  }
-}
-
-/// Bytes a decode step reads of a dense weight: decode widths read a BF16
-/// projection's 12.25-bit copy (SmallGemmC12).
-std::size_t DecodeWeightBytes(const DeviceTensor& w) {
-  return w.c12 != nullptr ? std::size_t{w.rows} * w.cols / 32 * kC12BlockBytes
-                          : WeightBytes(w);
-}
-
-}  // namespace executor_detail
-
-bool Executor::PrefetchOutputEarly(const DeviceTensor& input,
-                                   std::uint32_t n_tokens) {
-  return n_tokens == 1 && input.type == GgmlType::kQ8_0;
-}
-
-void Executor::Prefetch(std::uint32_t n_tokens, const DeviceTensor* a,
-                        std::size_t a_bytes, const DeviceTensor* b,
-                        std::size_t b_bytes) const {
-  if (!decode_prefetch_ || prefill_phase || n_tokens > kVecBatch)
-    return;
-  PrefetchRanges ranges;
-  for (auto [w, bytes] : {std::pair{a, a_bytes}, std::pair{b, b_bytes}}) {
-    if (w == nullptr || w->empty() || bytes == 0)
-      continue;
-    bytes = std::min(bytes, DecodeWeightBytes(*w)) / 16 * 16;
-    if (bytes == 0)
-      continue;
-    ranges.data[ranges.count] = w->c12 != nullptr ? w->c12 : w->data;
-    ranges.bytes[ranges.count++] = bytes;
-  }
-  if (ranges.count == 0)
-    return;
-  if (hipEventRecord(prefetch_fork_, stream_) != hipSuccess ||
-      hipStreamWaitEvent(side_stream_, prefetch_fork_, 0) != hipSuccess)
-    return;
-  PrefetchRangesKernelLaunch(ranges, kPrefetchBlocks, side_stream_);
-  prefetch_pending_ = true;
-}
-
-void Executor::PrefetchStep() const {
-  const auto& layers = model_->layers();
-  if (!decode_prefetch_ || layers.empty())
-    return;
-  const DeviceLayer& l = layers.front();
-  PrefetchRanges ranges;
-  const auto add = [&](const DeviceTensor* w, std::size_t bytes) {
-    if (w == nullptr || w->empty() || ranges.count == PrefetchRanges::kMax)
-      return;
-    bytes = std::min(bytes, DecodeWeightBytes(*w)) / 16 * 16;
-    if (bytes == 0)
-      return;
-    ranges.data[ranges.count] = w->c12 != nullptr ? w->c12 : w->data;
-    ranges.bytes[ranges.count++] = bytes;
-  };
-  add(&l.hc_attn.down, kStepPrefetchMixerBytes);
-  add(&l.hc_attn.up, kStepPrefetchMixerBytes);
-  add(l.linear ? &l.ssm_in : &l.attn_qkv, kStepPrefetchInputBytes);
-  if (ranges.count == 0 || hipEventRecord(step_fork_, stream_) != hipSuccess ||
-      hipStreamWaitEvent(side_stream_, step_fork_, 0) != hipSuccess)
-    return;
-  PrefetchRangesKernelLaunch(ranges, kPrefetchBlocks, side_stream_);
-}
-
-void Executor::JoinPrefetch() const {
-  if (!prefetch_pending_)
-    return;
-  prefetch_pending_ = false;
-  if (hipEventRecord(prefetch_done_, side_stream_) != hipSuccess ||
-      hipStreamWaitEvent(stream_, prefetch_done_, 0) != hipSuccess)
-    (void)hipStreamSynchronize(side_stream_);
 }
 
 void Executor::EnsureRes32(std::uint32_t rows) const {

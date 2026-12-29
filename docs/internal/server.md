@@ -820,8 +820,10 @@ documented by the model's provider (for example the LFM3-Audio extension).
 
 `POST /v1/systemone` (`gufo serve decision`) answers one JSON decision
 request with the loaded model; a `model` field, when present, must name it.
-Malformed JSON and requests the model rejects return 400, and requests are
-serialized over the one loaded model. A request whose client disconnects while
+Malformed JSON and requests the model rejects return 400. Requests are
+serialized over the one loaded model. A runner may take several that wait
+together (`DecisionRunner::MaxBatch`), in the order of their arrival; this
+changes no answer. A request whose client disconnects while
 it waits for its turn never reaches the model and is recorded as 499
 `cancelled`; one that already runs finishes.
 
@@ -847,7 +849,10 @@ data URL or upload, is empty, exceeds 20 MiB, or does not decode returns 400
 and return 400 `unsupported_input_reference`. See
 [keyframe conditioning](models/minimax-h3/README.md#cli-and-server).
 H3 accepts `seconds` as a JSON number or string (including multipart), at
-`512x512` or `1344x768`. Durations from 5 seconds are converted to 24-fps frames
+`512x512`, `1344x768` or `960x544`; the last one selects `turbo-960x544`, and
+every Turbo preset answers 400 `invalid_preset` on a server without a LoRA.
+`gufo.steps` (2 to 100) replaces the preset's number of denoising steps.
+Durations from 5 seconds are converted to 24-fps frames
 and rounded up to the official VAE grid (`17n + 5`), within upstream's
 15-second ceiling: 5 → 124 frames, 10 → 243, 14 → 345. The maximum is
 `14.375` seconds (345 frames); `15` would round to 362 frames and is rejected,
@@ -1516,7 +1521,8 @@ image, and embedding services. Entries provide `id`, `object`, `created` and `ow
 entry also provides `context_length` and `architecture.input_modalities`: `["text"]`
 for text-only serving or `["text", "image"]` when a vision encoder is loaded.
 Image support reflects the loaded projector, not the model name; launching a
-vision-capable model without its projector advertises text only. Audio/video
+vision-capable model without its projector advertises text only. A decision
+model's entry lists text and the media its runner declares. Audio/video
 entries describe their capability. Send the returned model ID in requests.
 Repeat `--served-model-name` to serve one model under several IDs; the
 first is primary. Text routes report the ID the request named; the other
@@ -2697,8 +2703,8 @@ no bus. It reads the room below the limit at the level on the path of its cgroup
 that leaves the least. The room is the limit less what the cgroup holds, with
 file pages and reclaimable slab counted as free. It warns when the host memory
 of the need (`host_mib`), its managed memory (`managed_mib`) and its NPU buffers
-(`npu_mib`) exceed that room by 1 GiB or more, and says how far to raise the
-limit. The kernel charges host and managed memory as anonymous memory, and NPU
+(`npu_mib`, with what a request takes there later, `later_mib`) exceed that room
+by 1 GiB or more, and says how far to raise the limit. The kernel charges host and managed memory as anonymous memory, and NPU
 buffers as shared memory. GPU memory is left out because the kernel does not
 always charge it to the cgroup. The check assumes one server per memory cgroup,
 and counts another server in it as any other program. It stays silent for a need
@@ -2722,12 +2728,16 @@ not count as GPU memory, so neither number includes it. An n-gram table kept in
 RAM is in none of them. `growth_mib` is session state that is mapped only as
 conversations grow. `later_mib` is what a default request takes at its peak
 beside the ready model, for image, video and music models, which load or
-allocate on demand; 0 for the others. A larger image or more inputs take more.
+allocate on demand. A larger image or more inputs take more.
 It stands for one image of the default size, for the longest song of the default
 limits, and for a MiniMax H3 video of five seconds at 512x512 with the `exact`
 preset. A video request has to name its duration, and a longer or larger one
 needs more. The 9.2 GiB of the video decoder are not in it: the server keeps them
-beside the transformer only while memory is free.
+beside the transformer only while memory is free. For EmbeddingGemma 2 with
+`--npu` it is the most that images, video and audio take on the NPU, whose
+programs for them open with the first such request; 0 when the model's files
+allow none of them. It is 0 for all others. `growth_mib` of speech synthesis
+with `--npu` is the cache of its talker at eight long outputs at once.
 `error_mib` is how far the need may be off: 1 GiB for every engine that counts
 its need with the code that allocates. It is absent where the
 need cannot be relied on, for example with adapters, whose memory it does not

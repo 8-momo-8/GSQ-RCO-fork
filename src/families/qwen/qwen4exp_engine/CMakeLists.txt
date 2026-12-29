@@ -55,6 +55,7 @@ set(QWEN4EXP_ENGINE_HIP_SOURCES
   rocm/kernels_npu.hip.cpp
   rocm/kernels_attention.hip.cpp
   rocm/kernels_attention_tree.hip.cpp
+  rocm/kernels_c11.hip.cpp
   rocm/kernels_select.hip.cpp
   rocm/kernels_gdn.hip.cpp
   rocm/kernels_gemm.hip.cpp
@@ -62,6 +63,7 @@ set(QWEN4EXP_ENGINE_HIP_SOURCES
   rocm/gsq_iq_prefill.hip.cpp
   rocm/kernels_routed_iq.hip.cpp
   rocm/kernels_routed_gemm.hip.cpp
+  rocm/kernels_routed_int8.hip.cpp
   rocm/kernels_small_gemm.hip.cpp
   rocm/kernels_moe.hip.cpp
   rocm/w8a8_wave64.hip)
@@ -73,6 +75,7 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   engine_lookup.cpp
   engine_batch.cpp
   engine_draft_vocabulary.cpp
+  engine_encode.cpp
   engine_lora.cpp
   engine_plan.cpp
   engine_screen.cpp
@@ -80,9 +83,11 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   engine_text.cpp
   rocm/batch.cpp
   rocm/blaslt.cpp
+  rocm/c11_weights.cpp
   rocm/device_model.cpp
   rocm/executor.cpp
   rocm/executor_layers.cpp
+  rocm/executor_pack.cpp
   rocm/executor_pair.cpp
   rocm/executor_passes.cpp
   rocm/executor_mtp.cpp
@@ -90,6 +95,7 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   rocm/executor_dflash.cpp
   rocm/executor_linear_attention.cpp
   rocm/executor_moe.cpp
+  rocm/executor_prefetch.cpp
   rocm/executor_screen.cpp
   rocm/stages.cpp
   runner.cpp

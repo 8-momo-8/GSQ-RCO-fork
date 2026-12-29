@@ -177,6 +177,15 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
          (down != GgmlType::kQ6_K || l.ffn_gate_exps.rows % 256 == 0);
 }
 
+bool Executor::Int8Experts(const DeviceLayer& l) const {
+  const auto q4k = [](const DeviceTensor& w) {
+    return w.format_state == nullptr && w.type == GgmlType::kQ4_K &&
+           w.rows % 256 == 0 && w.cols % 256 == 0;
+  };
+  return hidden_pass_ && prefill_phase && !gated_ready_ && !down_ready_ &&
+         q4k(l.ffn_gate_exps) && q4k(l.ffn_up_exps) && q4k(l.ffn_down_exps);
+}
+
 bool Executor::FusedMoeF32(const DeviceLayer& l,
                            std::uint32_t n_tokens) const {
   const Config& c = config();
@@ -290,7 +299,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   }
   // This rank's share of each expert under TP=2; the draft block's whole.
   const std::uint32_t expert_ff = l.ffn_gate_exps.rows;
-  if (!RouteHints(n_tokens, error_msg)) {
+  if (!RouteHints(n_tokens, error_msg, &l)) {
     const auto index = LayerHandle(l).index();
     if (error_msg)
       *error_msg += index == ext::qwen::qwen4exp::Layer::kMtp
@@ -449,10 +458,41 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     if (moe_timed)
       std::fprintf(stderr, "MOE rows=%u route=%.3f gated=%.3f down=%.3f ms\n",
                    n_tokens, moe_ms[0], moe_ms[1], moe_ms[2]);
+  } else if (routed_int8_tiles_ != 0) {
+    // The mmq arithmetic of the branch below in tiles of up to 128 rows.
+    // Every row is quantized once: a token's for all of its experts, then a
+    // slot's SwiGLU. up_e holds both tables (16 KiB per token; 2.25 and 4.5).
+    const auto quantized = [](std::size_t values) {
+      return values / 128 * 144;
+    };
+    auto* x_q8 = reinterpret_cast<std::uint8_t*>(s_.up_e);
+    auto* mid_q8 = x_q8 + n_tokens * quantized(c.hidden_size);
+    if (qwen4exp_mmq_routed_rows(s_.ids, s_.routed_bounds, s_.rows_token,
+                                 s_.rows_slot, static_cast<int>(n_tokens),
+                                 static_cast<int>(c.num_experts),
+                                 static_cast<int>(used), stream_) != 0 ||
+        qwen4exp_mmq_quantize_rows(x, x_q8, static_cast<int>(c.hidden_size),
+                                   static_cast<int>(n_tokens), stream_) != 0 ||
+        !RoutedInt8Q4K(l.ffn_gate_exps.data, l.ffn_up_exps.data, x_q8,
+                       s_.routed_tiles, routed_int8_tiles_, s_.routed_bounds,
+                       s_.rows_token, s_.rows_slot, s_.gate_e, expert_ff,
+                       c.hidden_size, routed_tile_cols_, stream_) ||
+        qwen4exp_mmq_quantize_rows(s_.gate_e, mid_q8,
+                                   static_cast<int>(expert_ff),
+                                   static_cast<int>(slots), stream_) != 0 ||
+        !RoutedInt8Q4K(l.ffn_down_exps.data, nullptr, mid_q8, s_.routed_tiles,
+                       routed_int8_tiles_, s_.routed_bounds, s_.rows_slot,
+                       s_.rows_slot, s_.down_e, c.hidden_size, expert_ff,
+                       routed_tile_cols_, stream_)) {
+      AssignError(error_msg, "routed Q4_K GEMM failed");
+      return false;
+    }
+    if (lora)
+      AddLoraSlots(*lora, s_.gate_e, s_.down_e, slots, s_.ids);
   } else if (const void* ready = ReadyQ8(x, n_tokens, c.hidden_size);
-             n_tokens == 1 && !gated_ready_ && ready != nullptr &&
-             FusedDownInput(l)) {
-    // One token: the gated launch also quantizes the down input.
+             !gated_ready_ && ready != nullptr && FusedDownInput(l) &&
+             (n_tokens == 1 || OneExpertLaunch(l, n_tokens))) {
+    // The gated launch also quantizes the down input, or computes both.
     const auto& g = l.ffn_gate_exps;
     const auto& d = l.ffn_down_exps;
     if (qwen4exp_mmq_moe_gated_down_vec(
@@ -460,6 +500,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
             s_.gate_e, static_cast<int>(d.type), d.data, s_.down_e,
             static_cast<int>(g.rows), static_cast<int>(g.cols),
             static_cast<int>(g.experts), static_cast<int>(used),
+            static_cast<int>(n_tokens),
             static_cast<std::uint32_t*>(moe_down_q8_state_), stream_) != 0) {
       AssignError(error_msg, "routed expert vector projections failed");
       return false;
@@ -521,6 +562,11 @@ void Executor::MoeEpilogueRows(float* out, std::uint32_t n_tokens,
                          c.num_experts + 1, out, n_tokens, used, c.hidden_size,
                          stream_, expert_stride_);
     }
+  } else if (routed_int8_tiles_ != 0 && !KeepsOutputs() &&
+             MatrixRows(n_tokens) && out == s_.block_out) {
+    // As above, with F32 rows.
+    moe_pending_ = true;
+    moe_pending_f32_ = true;
   } else if (MatrixRows(n_tokens)) {
     if (prefill_phase && wide_mixer_ && c.hc_count == 4 &&
         c.hidden_size % 128 == 0 && c.hidden_size <= 3 * 4 * 256 &&

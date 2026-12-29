@@ -471,6 +471,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
              "token upload", error_msg)) {
     return false;
   }
+  if (token || candidates)
+    Prefetch(n, &l.attn_qkv, kPrefetchDraftBytes);
   if (!reuse_embedding) {
     // MTP embeds shifted token IDs. Visual information arrives in the trunk
     // hidden stream; image embeddings belong only to the target input.
@@ -567,6 +569,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     // F16 rows.
     kv.c12 = nullptr;
     kv.c12_side = nullptr;
+    kv.c11 = {};
     if (!DenseBatch(kv, s_.mixed, s_.qg, n, error_msg) ||
         !PrepareAttention(s_.qg, kv.rows, nullptr, l.attn_k_norm.f32(), nullptr,
                           nullptr, attn.k_cache, attn.v_cache, n, 0,
@@ -678,6 +681,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
            last_only || final_experts)) {
     return false;
   }
+  if (draft_subset)
+    PrefetchDraftHead();
   Combine(s_.mtp_res, nullptr, tail_rows);
   if (trace &&
       !copy_trace(s_.block_out +

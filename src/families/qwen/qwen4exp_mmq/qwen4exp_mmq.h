@@ -90,22 +90,29 @@ int qwen4exp_mmq_q6_K_head_argmax_finish_preq(const void* partials, void* out,
 // One caller-quantized row of the Q4_K draft head through its two-bit
 // sketch (mul_mat_vec_q4k_sketch_dispatch): rows within `margin` of the
 // largest sketch logit get the exact qwen4exp_mmq_q4_K_dense_vec_preq logit.
+// With keep_max the largest logit stays in max_word (counters' first word by
+// default), and the next launch on that word, over other rows of the head,
+// measures `margin` from the largest of both.
 int qwen4exp_mmq_q4_K_sketch_vec_preq(const void* codes, const void* scales,
                                  const float* row_scales, const void* W,
                                  const void* X_q8, float* out,
                                  uint32_t* counters, int M, int K, float margin,
-                                 hipStream_t stream);
+                                 hipStream_t stream,
+                                 uint32_t* max_word = nullptr,
+                                 bool keep_max = false);
 
 // qwen4exp_mmq_q4_K_sketch_vec_preq for N (1-8) caller-quantized rows, row
 // t's logits at out + t * out_stride: each row gets its one-row launch's
-// logits. counters holds qwen4exp_mmq_q4_K_sketch_counters() words,
-// zero between launches.
+// logits. counters holds qwen4exp_mmq_q4_K_sketch_counters() words, zero
+// between launches; word 2 + t is row t's max_word, kept if bit t of keep_max
+// is set.
 int qwen4exp_mmq_q4_K_sketch_rows_preq(const void* codes, const void* scales,
                                        const float* row_scales, const void* W,
                                        const void* X_q8, float* out,
                                        uint32_t* counters, int M, int N, int K,
                                        int out_stride, float margin,
-                                       hipStream_t stream);
+                                       hipStream_t stream,
+                                       uint32_t keep_max = 0);
 // Device counter words of the Q4_K draft head sketch.
 int qwen4exp_mmq_q4_K_sketch_counters(void);
 
@@ -131,7 +138,7 @@ int qwen4exp_mmq_q8_0p_dense_vec_preq(const void* W, const void* X_q8,
 // Head row `row` as K / 32 Q8_0 blocks at dst.
 int qwen4exp_mmq_q8_0p_row_to_q8_0(const void* W, int M, int K, int row,
                                    void* dst, hipStream_t stream);
-// The two-bit sketch of a planar head (head_sketch.hpp), which its screen
+// The sketch of a planar head (head_sketch.hpp), which its screen
 // scans instead of the head's upper bits. Returns 0, 1 when the head has none
 // (values that are not finite, or only tiny ones), or < 0; its size is 0 for a
 // shape without one (K other than 2048 and 2560). Synchronizes
@@ -266,18 +273,23 @@ int qwen4exp_mmq_moe_gated_vec_preq(int weight_type, const void* gate,
                                int tokens, int experts, int experts_used,
                                hipStream_t stream);
 
-// One token's routed gate/up (qwen4exp_mmq_moe_gated_vec_preq, SwiGLU rows in
-// gate_out) and down projection (qwen4exp_mmq_moe_vec's expert-ordered route
-// over those rows, into down_out) in two launches: the gated launch also
-// quantizes the down input. m must have a down view
-// (qwen4exp_mmq_moe_down_view); counters holds experts_used * m / 32 zeroed
-// words and is left zero.
+// Whether qwen4exp_mmq_moe_gated_down_vec computes these rows in one launch:
+// one to eight tokens' eight Q8_0 experts of 512 x 2,048 on gfx1151.
+bool qwen4exp_mmq_moe_one_launch(int gate_type, int down_type, int m, int k,
+                                 int experts_used, int tokens);
+// Routed gate/up (qwen4exp_mmq_moe_gated_vec_preq, SwiGLU rows in gate_out)
+// and down projection (qwen4exp_mmq_moe_vec's expert-ordered route over those
+// rows, into down_out) in one launch, or for one token of the other formats in
+// two, of which the gated one also quantizes the down input. m must have a
+// down view (qwen4exp_mmq_moe_down_view); counters holds
+// experts_used * m / 32 zeroed words and is left zero.
 int qwen4exp_mmq_moe_gated_down_vec(int gate_type, const void* gate,
                                const void* up, const void* x_q8,
                                const int32_t* ids, float* gate_out,
                                int down_type, const void* down,
                                float* down_out, int m, int k, int experts,
-                               int experts_used, uint32_t* counters,
+                               int experts_used, int tokens,
+                               uint32_t* counters,
                                hipStream_t stream);
 
 size_t qwen4exp_mmq_q8_1_bytes(int N, int K);
@@ -301,6 +313,18 @@ int qwen4exp_mmq_q8_0_moe_raw(
     const void * W, const float * X_f32, const int32_t * ids, float * out,
     int M, int K, int n_tokens, int n_experts, int n_expert_used,
     hipStream_t stream);
+
+// The activations of the routed launches, one row after another: per 128 of K
+// values a 144-byte block of four FP16 pairs (step, step * sum) and 128 codes.
+int qwen4exp_mmq_quantize_rows(const float* X, void* out, int K, int rows,
+                               hipStream_t stream);
+
+// The rows of the routed launches in their order: the picks of expert e are
+// [bounds[e], bounds[e + 1]), by token, then slot. rows_token holds a pick's
+// token, rows_slot its token * n_expert_used + slot.
+int qwen4exp_mmq_routed_rows(const int* ids, int* bounds, int* rows_token,
+                             int* rows_slot, int n_tokens, int n_experts,
+                             int n_expert_used, hipStream_t stream);
 
 int qwen4exp_mmq_q4_K_moe_raw(
     const void * W, const float * X_f32, const int32_t * ids, float * out,

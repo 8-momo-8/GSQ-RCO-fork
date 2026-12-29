@@ -766,6 +766,27 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
     return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(v, u, bq8_0->d, __low2half(bq8_1->ds));
 }
 
+__device__ __forceinline__ float Q8Materialize(float v) {
+  asm volatile("" : "+v"(v));
+  return v;
+}
+
+// One lane's Q8_0 block product as the integer matrix tiles build it: the
+// lane's eight int8 products sum exactly in ints, then p = RN(d0 * sumi)
+// and one fma with the activation scale into the running sum. Every Q8
+// vector width (one input, scatter, eight rows) and the integer matrix
+// tiles use this sequence, so a row's logits have the same bits at every
+// batch width.
+__device__ __forceinline__ float Q8BlockDot(float sum, const int* v,
+                                           const int* u, half d0, half d1) {
+  int sumi = 0;
+#pragma unroll
+  for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i)
+    sumi = ggml_hip_dp4a(v[i], u[i], sumi);
+  const float p = Q8Materialize(__half2float(d0) * static_cast<float>(sumi));
+  return Q8Materialize(__builtin_fmaf(p, __half2float(d1), sum));
+}
+
 static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 

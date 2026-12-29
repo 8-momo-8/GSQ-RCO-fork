@@ -58,12 +58,14 @@
         "made by the first pass that needs it, not by the load"
       ]
     },
-    "rocm/executor_passes.cpp": {
-      "RunLayerHook": [
+    "rocm/executor_mtp.cpp": {
+      "GreedyMtpPredictions": [
         1,
         "made by the first pass that needs it, not by the load"
-      ],
-      "GreedyMtpPredictions": [
+      ]
+    },
+    "rocm/executor_passes.cpp": {
+      "RunLayerHook": [
         1,
         "made by the first pass that needs it, not by the load"
       ]
