@@ -170,9 +170,9 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
          (gate == GgmlType::kQ4_K || gate == GgmlType::kQ5_K || q8_0 ||
           iq_gate || f16) &&
          up == gate &&
-         (down == GgmlType::kQ5_1 || down == GgmlType::kQ5_K ||
-          down == GgmlType::kQ6_K || down == GgmlType::kQ8_0 ||
-          RoutedIqType(down) || f16) &&
+         (down == GgmlType::kQ5_1 || down == GgmlType::kQ4_K ||
+          down == GgmlType::kQ5_K || down == GgmlType::kQ6_K ||
+          down == GgmlType::kQ8_0 || RoutedIqType(down) || f16) &&
          c.hidden_size % 256 == 0 && l.ffn_gate_exps.rows % 64 == 0 &&
          (down != GgmlType::kQ6_K || l.ffn_gate_exps.rows % 256 == 0);
 }
@@ -393,6 +393,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const WeightType down_type =
         l.ffn_down_exps.type == GgmlType::kF16    ? WeightType::kF16
         : l.ffn_down_exps.type == GgmlType::kQ8_0 ? WeightType::kQ8_0
+        : l.ffn_down_exps.type == GgmlType::kQ4_K ? WeightType::kQ4_K
         : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
         : l.ffn_down_exps.type == GgmlType::kQ6_K ? WeightType::kQ6_K
                                                   : WeightType::kQ5_1;

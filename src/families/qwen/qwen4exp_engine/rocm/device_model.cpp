@@ -478,6 +478,10 @@ struct Uploader {
         (gate_up || (down && FastLowbitDown())) && FastLowbitFor(tensor_name))
       return LowbitExpert(t);
     DeviceTensor d = Copy(t);
+    // Native F16 projections take the F16 WMMA routes like the BF16 copies
+    // Uploader::HalfProjection uploads as F16.
+    if (t.type == core::GgmlType::kF16 && t.experts == 1 && t.cols % 32 == 0)
+      d.f16_projection = true;
     // Wide BF16 projections (the PLE key and value rows) also keep a
     // 12.25-bit copy for decode rows (SmallGemmC12, BF16 products).
     if (t.type == core::GgmlType::kBF16 && t.experts == 1 &&

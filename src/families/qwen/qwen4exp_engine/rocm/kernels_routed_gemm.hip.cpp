@@ -599,8 +599,9 @@ __device__ __forceinline__ const __half* RoutedInput(
   return src >= 0 ? x + static_cast<std::size_t>(src) * x_stride : nullptr;
 }
 
-// Wide routed down projection (Q5_1 / Q8_0 weights, F16 rows in
-// and out) over 128-token tiles: RoutedF16GEMMKernel's arithmetic, laid out
+// Wide routed down projection (Q4_K / Q5_K / Q6_K / Q5_1 / Q8_0 / F16
+// weights, F16 rows in and out) over 128-token tiles:
+// RoutedF16GEMMKernel's arithmetic, laid out
 // like the paired gate/up waves. Each wave owns sixteen rows and keeps their
 // codes in registers; activations are the only LDS stage.
 //
@@ -633,9 +634,10 @@ __launch_bounds__(256) __global__
   constexpr int BK = 2;  // K32 blocks per stage
   constexpr int kTokTiles = BN / 16;
   constexpr bool kQ5 = kType == WeightType::kQ5_1;
-  // Q5_K: 256-element superblocks (header, high bits, codes), decoded per
-  // K32 block as RoutedF16GEMMKernel does.
+  // Q5_K / Q4_K: 256-element superblocks (header, high bits, codes), decoded
+  // per K32 block as RoutedF16GEMMKernel does.
   constexpr bool kQ5K = kType == WeightType::kQ5_K;
+  constexpr bool kQ4K = kType == WeightType::kQ4_K;
   // Q6_K: each lane builds its K16 half's 16 codes (one scale) at fetch.
   constexpr bool kQ6K = kType == WeightType::kQ6_K;
   // Native F16 rows: each lane's K16 half is sixteen stored halves, loaded
@@ -666,6 +668,7 @@ __launch_bounds__(256) __global__
   const int m_i = static_cast<int>(m);
   const std::size_t row_bytes = kF16   ? k * sizeof(__half)
                                 : kQ5K ? (k / 256) * kQ5KBlockBytes
+                                : kQ4K ? (k / 256) * sizeof(Q4KBlock)
                                 : kQ6K ? (k / 256) * kQ6KBlockBytes
                                        : (k / 32) * kBlockBytes;
 
@@ -714,9 +717,9 @@ __launch_bounds__(256) __global__
   std::uint32_t w_head[2][BK];   ///< Q8_0: d; Q5_1: d | m
   std::uint32_t w_high[2][BK];   ///< Q5_1: the block's high-bit word
   uint4 q6k_high[kQ6K ? 2 : 1];  ///< Q6_K: the blocks' shared high bits
-  uint4 q5k_h[kQ5K ? 2 : 1];
+  uint4 q5k_h[(kQ5K || kQ4K) ? 2 : 1];
   uint4 q5k_qh[kQ5K ? 2 : 1];
-  uint4 q5k_c[kQ5K ? 2 : 1];
+  uint4 q5k_c[(kQ5K || kQ4K) ? 2 : 1];
   // Padding tokens keep whatever their slots held: their columns are never
   // stored, and WMMA columns do not mix.
   uint4 a_data[kActFetch];
@@ -724,15 +727,21 @@ __launch_bounds__(256) __global__
   for (int i = 0; i < kActFetch; ++i)
     a_data[i] = make_uint4(0u, 0u, 0u, 0u);
   const auto fetch_stage = [&]<int S>(int kb0) {
-    if constexpr (kQ5K) {
-      // Superblock: d, dmin, 12 scale/min bytes | 32 high-bit bytes |
-      // 128 code bytes; kb0 and kb0 + 1 share the same 32-byte nibble group.
+    if constexpr (kQ5K || kQ4K) {
+      // Superblock: d, dmin, 12 scale/min bytes | [32 high-bit bytes for
+      // Q5_K] | 128 code bytes; kb0 and kb0 + 1 share the same 32-byte nibble
+      // group.
       const int sb32 = kb0 % 8;
       const auto* sb = reinterpret_cast<const uint4*>(
-          w_row + static_cast<std::size_t>(kb0 / 8) * kQ5KBlockBytes);
+          w_row + static_cast<std::size_t>(kb0 / 8) *
+                      (kQ5K ? kQ5KBlockBytes : sizeof(Q4KBlock)));
       q5k_h[S] = sb[0];
-      q5k_qh[S] = sb[1 + f_c];
-      q5k_c[S] = sb[3 + (sb32 / 2) * 2 + f_c];
+      if constexpr (kQ5K) {
+        q5k_qh[S] = sb[1 + f_c];
+        q5k_c[S] = sb[3 + (sb32 / 2) * 2 + f_c];
+      } else {
+        q5k_c[S] = sb[1 + (sb32 / 2) * 2 + f_c];
+      }
     } else if constexpr (kQ6K) {
       // The stage's two blocks take one nibble of their own low bytes and
       // share the high-bit bytes; decoded when computed, so the loads stay in
@@ -784,7 +793,9 @@ __launch_bounds__(256) __global__
   for (int j = 0; j < kTokTiles; ++j)
     acc[j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 
-  constexpr float kMagic = kQ5 || kQ5K ? -1024.0F : kQ6K ? -1056.0F : -1152.0F;
+  constexpr float kMagic = kQ5 || kQ5K || kQ4K ? -1024.0F
+                           : kQ6K              ? -1056.0F
+                                               : -1152.0F;
   const __half2 magic = __floats2half2_rn(kMagic, kMagic);
   const auto compute_stage = [&]<int S>(int kb0) {
 #pragma unroll
@@ -794,10 +805,9 @@ __launch_bounds__(256) __global__
       std::uint32_t scale_bias;
       std::uint32_t q5k_high = 0;
       uint4 c;
-      if constexpr (kQ5K) {
+      if constexpr (kQ5K || kQ4K) {
         const int sb32 = (kb0 % 8) + kb;
         const uint4 h = q5k_h[S];
-        const uint4 qh = q5k_qh[S];
         const unsigned shift = 8U * (static_cast<unsigned>(sb32) & 3U);
         const std::uint32_t scale_byte = h.y >> shift;
         const std::uint32_t min_byte = h.z >> shift;
@@ -818,10 +828,13 @@ __launch_bounds__(256) __global__
             row_live ? __high2float(dm) * static_cast<float>(mn) : 0.0F;
         scale_bias = __builtin_bit_cast(std::uint32_t,
                                         __floats2half2_rn(scale, -offset));
-        const std::uint32_t qhw[4] = {qh.x, qh.y, qh.z, qh.w};
+        if constexpr (kQ5K) {
+          const uint4 qh = q5k_qh[S];
+          const std::uint32_t qhw[4] = {qh.x, qh.y, qh.z, qh.w};
 #pragma unroll
-        for (int i = 0; i < 4; ++i)
-          q5k_high |= GatherBit(qhw[i], sb32) << (4 * i);
+          for (int i = 0; i < 4; ++i)
+            q5k_high |= GatherBit(qhw[i], sb32) << (4 * i);
+        }
         const unsigned nib_shift = 4U * static_cast<unsigned>(kb);
         const uint4 codes = q5k_c[S];
         c = make_uint4((codes.x >> nib_shift) & 0x0F0F0F0FU,
@@ -878,6 +891,8 @@ __launch_bounds__(256) __global__
                   SpreadHighBits((w_high[S][kb] >> (16 * f_c + 4 * i)) & 0xFU);
           } else if constexpr (kQ5K) {
             nib = words[i] | SpreadHighBits((q5k_high >> (4 * i)) & 0xFU);
+          } else if constexpr (kQ4K) {
+            nib = words[i];
           } else if constexpr (kQ6K) {
             nib = words[i];
           } else {
@@ -1577,7 +1592,8 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
         return false;
       const dim3 grid(static_cast<unsigned int>((m + 127) / 128), n_tiles);
       const auto kernel =
-          type == WeightType::kQ5_1   ? RoutedDownF16Kernel<WeightType::kQ5_1>
+          type == WeightType::kQ4_K   ? RoutedDownF16Kernel<WeightType::kQ4_K>
+          : type == WeightType::kQ5_1 ? RoutedDownF16Kernel<WeightType::kQ5_1>
           : type == WeightType::kQ8_0 ? RoutedDownF16Kernel<WeightType::kQ8_0>
           : type == WeightType::kQ5_K ? RoutedDownF16Kernel<WeightType::kQ5_K>
           : type == WeightType::kQ6_K ? RoutedDownF16Kernel<WeightType::kQ6_K>

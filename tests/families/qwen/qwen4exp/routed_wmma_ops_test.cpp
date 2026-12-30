@@ -2595,8 +2595,8 @@ int main() {
       for (const auto down : {q::WeightType::kQ5_1, q::WeightType::kQ8_0})
         routes = CheckPassRoutes(gate, down) && routes;
     for (const auto gate : {q::WeightType::kQ4_K, q::WeightType::kQ5_K})
-      for (const auto down :
-           {q::WeightType::kQ5_K, q::WeightType::kQ6_K, q::WeightType::kQ8_0})
+      for (const auto down : {q::WeightType::kQ4_K, q::WeightType::kQ5_K,
+                              q::WeightType::kQ6_K, q::WeightType::kQ8_0})
         routes = CheckPassRoutes(gate, down, nullptr, nullptr, 128,
                                  {.m = 512, .k = 2048, .used = 8}) &&
                  routes;
