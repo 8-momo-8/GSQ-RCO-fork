@@ -62,12 +62,13 @@ void Check(hipError_t e, const char* what) {
         hip::IsDeviceLoss(e));
 }
 
-/// Packed 6-bit decode copies of the dense Q8 matrices (GUFO_NEMO_LOWBIT=0
-/// turns them off and falls back to the Q8 decode kernels).
+/// Packed 6-bit decode copies of the dense Q8 matrices. Quality is the
+/// default: GUFO_NEMO_LOWBIT=1 turns the copies on and unset or 0 uses the
+/// exact Q8 decode kernels.
 bool LowbitEnabled() {
   const char* value = std::getenv("GUFO_NEMO_LOWBIT");
   if (value == nullptr || *value == '\0')
-    return true;
+    return false;
   return !(value[0] == '0' || std::string_view(value) == "false" ||
            std::string_view(value) == "off");
 }
