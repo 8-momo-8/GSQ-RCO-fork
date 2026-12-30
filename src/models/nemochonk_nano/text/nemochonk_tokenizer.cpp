@@ -247,8 +247,30 @@ void Tokenizer::EncodeOrdinary(std::string_view text,
   thread_local std::vector<std::pair<std::uint32_t, std::uint32_t>> pieces;
   pieces.clear();
   SplitPieces(text, &pieces);
-  for (const auto& [b, e] : pieces)
-    BpePiece(text.substr(b, e - b), out);
+  // Long prompts repeat words (chat framing, code, long-context filler):
+  // keep a request-local memo of short pieces, as the Qwen tokenizer does.
+  // Keys view `text`, which outlives the call; the map is cleared each call.
+  const bool memo = text.size() >= 1024;
+  thread_local std::unordered_map<std::string_view, std::vector<TokenId>> cache;
+  cache.clear();
+  if (memo)
+    cache.reserve(128);
+  for (const auto& [b, e] : pieces) {
+    const std::string_view piece = text.substr(b, e - b);
+    if (memo && piece.size() > 1 && piece.size() <= 64) {
+      if (const auto found = cache.find(piece); found != cache.end()) {
+        out->insert(out->end(), found->second.begin(), found->second.end());
+        continue;
+      }
+      const std::size_t start = out->size();
+      BpePiece(piece, out);
+      if (cache.size() < 128 && out->size() > start)
+        cache.emplace(piece,
+                      std::vector<TokenId>(out->begin() + start, out->end()));
+    } else {
+      BpePiece(piece, out);
+    }
+  }
 }
 
 void Tokenizer::Encode(std::string_view text, bool parse_special,
@@ -257,28 +279,37 @@ void Tokenizer::Encode(std::string_view text, bool parse_special,
     EncodeOrdinary(text, out);
     return;
   }
-  std::size_t seg = 0, i = 0;
-  while (i < text.size()) {
-    if (!special_first_byte_[static_cast<unsigned char>(text[i])]) {
-      ++i;
-      continue;
-    }
-    const std::pair<std::string, TokenId>* hit = nullptr;
-    for (const auto& s : specials_) {  // longest first: leftmost-longest
-      if (text.compare(i, s.first.size(), s.first) == 0) {
-        hit = &s;
-        break;
+  // Track each special's next occurrence instead of re-searching every
+  // special at every candidate byte: a long conversation with many control
+  // tokens then pays one pass over the text (the Qwen tokenizer's trick).
+  thread_local std::vector<std::size_t> occurrence;
+  occurrence.resize(specials_.size());
+  for (std::size_t i = 0; i < specials_.size(); ++i)
+    occurrence[i] = text.find(std::string_view(specials_[i].first));
+  std::size_t seg = 0, pos = 0;
+  while (pos < text.size()) {
+    std::size_t next = std::string_view::npos;
+    std::size_t pick = 0;
+    for (std::size_t i = 0; i < specials_.size(); ++i) {
+      auto& at = occurrence[i];
+      if (at != std::string_view::npos && at < pos)
+        at = text.find(std::string_view(specials_[i].first), pos);
+      if (at == std::string_view::npos)
+        continue;
+      if (next == std::string_view::npos || at < next ||
+          (at == next &&
+           specials_[i].first.size() > specials_[pick].first.size())) {
+        next = at;
+        pick = i;
       }
     }
-    if (hit == nullptr) {
-      ++i;
-      continue;
-    }
-    if (i > seg)
-      EncodeOrdinary(text.substr(seg, i - seg), out);
-    out->push_back(hit->second);
-    i += hit->first.size();
-    seg = i;
+    if (next == std::string_view::npos)
+      break;
+    if (next > seg)
+      EncodeOrdinary(text.substr(seg, next - seg), out);
+    out->push_back(specials_[pick].second);
+    pos = next + specials_[pick].first.size();
+    seg = pos;
   }
   if (seg < text.size())
     EncodeOrdinary(text.substr(seg), out);

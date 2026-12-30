@@ -301,6 +301,10 @@ void SessionStateAccess::PrepareRestore(Session& s, std::size_t rows) {
   s.history_.clear();
   s.logits_screened_ = false;  // a restore writes whole logits
   s.logits_margin_ = 0.0F;
+  // Packed rows were stored in the rotated int2 basis; the side cache is not
+  // snapshot state, so restored contexts read the packed rows and keep new
+  // tokens in the rotated side basis.
+  s.InvalidateKvSide(true);
   for (const auto& region : s.regions_)
     (void)region->Restore({}, rows);
   if (!s.regions_.empty() && !s.regions_.front()->SettleRemaps(&error))
@@ -333,6 +337,7 @@ void SessionStateAccess::ResetRecurrent(Session& s, void* stream) {
   s.history_.clear();
   s.logits_screened_ = false;
   s.logits_margin_ = 0.0F;
+  s.InvalidateKvSide(false);
 }
 
 }  // namespace gufo::models::nemochonk

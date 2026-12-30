@@ -154,7 +154,21 @@
       ],
       "role": "test"
     },
+    "nemochonk_nano_quality": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
     "nemochonk_nano_rollback_check": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "nemochonk_nano_longctx": {
       "requires": [
         "hip",
         "testing"

@@ -140,6 +140,24 @@ gufo_extension_target(
   LINK_LIBRARIES gufo_nemochonk_nano_hip hip::host
 )
 
+# GPU tool: full-vocabulary KL quality evaluation across domains, reasoning
+# levels and thinking lengths (chat-template prompts, teacher-forced logits).
+gufo_extension_target(
+  NAME nemochonk_nano_quality
+  SOURCES tests/oracle/nemochonk_quality.cpp
+  LINK_LIBRARIES gufo_nemochonk_nano_hip gufo_nemochonk_nano gufo_ext_runtime
+                 gufo_ext_core hip::host
+)
+
+# GPU tool: packed-context memory accounting, long-context factual recall and
+# update/forgetting checks.
+gufo_extension_target(
+  NAME nemochonk_nano_longctx
+  SOURCES tests/oracle/nemochonk_longctx.cpp
+  LINK_LIBRARIES gufo_nemochonk_nano_hip gufo_nemochonk_nano gufo_ext_runtime
+                 gufo_ext_core hip::host
+)
+
 # GPU tool: MTP speculative decoding == greedy decoding, chunk-invariant
 # drafts, acceptance and speed.
 gufo_extension_target(

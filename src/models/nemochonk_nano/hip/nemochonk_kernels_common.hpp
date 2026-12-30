@@ -335,6 +335,147 @@ __device__ __forceinline__ void GemvQ8Rows(
   }
 }
 
+/// Unpacks value i (0..15) of a 16-value 6-bit chunk: low nibbles l0 (values
+/// 0..7) and l1 (8..15), high 2 bits h (2 bits a value) as float.
+__device__ __forceinline__ float Q6Value(std::uint32_t l0, std::uint32_t l1,
+                                         std::uint32_t h, int i) {
+  const std::uint32_t lw = i < 8 ? l0 : l1;
+  const std::uint32_t lo = (lw >> (4 * (i & 7))) & 15u;
+  const std::uint32_t u = lo | (((h >> (2 * i)) & 3u) << 4);
+  return static_cast<float>(static_cast<int>(u ^ 32u) - 32);
+}
+
+/// Same row/token mapping and arithmetic order as GemvQ8Rows, reading the
+/// packed 6-bit decode copy (Q6RowStride bytes a row, d6 half scales
+/// [n][k/16]). No tail or paired variants: the plain order is the only one
+/// this copy is compared with.
+template<int kTokens, int kRows, int kWaves, bool kExact, int kK = 0,
+         int kAhead = kK / 512>
+__device__ __forceinline__ void GemvQ6Rows(
+    int row_base, int t0, int lane, int wave, float4 (*sx)[4][kWave],
+    const std::uint8_t* __restrict__ q6, const __half* __restrict__ d6, int n,
+    int k_arg, int ldq6, const float* __restrict__ x, int ldx,
+    float* __restrict__ y, int ldy, int rows, int ep) {
+  const int row0 = row_base + wave * kRows;
+  const auto x_row = [&](int tt) {
+    return static_cast<std::size_t>(kExact ? t0 + tt : min(t0 + tt, rows - 1));
+  };
+  const int k = kK > 0 ? kK : k_arg;
+  const int kb = k / 16;
+  float acc[kRows][kTokens] = {};
+  constexpr int kUnroll = kAhead > 0 ? kAhead : 1;
+#pragma unroll kUnroll
+  for (int off0 = 0; off0 < k; off0 += 512) {
+    const int off = off0 + lane * 16;
+    if constexpr (kTokens >= 3) {
+      if (off < k) {
+#pragma unroll
+        for (int tt = wave; tt < kTokens; tt += 8) {
+          const float4* xp =
+              reinterpret_cast<const float4*>(x + x_row(tt) * ldx + off);
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            sx[tt][i][lane] = xp[i];
+        }
+      }
+      __syncthreads();
+    }
+    if (off < k) {
+      const int ld_low = Q6LowStride(k);
+      uint2 lq[kRows];
+      std::uint32_t hq[kRows];
+      float sc[kRows];
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        const int row = min(row0 + r, n - 1);
+        const std::uint8_t* base =
+            q6 + static_cast<std::size_t>(row) * ldq6;
+        lq[r] = *reinterpret_cast<const uint2*>(base + off / 2);
+        hq[r] = *reinterpret_cast<const std::uint32_t*>(
+            base + ld_low + off / 4);
+        sc[r] =
+            __half2float(d6[static_cast<std::size_t>(row) * kb + off / 16]);
+      }
+      if constexpr (kTokens >= 3) {
+        // Unpack one value and reuse it over the tokens, keeping only s
+        // (not 16 unpacked weights per row) in registers; the products are
+        // summed in the same order (i = 0..15).
+        float s[kRows][kTokens] = {};
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+          float xv[kTokens][4];
+#pragma unroll
+          for (int tt = 0; tt < kTokens; ++tt) {
+            const float4 v = sx[tt][g][lane];
+            xv[tt][0] = v.x;
+            xv[tt][1] = v.y;
+            xv[tt][2] = v.z;
+            xv[tt][3] = v.w;
+          }
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const float qv =
+                  Q6Value(lq[r].x, lq[r].y, hq[r], 4 * g + j);
+#pragma unroll
+              for (int tt = 0; tt < kTokens; ++tt)
+                s[r][tt] = fmaf(qv, xv[tt][j], s[r][tt]);
+            }
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < kRows; ++r)
+#pragma unroll
+          for (int tt = 0; tt < kTokens; ++tt)
+            acc[r][tt] = fmaf(sc[r], s[r][tt], acc[r][tt]);
+      } else {
+#pragma unroll
+        for (int tt = 0; tt < kTokens; ++tt) {
+          const float4* xp =
+              reinterpret_cast<const float4*>(x + x_row(tt) * ldx + off);
+          float xv[16];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float4 v = xp[i];
+            xv[4 * i] = v.x;
+            xv[4 * i + 1] = v.y;
+            xv[4 * i + 2] = v.z;
+            xv[4 * i + 3] = v.w;
+          }
+#pragma unroll
+          for (int r = 0; r < kRows; ++r) {
+            float s = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+              s = fmaf(Q6Value(lq[r].x, lq[r].y, hq[r], i), xv[i], s);
+            acc[r][tt] = fmaf(sc[r], s, acc[r][tt]);
+          }
+        }
+      }
+    }
+    if constexpr (kTokens >= 3)
+      __syncthreads();
+  }
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    const int row = row0 + r;
+#pragma unroll
+    for (int tt = 0; tt < kTokens; ++tt) {
+      const float v = WaveSum(acc[r][tt]);
+      if (lane == 0 && row < n && (kExact || t0 + tt < rows)) {
+        float* out = y + static_cast<std::size_t>(t0 + tt) * ldy + row;
+        if (ep == static_cast<int>(Epilogue::kAdd))
+          *out = *out + v;
+        else if (ep == static_cast<int>(Epilogue::kRelu2))
+          *out = Relu2(v);
+        else
+          *out = v;
+      }
+    }
+  }
+}
+
 constexpr int kEmbd = 3072;
 constexpr int kStreams = 3;
 

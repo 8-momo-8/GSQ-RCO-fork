@@ -1,9 +1,11 @@
 // Component layout of a NemoChonk session for Gufo's component cache.
 //
 // Rows: each sparse-MQA trunk block keeps, per position, a K row and a V row
-// (f16, one 256-wide head: 512 bytes each) and an indexer key row (f16, 128
-// wide: 256 bytes): append rows over the whole context, in demand-mapped
-// regions at fixed addresses, so checkpoints may share their pages.
+// (rotated Lloyd-Max int2 + two 16-bit E4M3 headers, 68 bytes each) and an
+// indexer key row (symmetric int8 + two F16 scales, 132 bytes): append rows
+// over the whole context, in demand-mapped regions at fixed addresses, so
+// checkpoints may share their pages. A per-session F16 sink+recent side cache
+// is not part of the checkpoint state (restore falls back to the packed rows).
 // Private state, valid only at its exact boundary: the 64-byte metadata, the
 // logits of the last token, and per Gated DeltaProduct trunk block its
 // recurrent state (f32 [24][64][128]) and its convolution history (f32
@@ -37,9 +39,11 @@ namespace gufo::models::nemochonk {
 
 class Session;
 
-inline constexpr std::uint32_t kStateLayoutVersion = 2;
-inline constexpr std::size_t kKvRowBytes = Config::kHeadDim * 2;  // f16
-inline constexpr std::size_t kIdxRowBytes = Config::kIdxDim * 2;  // f16
+inline constexpr std::uint32_t kStateLayoutVersion = 4;
+inline constexpr std::size_t kKvRowBytes =
+    Config::kHeadDim / 4 + 4;  // packed int2 + 2 E4M3 headers (68)
+inline constexpr std::size_t kIdxRowBytes =
+    Config::kIdxDim + 4;  // symmetric int8 + 2 f16 scales (132)
 inline constexpr std::size_t kGdpStateBytes =
     std::size_t{Config::kGdpHeads} * Config::kGdpValue * Config::kGdpKey * 4;
 inline constexpr std::size_t kGdpConvBytes =

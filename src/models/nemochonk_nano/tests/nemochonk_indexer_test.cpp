@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <numeric>
 #include <vector>
@@ -50,6 +51,81 @@ std::vector<T> Down(const T* d, std::size_t n) {
   std::vector<T> h(n);
   HIPC(hipMemcpy(h.data(), d, n * sizeof(T), hipMemcpyDeviceToHost));
   return h;
+}
+
+/// IEEE F32 -> F16 bits (round to nearest even).
+std::uint16_t FloatToHalfBits(float f) {
+  std::uint32_t u = 0;
+  std::memcpy(&u, &f, 4);
+  const std::uint16_t sign = static_cast<std::uint16_t>((u >> 16) & 0x8000u);
+  const int exp = static_cast<int>((u >> 23) & 0xFFu) - 127;
+  std::uint32_t mant = u & 0x7FFFFFu;
+  if (exp > 15) return static_cast<std::uint16_t>(sign | 0x7C00u);
+  if (exp < -24) return sign;
+  if (exp < -14) {
+    mant |= 0x800000u;
+    const int sh = -14 - exp;
+    std::uint32_t h = mant >> (13 + sh);
+    h += (mant >> (12 + sh)) & 1u;
+    return static_cast<std::uint16_t>(sign | h);
+  }
+  std::uint32_t h = (static_cast<std::uint32_t>(exp + 15) << 10) |
+                    (mant >> 13);
+  h += (mant >> 12) & 1u;
+  return static_cast<std::uint16_t>(sign | h);
+}
+float HalfBitsToFloat(std::uint16_t h) {
+  const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+  std::uint32_t exp = (h >> 10) & 0x1Fu, mant = h & 0x3FFu;
+  std::uint32_t bits;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      while ((mant & 0x400u) == 0) {
+        mant <<= 1;
+        --exp;
+      }
+      exp += 1;
+      mant &= 0x3FFu;
+      bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7F800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+/// Packs one 128-value indexer key row and returns the F16 values the
+/// kernels decode (matching StoreIdxRow128 / Idx8Load16Half).
+void PackKeyRow(const _Float16* src, std::uint8_t* dst, float* decoded) {
+  constexpr int kDim = 128, kBlock = 64, kRow = 132;
+  std::memset(dst, 0, kRow);
+  for (int blk = 0; blk < 2; ++blk) {
+    float mx = 0.0f;
+    for (int i = 0; i < kBlock; ++i)
+      mx = std::max(mx, std::fabs(static_cast<float>(src[blk * kBlock + i])));
+    const std::uint16_t scbits =
+        FloatToHalfBits(mx > 0.0f ? mx / 127.0f : 0.0f);
+    const float sc = HalfBitsToFloat(scbits);
+    dst[128 + blk * 2] = static_cast<std::uint8_t>(scbits & 0xFFu);
+    dst[128 + blk * 2 + 1] = static_cast<std::uint8_t>(scbits >> 8);
+    for (int i = 0; i < kBlock; ++i) {
+      const float x = static_cast<float>(src[blk * kBlock + i]);
+      int q = 0;
+      if (sc > 0.0f) {
+        q = static_cast<int>(std::nearbyint(x / sc));
+        q = std::max(-127, std::min(127, q));
+      }
+      const int at = blk * kBlock + i;
+      dst[at] = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+      decoded[at] = HalfBitsToFloat(FloatToHalfBits(q * sc));
+    }
+  }
 }
 
 struct Case {
@@ -137,7 +213,8 @@ int main() {
   HIPC(hipStreamCreate(&stream));
   auto* q = DevAlloc<float>(kRows * kHeads * kDim);
   auto* w = DevAlloc<float>(kRows * kHeads);
-  auto* keys = DevAlloc<__half>(std::size_t{kKeys} * kDim);
+  auto* keys = DevAlloc<std::uint8_t>(
+      std::size_t{kKeys} * hipk::IdxRowBytes());
   auto* score = DevAlloc<float>(kScoreFloats);
   auto* sel = DevAlloc<std::int32_t>(9 * kTopK);
   auto* count = DevAlloc<std::int32_t>(9);
@@ -175,6 +252,7 @@ int main() {
   };
   for (const Case& c : cases) {
     std::vector<_Float16> hk(std::size_t{kKeys} * kDim, 0);
+    std::vector<std::uint8_t> pk(std::size_t{kKeys} * hipk::IdxRowBytes());
     std::vector<float> host(kKeys);
     for (int i = 0; i < kKeys; ++i) {
       const int p = c.runs ? (i + 9000) % kKeys : place[i];
@@ -184,10 +262,11 @@ int main() {
         hk[std::size_t(i) * kDim] = static_cast<_Float16>(v);
       else if (p >= c.positive + c.zero)
         hk[std::size_t(i) * kDim + 1] = static_cast<_Float16>(v);
-      host[i] = p < c.positive ? v : p >= c.positive + c.zero ? -v : 0.0f;
+      float dec[kDim];
+      PackKeyRow(&hk[std::size_t(i) * kDim], &pk[std::size_t(i) * 132], dec);
+      host[i] = dec[0] - dec[1];
     }
-    HIPC(hipMemcpy(keys, hk.data(), hk.size() * sizeof(_Float16),
-                   hipMemcpyHostToDevice));
+    HIPC(hipMemcpy(keys, pk.data(), pk.size(), hipMemcpyHostToDevice));
     const int ld = (kKeys + 3) & ~3;
     const auto reset = [&] {
       Up(sel, std::vector<std::int32_t>(kRows * kTopK, kUnwritten));

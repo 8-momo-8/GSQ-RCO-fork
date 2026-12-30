@@ -62,7 +62,8 @@ __half* RandomHalf(std::size_t n) {
   return p;
 }
 
-/// A random matrix; every weight scale is 2^-10.
+/// A random matrix; every weight scale is 2^-10. The packed 6-bit decode copy
+/// is present too, as the one-launch and batched GDP paths require it.
 hipk::Q8Matrix Matrix(int n, int k) {
   const int ldq = hipk::Q8RowStride(k);
   std::vector<std::int8_t> qs(static_cast<std::size_t>(n) * ldq);
@@ -75,6 +76,18 @@ hipk::Q8Matrix Matrix(int n, int k) {
   Check(hipMemcpy(s, d.data(), d.size() * 2, hipMemcpyHostToDevice));
   hipk::Q8Matrix m{q, s, n, k, ldq};
   m.tail = hipk::PackQ8Tails(nullptr, m);
+  const int ldq6 = hipk::Q6RowStride(k);
+  std::vector<std::uint8_t> q6(static_cast<std::size_t>(n) * ldq6);
+  for (auto& v : q6)
+    v = static_cast<std::uint8_t>(rng() & 0xFFu);
+  std::vector<std::uint16_t> d6(static_cast<std::size_t>(n) * k / 16, 0x1400);
+  auto* q6d = Zeroed<std::uint8_t>(q6.size());
+  auto* d6d = Zeroed<__half>(d6.size());
+  Check(hipMemcpy(q6d, q6.data(), q6.size(), hipMemcpyHostToDevice));
+  Check(hipMemcpy(d6d, d6.data(), d6.size() * 2, hipMemcpyHostToDevice));
+  m.q6 = q6d;
+  m.d6 = d6d;
+  m.ldq6 = ldq6;
   return m;
 }
 
@@ -158,20 +171,30 @@ void Attention() {
   constexpr int kRows = 3, kPos = 1500;
   constexpr std::size_t kKeys = kPos + kRows;
   float* q = Random(std::size_t{kRows} * C::kQ, 0.1F);
-  const __half* k = RandomHalf(kKeys * C::kHeadDim);
-  const __half* v = RandomHalf(kKeys * C::kHeadDim);
+  const float* kf =
+      Random(kKeys * C::kHeadDim, 0.5F);
+  const float* vf =
+      Random(kKeys * C::kHeadDim, 0.5F);
+  auto* k = Zeroed<std::uint8_t>(kKeys * hipk::KvRowBytes());
+  auto* v = Zeroed<std::uint8_t>(kKeys * hipk::KvRowBytes());
+  const hipk::KvSideCache no_side{};
+  hipk::StoreKvRows(nullptr, kf, C::kHeadDim, k, no_side, false, true, 0,
+                    static_cast<int>(kKeys));
+  hipk::StoreKvRows(nullptr, vf, C::kHeadDim, v, no_side, false, false, 0,
+                    static_cast<int>(kKeys));
+  Check(hipStreamSynchronize(nullptr));
   constexpr std::size_t kOut = std::size_t{kRows} * C::kQ;
   float* out = Zeroed<float>(kOut);
   float* part =
       Zeroed<float>(std::size_t{32} * kRows * C::kHeads * (C::kHeadDim + 2));
   Case("attention", {{out, kOut}}, {}, nullptr, 0, [&] {
-    return hipk::AttentionSplitCombine(nullptr, q, C::kQ, k, v, kPos, kRows,
-                                       nullptr, nullptr, 0, out, C::kQ, part, 0,
-                                       bound);
+    return hipk::AttentionSplitCombine(nullptr, q, C::kQ, k, v, no_side, false,
+                                       kPos, kRows, nullptr, nullptr, 0, out,
+                                       C::kQ, part, 0, bound);
   });
   hipk::AttnLanes lanes;
-  lanes.lane[lanes.n++] = {k, v, kPos, 0, 2, false};
-  lanes.lane[lanes.n++] = {k, v, 700, 2, 1, false};
+  lanes.lane[lanes.n++] = {k, v, no_side, false, kPos, 0, 2, false};
+  lanes.lane[lanes.n++] = {k, v, no_side, false, 700, 2, 1, false};
   Case("attention lanes", {{out, kOut}}, {}, nullptr, 0, [&] {
     return hipk::AttentionSplitCombineLanes(
         nullptr, q, C::kQ, lanes, nullptr, nullptr, 0, out, C::kQ, part, bound);

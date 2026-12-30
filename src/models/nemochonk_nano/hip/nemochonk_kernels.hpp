@@ -16,6 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/models/nemochonk_nano/hip/nemochonk_cache.hpp"
+
 namespace gufo::models::nemochonk::hipk {
 
 struct Q8Matrix {
@@ -32,6 +34,14 @@ struct Q8Matrix {
   /// which is gone from the cache by its next use.
   const __half* dc{nullptr};
   int dc_rows{0};  // rows between two chunks of dc: n of the whole matrix
+  /// Optional low-bit decode copy: signed 6-bit values split into their
+  /// low 4 bits (nibbles, Q6LowStride bytes a row, two values a byte) and
+  /// high 2 bits (Q6HighStride bytes a row, four values a byte), with one
+  /// half scale per 16-value block (scales [n][k/16]). Read only by
+  /// GemvQ6/GemvQ6Rows; null when the decode copy is off.
+  const std::uint8_t* q6{nullptr};
+  const __half* d6{nullptr};
+  int ldq6{0};
 };
 
 /// Rows [row0, row0 + n) of `w`.
@@ -41,6 +51,10 @@ struct Q8Matrix {
     w.d += static_cast<std::size_t>(row0) * (w.k / 32);
   if (w.dc != nullptr)
     w.dc += static_cast<std::size_t>(row0) * 2;
+  if (w.q6 != nullptr)
+    w.q6 += static_cast<std::size_t>(row0) * w.ldq6;
+  if (w.d6 != nullptr)
+    w.d6 += static_cast<std::size_t>(row0) * (w.k / 16);
   w.n = n;
   return w;
 }
@@ -51,6 +65,22 @@ struct Q8Matrix {
 [[nodiscard]] constexpr int Q8RowStride(int k) {
   return k % 1024 == 0 ? k + 256 : k;
 }
+
+/// Packed 6-bit decode copy rows: the low 4 bits of each value in k/2 bytes
+/// (two nibbles a byte), then its high 2 bits in k/4 bytes (four values a
+/// byte); the two planes have Q8RowStride's half/quarter padding.
+[[nodiscard]] constexpr int Q6LowStride(int k) {
+  return k / 2 + (k % 1024 == 0 ? 128 : 0);
+}
+[[nodiscard]] constexpr int Q6HighStride(int k) {
+  return k / 4 + (k % 1024 == 0 ? 64 : 0);
+}
+/// Row stride of the packed 6-bit decode copy: 3k/4 bytes, plus 192 bytes
+/// when k is a multiple of 1024 (three quarters of Q8RowStride's padding).
+[[nodiscard]] constexpr int Q6RowStride(int k) {
+  return Q6LowStride(k) + Q6HighStride(k);
+}
+
 
 /// Repacked MXFP4 experts are stored chunk-major: block b (32 values) of
 /// row `row` of expert e sits at Mxfp4Index(e, row, b, n, kb), so each
@@ -120,6 +150,15 @@ enum class Epilogue : int {
 /// y[t*ldy + r] = epilogue(sum_k W[r][k] x[t*ldx + k]) for r < w.n, t < rows.
 void GemvQ8(hipStream_t s, const Q8Matrix& w, const float* x, int ldx, float* y,
             int ldy, int rows, Epilogue ep);
+
+/// Same for the matrix's packed 6-bit decode copy (w.q6/w.d6); the values
+/// follow the Q8 matrix quantized per 32-value block to 6 bits.
+void GemvQ6(hipStream_t s, const Q8Matrix& w, const float* x, int ldx, float* y,
+            int ldy, int rows, Epilogue ep);
+
+/// Quantizes the Q8 matrix w into its packed 6-bit decode copy (w.q6, w.d6).
+/// Reads w.qs and w.d, so it runs before ChunkQ8Scales replaces w.d.
+void RepackQ6(hipStream_t s, const Q8Matrix& w);
 
 /// Same for a dense (F32 or BF16) matrix.
 /// Copies of float4-aligned regions, all in one launch.
@@ -328,22 +367,40 @@ void GdpGateNorm(hipStream_t s, float* o, const float* gate, int ld_gate,
                  const float* norm, int rows, float eps, int ldo = 1536,
                  _Float16* out16 = nullptr);
 
-/// Stores one F32 row per token as F16 at cache rows [pos0, pos0 + rows).
-void StoreF16Rows(hipStream_t s, const float* x, int ldx, __half* cache,
-                  int dim, int pos0, int rows);
+/// Stores F32 K/V rows at positions [pos0, pos0 + rows) into the packed int2
+/// cache (always the rotated basis) and the F16 side cache (native or
+/// rotated basis according to `native`). `is_key` selects side.k (and updates
+/// the side tags) or side.v.
+void StoreKvRows(hipStream_t s, const float* x, int ldx, std::uint8_t* cache,
+                 const KvSideCache& side, bool native, bool is_key, int pos0,
+                 int rows);
+
+/// Stores F32 128-wide indexer rows at positions [pos0, pos0 + rows) into
+/// the packed int8 index cache.
+void StoreIdxRows(hipStream_t s, const float* x, int ldx, std::uint8_t* cache,
+                  int pos0, int rows);
+
+/// Rotates F16 side rows (rows of 256 halves) in place 128 elements at a time.
+void RotateSideCacheKv(hipStream_t s, __half* data, int rows);
+
+/// Undoes the rotated basis on MQA attention outputs (`rows` rows of 16
+/// heads x 256 values, stride ldo). With `all`, every row; else row r iff
+/// bit r of `mask` is set (mask covers at most 32 rows).
+void UnrotateMqaOutRows(hipStream_t s, float* out, int ldo, int rows, bool all,
+                        unsigned mask = 0u);
 
 /// Indexer scores: score[t][j] = sum_h (w[t][h] * w_scale) relu(q[t][h] .
 /// key[j]) for j <= pos0 + t (causal), -inf after. q [rows][4][128], w
 /// [rows][4], keys F16 [n_kv][128]. score row stride ld.
 void IndexerScores(hipStream_t s, const float* q, const float* w, float w_scale,
-                   const __half* keys, int n_kv, int pos0, int rows,
+                   const std::uint8_t* keys, int n_kv, int pos0, int rows,
                    float* score, int ld, int tree_mode = 0);
 
 /// One lane of IndexerScoresLanes: IndexerScores' operands (rows <= 8).
 struct IdxScoreLane {
   const float* q{};
   const float* w{};
-  const __half* keys{};
+  const std::uint8_t* keys{};
   int n_kv{0};
   int pos0{0};
   int rows{0};
@@ -363,8 +420,8 @@ void IndexerScoresLanes(hipStream_t s, const IdxScoreLanes& lanes,
 /// F16 and q splits into F16 hi + lo, so the dots keep F32 accuracy (they
 /// differ from IndexerScores in rounding). A score does not depend on `rows`.
 void IndexerScoresMma(hipStream_t s, const float* q, const float* w,
-                      float w_scale, const __half* keys, int n_kv, int pos0,
-                      int rows, float* score, int ld);
+                      float w_scale, const std::uint8_t* keys, int n_kv,
+                      int pos0, int rows, float* score, int ld);
 
 /// Exact top-k of each score row (k = 2048): writes the selected key indices
 /// in ascending order to sel[t][0..k) (rows with fewer causal keys than k
@@ -381,7 +438,8 @@ std::size_t TopKScratchBytes(int rows, int n_kv);
 /// false on overflow so the caller can fall back to dense IndexerScoresMma +
 /// TopK. Output `sel` and `count` are bit-identical to the dense path.
 bool IndexerTopKFiltered(hipStream_t s, const float* q, const float* w,
-                         float w_scale, const __half* keys, int n_kv, int pos0,
+                         float w_scale, const std::uint8_t* keys, int n_kv,
+                         int pos0,
                          int rows, int k, float* scratch,
                          std::size_t scratch_floats, std::int32_t* sel,
                          std::int32_t* count);
@@ -391,18 +449,24 @@ bool IndexerTopKFiltered(hipStream_t s, const float* q, const float* w,
 /// DRAM writes and reads; runs asynchronously with zero host sync when the
 /// per-split candidate capacity exceeds the maximum keys per split.
 bool IndexerTopKDecodeFiltered(hipStream_t s, const float* q, const float* w,
-                               float w_scale, const __half* keys, int n_kv,
-                               int pos0, int rows, int k, float* scratch,
-                               std::size_t scratch_floats, std::int32_t* sel,
-                               std::int32_t* count, int tree_mode = 0);
+                               float w_scale, const std::uint8_t* keys,
+                               int n_kv, int pos0, int rows, int k,
+                               float* scratch, std::size_t scratch_floats,
+                               std::int32_t* sel, std::int32_t* count,
+                               int tree_mode = 0);
 
-/// MQA attention of `rows` query tokens at positions pos0 + t over the F16
-/// cache (one KV head, 16 query heads of 256, scale 1/16). With `sel`
-/// non-null, token t attends to keys sel[t][0..count[t]); otherwise to keys
-/// 0..pos0 + t. q rows have stride ldq; out [rows][16*256]. With `scratch` and
-/// `waits`, up to 16 rows run AttentionSplitCombine.
-void Attention(hipStream_t s, const float* q, int ldq, const __half* k_cache,
-               const __half* v_cache, int pos0, int rows,
+/// MQA attention of `rows` query tokens at positions pos0 + t over the
+/// packed int2 / F16 side caches (one KV head, 16 query heads of 256, scale
+/// 1/16). In `native` mode the F16 side cache is read directly (the pass fits
+/// the side window and Q is native); otherwise Q is rotated, keys come from
+/// the tagged side cache or the packed int2 rows, and the output is unrotated
+/// before returning. With `sel` non-null, token t attends to keys
+/// sel[t][0..count[t]); otherwise to keys 0..pos0 + t. q rows have stride ldq;
+/// out [rows][16*256]. With `scratch` and `waits`, up to 16 rows run
+/// AttentionSplitCombine.
+void Attention(hipStream_t s, const float* q, int ldq,
+               const std::uint8_t* k_cache, const std::uint8_t* v_cache,
+               const KvSideCache& side, bool native, int pos0, int rows,
                const std::int32_t* sel, const std::int32_t* count, int sel_ld,
                float* out, int ldo = 4096, float* scratch = nullptr,
                int tree_mode = 0, const WaitBound& waits = {});

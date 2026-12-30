@@ -920,7 +920,7 @@ const int kAttnBatches[] = {1, 7, 64, 333, 512, 2048};
 
 struct AttnBufs {
   float *q, *out, *ref;
-  __half *k, *v;
+  std::uint8_t *k, *v;
   std::int32_t *sel, *count;
 };
 
@@ -954,19 +954,87 @@ void InBatches(int rows, int bt, F&& f) {
 void Prefill(AttnBufs& b, int pos0, bool sparse, int t0, int n, float* out,
              hipk::ActPrecision p) {
   const std::size_t tt = static_cast<std::size_t>(t0);
-  hipk::AttentionPrefill(nullptr, b.q + tt * kQDim, kQDim, b.k, b.v, pos0 + t0,
-                         n, sparse ? b.sel + tt * kTopK : nullptr,
+  const hipk::KvSideCache no_side{};
+  hipk::AttentionPrefill(nullptr, b.q + tt * kQDim, kQDim, b.k, b.v, no_side,
+                         false, pos0 + t0, n,
+                         sparse ? b.sel + tt * kTopK : nullptr,
                          sparse ? b.count + tt : nullptr, kTopK,
                          out + tt * kQDim, p);
+}
+
+/// Host int2 codec matching nemochonk_cache.hpp for the F64 reference.
+double I2Scale(uint8_t encoded) {
+  const unsigned e = (encoded >> 3) & 15u, m = encoded & 7u;
+  if (e == 0)
+    return static_cast<double>(m) / 512.0;
+  const std::uint32_t bits = ((e + 120u) << 23) | (m << 20);
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+double I2HeaderMean(std::uint16_t h) {
+  const double v = I2Scale(static_cast<uint8_t>(h & 0x7Fu));
+  return (h & 0x80u) ? -v : v;
+}
+double I2HeaderSigma(std::uint16_t h) {
+  return I2Scale(static_cast<uint8_t>(h >> 8));
+}
+double I2Level(unsigned code) {
+  constexpr double kScale = 1.13217;
+  const double inner = 0.45278003 * kScale, outer = 1.5104176 * kScale;
+  const double mag = ((code ^ (code >> 1)) & 1u) ? inner : outer;
+  return code < 2u ? -mag : mag;
+}
+void Hadamard128(std::vector<double>& v, int off) {
+  for (int len = 1; len < 128; len <<= 1)
+    for (int i = 0; i < 128; i += 2 * len)
+      for (int j = 0; j < len; ++j) {
+        const double a = v[off + i + j], b = v[off + i + j + len];
+        v[off + i + j] = a + b;
+        v[off + i + j + len] = a - b;
+      }
+  constexpr double kScale = 0.08838834764831845;
+  for (int i = 0; i < 128; ++i)
+    v[off + i] *= kScale;
 }
 
 /// F64 attention of sampled rows; max |out - f64| / max |f64| per kernel.
 void AttnF64(AttnBufs& b, int pos0, bool sparse, const std::vector<float>& wmma,
              const std::vector<float>& dec, double& e_wmma, double& e_dec) {
+  const int stride = hipk::KvRowBytes();
+  std::vector<std::uint8_t> kb(static_cast<std::size_t>(kAttnCtx) * stride);
+  std::vector<std::uint8_t> vb(kb.size());
+  HIPC(hipMemcpy(kb.data(), b.k, kb.size(), hipMemcpyDeviceToHost));
+  HIPC(hipMemcpy(vb.data(), b.v, vb.size(), hipMemcpyDeviceToHost));
   const std::size_t nkv = static_cast<std::size_t>(kAttnCtx) * kHeadDim;
-  std::vector<std::uint16_t> kh(nkv), vh(nkv);
-  HIPC(hipMemcpy(kh.data(), b.k, nkv * 2, hipMemcpyDeviceToHost));
-  HIPC(hipMemcpy(vh.data(), b.v, nkv * 2, hipMemcpyDeviceToHost));
+  std::vector<float> kh(nkv), vh(nkv);
+  std::vector<float> ksig(static_cast<std::size_t>(kAttnCtx) * 2);
+  const auto decode = [&](const std::vector<std::uint8_t>& src,
+                          std::vector<float>& dst) {
+    for (int key = 0; key < kAttnCtx; ++key) {
+      const std::uint8_t* row =
+          src.data() + static_cast<std::size_t>(key) * stride;
+      for (int blk = 0; blk < 2; ++blk) {
+        std::uint16_t hdr;
+        std::memcpy(&hdr, row + 64 + 2 * blk, 2);
+        const double mean = I2HeaderMean(hdr);
+        const double sigma = I2HeaderSigma(hdr);
+        if (&src == &kb)
+          ksig[static_cast<std::size_t>(key) * 2 + blk] =
+              static_cast<float>(sigma * sigma);
+        for (int i = 0; i < 128; ++i) {
+          const int d = blk * 128 + i;
+          const unsigned byte = row[d >> 2];
+          const unsigned code = (byte >> (2 * (d & 3))) & 3u;
+          const double val = mean + sigma * I2Level(code);
+          dst[static_cast<std::size_t>(key) * kHeadDim + d] =
+              HalfToFloat(HalfBits(static_cast<float>(val)));
+        }
+      }
+    }
+  };
+  decode(kb, kh);
+  decode(vb, vh);
   const std::vector<float> q =
       Down(b.q, static_cast<std::size_t>(kAttnRows) * kQDim);
   const std::vector<std::int32_t> sel =
@@ -976,31 +1044,45 @@ void AttnF64(AttnBufs& b, int pos0, bool sparse, const std::vector<float>& wmma,
   for (int t : {0, 1, 63, 700, 1500, 2047}) {
     const int n = sparse ? cnt[t] : pos0 + t + 1;
     for (int h = 0; h < kHeads; ++h) {
+      std::vector<double> qr(kHeadDim);
+      for (int d = 0; d < kHeadDim; ++d)
+        qr[d] = q[static_cast<std::size_t>(t) * kQDim + h * kHeadDim + d];
+      Hadamard128(qr, 0);
+      Hadamard128(qr, 128);
+      double qn[2] = {0, 0};
+      for (int d = 0; d < kHeadDim; ++d)
+        qn[d >> 7] += qr[d] * qr[d];
       std::vector<double> sc(n);
       double m = -1e300;
       for (int j = 0; j < n; ++j) {
         const int key =
             sparse ? sel[static_cast<std::size_t>(t) * kTopK + j] : j;
-        double d = 0;
+        double dot = 0;
         for (int i = 0; i < kHeadDim; ++i)
-          d += static_cast<double>(
-                   q[static_cast<std::size_t>(t) * kQDim + h * kHeadDim + i]) *
-               HalfToFloat(kh[static_cast<std::size_t>(key) * kHeadDim + i]);
-        sc[j] = d / 16.0;
+          dot += qr[i] *
+                 kh[static_cast<std::size_t>(key) * kHeadDim + i];
+        const double pen = 0.5 * 0.1325 / 256.0 *
+                           (static_cast<double>(ksig[key * 2]) * qn[0] +
+                            static_cast<double>(ksig[key * 2 + 1]) * qn[1]);
+        sc[j] = dot / 16.0 - pen;
         m = std::max(m, sc[j]);
       }
       double l = 0;
       for (double& v : sc)
         l += v = std::exp(v - m);
+      std::vector<double> out(kHeadDim, 0.0);
+      for (int j = 0; j < n; ++j) {
+        const int key =
+            sparse ? sel[static_cast<std::size_t>(t) * kTopK + j] : j;
+        for (int i = 0; i < kHeadDim; ++i)
+          out[i] += sc[j] * vh[static_cast<std::size_t>(key) * kHeadDim + i];
+      }
+      for (int i = 0; i < kHeadDim; ++i)
+        out[i] /= l;
+      Hadamard128(out, 0);
+      Hadamard128(out, 128);
       for (int i = 0; i < kHeadDim; ++i) {
-        double o = 0;
-        for (int j = 0; j < n; ++j) {
-          const int key =
-              sparse ? sel[static_cast<std::size_t>(t) * kTopK + j] : j;
-          o += sc[j] *
-               HalfToFloat(vh[static_cast<std::size_t>(key) * kHeadDim + i]);
-        }
-        o /= l;
+        const double o = out[i];
         const std::size_t at =
             static_cast<std::size_t>(t) * kQDim + h * kHeadDim + i;
         mr = std::max(mr, std::fabs(o));
@@ -1028,7 +1110,8 @@ void CheckAttention(AttnBufs& b) {
   for (hipk::ActPrecision p : kModes)
     for (const Case& c : cases) {
       MakeSel(b, c.pos0, rows, 31 + c.pos0);
-      hipk::Attention(nullptr, b.q, kQDim, b.k, b.v, c.pos0, rows,
+      hipk::Attention(nullptr, b.q, kQDim, b.k, b.v, hipk::KvSideCache{},
+                      false, c.pos0, rows,
                       c.sparse ? b.sel : nullptr, c.sparse ? b.count : nullptr,
                       kTopK, b.ref);
       const std::vector<float> ref = Down(b.ref, no);
@@ -1098,7 +1181,8 @@ void BenchAttention(AttnBufs& b) {
           5);
       const double td = TimeUs(
           [&](int) {
-            hipk::Attention(nullptr, b.q, kQDim, b.k, b.v, pos0, rows,
+            hipk::Attention(nullptr, b.q, kQDim, b.k, b.v,
+                            hipk::KvSideCache{}, false, pos0, rows,
                             sparse ? b.sel : nullptr,
                             sparse ? b.count : nullptr, kTopK, b.ref);
           },
@@ -1397,8 +1481,10 @@ int main(int argc, char** argv) {
     b.q = DevAlloc<float>(no);
     b.out = DevAlloc<float>(no);
     b.ref = DevAlloc<float>(no);
-    b.k = DevAlloc<__half>(nkv);
-    b.v = DevAlloc<__half>(nkv);
+    b.k = DevAlloc<std::uint8_t>(
+        static_cast<std::size_t>(kAttnCtx) * hipk::KvRowBytes());
+    b.v = DevAlloc<std::uint8_t>(
+        static_cast<std::size_t>(kAttnCtx) * hipk::KvRowBytes());
     b.sel = DevAlloc<std::int32_t>(static_cast<std::size_t>(kAttnRows) * kTopK);
     b.count = DevAlloc<std::int32_t>(kAttnRows);
     {
@@ -1407,13 +1493,15 @@ int main(int argc, char** argv) {
       for (float& v : q)
         v = 1.5f * r.Normal();
       Up(b.q, q);
-      std::vector<std::uint16_t> kv(nkv);
+      std::vector<float> kv(nkv);
       for (auto& v : kv)
-        v = HalfBits(r.Normal());
-      HIPC(hipMemcpy(b.k, kv.data(), nkv * 2, hipMemcpyHostToDevice));
+        v = r.Normal();
+      hipk::StoreKvRows(nullptr, kv.data(), kHeadDim, b.k,
+                        hipk::KvSideCache{}, false, true, 0, kAttnCtx);
       for (auto& v : kv)
-        v = HalfBits(r.Normal());
-      HIPC(hipMemcpy(b.v, kv.data(), nkv * 2, hipMemcpyHostToDevice));
+        v = r.Normal();
+      hipk::StoreKvRows(nullptr, kv.data(), kHeadDim, b.v,
+                        hipk::KvSideCache{}, false, false, 0, kAttnCtx);
     }
     if (check)
       CheckAttention(b);

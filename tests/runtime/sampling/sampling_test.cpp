@@ -105,6 +105,27 @@ void TestReasoningLoopGuardForcesTheEnd() {
     sampler.Accept(token);
   Expect(sampler.ForcedToken() == TokenId{3},
          "loop guard forces the reasoning end on an exact repeating cycle");
+  // Periods 1-5 are caught too ("should should ...", short alternating
+  // phrases); the 96-token minimum still keeps ordinary prose safe.
+  SamplerState short_period(config);
+  for (int rep = 0; rep < 95; ++rep)
+    short_period.Accept(5);
+  Expect(!short_period.ForcedToken(),
+         "short-period loop guard does not fire below 96 reasoning tokens");
+  short_period.Accept(5);
+  Expect(short_period.ForcedToken() == TokenId{3},
+         "loop guard catches a repeated single token at 96 tokens");
+  SamplerState alternating(config);
+  for (int rep = 0; rep < 47; ++rep) {
+    alternating.Accept(4);
+    alternating.Accept(5);
+  }
+  Expect(!alternating.ForcedToken(),
+         "alternating loop guard does not fire below 96 reasoning tokens");
+  alternating.Accept(4);
+  alternating.Accept(5);
+  Expect(alternating.ForcedToken() == TokenId{3},
+         "loop guard catches a repeated short alternating block");
   // Non-repeating reasoning never fires the guard.
   SamplerState calm(config);
   for (TokenId token = 4; token < 4 + 300; ++token)

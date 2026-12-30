@@ -128,6 +128,7 @@ public:
   void set_position(std::size_t p) { pos_ = p; }
   [[nodiscard]] std::shared_ptr<mem::StateAccount> account() const;
   [[nodiscard]] std::size_t allocated_bytes() const { return bytes_; }
+  [[nodiscard]] std::size_t side_bytes() const { return side_bytes_; }
   /// Device logits of the last row that asked for them. When
   /// logits_screened(), only the rows that can be the maximum hold their
   /// values (the others are -inf): Engine::FullLogits recomputes the row.
@@ -138,9 +139,12 @@ public:
   [[nodiscard]] float logits_margin() const { return logits_margin_; }
 
   struct Mqa {
-    __half* k{};
-    __half* v{};
-    __half* idx{};
+    std::uint8_t* k{};
+    std::uint8_t* v{};
+    std::uint8_t* idx{};
+    __half* k_side{};
+    __half* v_side{};
+    std::uint32_t* side_tags{};
   };
   struct Gdp {
     float* state{};  // [24][64][128]
@@ -196,8 +200,14 @@ private:
   void BackRows(std::size_t first, std::size_t end);
   /// Same for the MTP head's rows.
   void BackMtpRows(std::size_t first, std::size_t end);
+  /// Marks the side cache empty (tags invalidated) and sets the basis state.
+  void InvalidateKvSide(bool rotated);
 
   std::unique_ptr<mem::SessionState> state_;
+  std::shared_ptr<void> side_storage_;
+  std::size_t side_bytes_{0};
+  int side_rows_{0};
+  bool side_rotated_{false};
   std::vector<std::shared_ptr<mem::Region>> regions_;
   std::vector<std::shared_ptr<mem::Region>> mtp_regions_;
   std::size_t mtp_rows_{0};
@@ -395,6 +405,7 @@ public:
 
   /// The state one session holds, as declared to the core.
   [[nodiscard]] std::size_t session_bytes() const;
+  [[nodiscard]] std::size_t side_cache_bytes() const;
   [[nodiscard]] std::size_t demand_mapped_bytes() const;
   [[nodiscard]] std::unique_ptr<Session> NewSession();
 
@@ -659,8 +670,8 @@ private:
   /// With `il` and `lora`, adds the block's attention q/k/v updates to the
   /// fused projection before the cache/norm epilogue.
   void MqaStoreKv(const DeviceBlock& b, Session::Mqa& kv, Scratch& sc, int rows,
-                  std::size_t pos0, const float* xa, bool with_q,
-                  bool xq = false, int il = -1,
+                  std::size_t pos0, const float* xa, bool with_q, bool xq,
+                  bool native, int il = -1,
                   const hip::DeviceLoraPlan* lora = nullptr);
   /// The mixer of block `il` for a DecodeBatch (sc.batch): the projections
   /// for every row at once, each row's cache work on its own session.
@@ -743,7 +754,7 @@ private:
   /// Attention mixer of an MQA block on `xa` into sc.upd. Runs held experts
   /// (Scratch::experts_held, with `add_later`) once the keys are selected.
   void MqaMixer(const DeviceBlock& b, Session::Mqa& kv, Scratch& sc, int rows,
-                std::size_t pos0, const float* xa, bool add_later = false,
+                std::size_t pos0, const float* xa, bool add_later, bool native,
                 int il = -1, const hip::DeviceLoraPlan* lora = nullptr);
   /// Dense or shared expert: up, squared ReLU, down. Each LoRA update
   /// follows its projection, before the next operation consumes it.
@@ -816,9 +827,20 @@ private:
   /// times.
   void ApplyInputRows(const Session& s, float* dst, int copies,
                       std::size_t pos0, int rows);
+  /// The effective side-cache rows (0 when disabled).
+  [[nodiscard]] int SideRows() const;
+  [[nodiscard]] std::size_t SideBytesPerSession() const;
+  [[nodiscard]] int MqaBlockCount() const;
+  [[nodiscard]] hipk::KvSideCache SideCacheOf(const Session::Mqa& m) const;
+  /// Rotates the session's F16 side cache at the first mixed pass and reports
+  /// whether this pass runs the exact native F16 path.
+  bool EnsureKvSide(Session& s, std::size_t pos0, int rows);
+  void RotateSideCaches(Session& s);
 
   Config config_;
   std::size_t max_context_{0};
+  int kv_side_sink_{0};
+  int kv_side_recent_{0};
   std::shared_ptr<const core::GgufReader> reader_;
   hip::DeviceLoraModel lora_model_;
   std::vector<DeviceBlock> blocks_;

@@ -100,20 +100,25 @@ __device__ inline int PairConvGroup(int p, int u) {
 /// first, then chunk s waits for `wait(s)` before reading x.
 template<int kGroups, class Wait>
 __device__ __forceinline__ void OutGemvStriped(
-    int row0, int lane, const std::int8_t* __restrict__ qs,
-    const __half* __restrict__ d, int ldq, const float* __restrict__ x,
+    int row0, int lane, const std::uint8_t* __restrict__ q6,
+    const __half* __restrict__ d6, int ldq6, const float* __restrict__ x,
     float* __restrict__ y, Wait wait) {
-  constexpr int kb = kGdpOutK / 32;
-  int4 q[kGroups][kStripes];
+  constexpr int kb = kGdpOutK / 16;
+  constexpr int ld_low = Q6LowStride(kGdpOutK);
+  uint2 lq[kGroups][kStripes];
+  std::uint32_t hq[kGroups][kStripes];
   float sc[kGroups][kStripes];
 #pragma unroll
   for (int g = 0; g < kGroups; ++g) {
     const std::size_t row = row0 + g * kMegaWaves;
+    const std::uint8_t* base = q6 + row * ldq6;
 #pragma unroll
     for (int it = 0; it < kStripes; ++it) {
       const int off = it * 512 + lane * 16;
-      q[g][it] = *reinterpret_cast<const int4*>(qs + row * ldq + off);
-      sc[g][it] = __half2float(d[row * kb + off / 32]);
+      lq[g][it] = *reinterpret_cast<const uint2*>(base + off / 2);
+      hq[g][it] = *reinterpret_cast<const std::uint32_t*>(
+          base + ld_low + off / 4);
+      sc[g][it] = __half2float(d6[row * kb + off / 16]);
     }
   }
   float acc[kGroups] = {};
@@ -133,14 +138,10 @@ __device__ __forceinline__ void OutGemvStriped(
     }
 #pragma unroll
     for (int g = 0; g < kGroups; ++g) {
-      const int w4[4] = {q[g][it].x, q[g][it].y, q[g][it].z, q[g][it].w};
       float s = 0.0f;
 #pragma unroll
-      for (int i = 0; i < 16; ++i) {
-        const float qv = static_cast<float>(
-            static_cast<std::int8_t>(w4[i / 4] >> (8 * (i % 4))));
-        s = fmaf(qv, xv[i], s);
-      }
+      for (int i = 0; i < 16; ++i)
+        s = fmaf(Q6Value(lq[g][it].x, lq[g][it].y, hq[g][it], i), xv[i], s);
       acc[g] = fmaf(sc[g][it], s, acc[g]);
     }
   }
@@ -265,10 +266,10 @@ __global__ __launch_bounds__(kMegaThreads) __attribute__((
     word = sync + kSyncGate + (b0 - kPairsEnd) / kStripeGateBlocks;
   }
   if (row_base >= 0) {
-    GemvQ8Rows<kPT, kGemvRowsPerWave, kMegaWaves, R != 3, kEmbd, true,
-               kProjAhead<R>>(row_base, 0, lane, wave, sx, A.proj_w.qs,
-                              A.proj_w.d, A.proj_w.n, A.proj_w.k, A.proj_w.ldq,
-                              A.x, A.ldx, A.proj, A.ld_proj, R,
+    GemvQ6Rows<kPT, kGemvRowsPerWave, kMegaWaves, R != 3, kEmbd,
+               kProjAhead<R>>(row_base, 0, lane, wave, sx, A.proj_w.q6,
+                              A.proj_w.d6, A.proj_w.n, A.proj_w.k,
+                              A.proj_w.ldq6, A.x, A.ldx, A.proj, A.ld_proj, R,
                               static_cast<int>(Epilogue::kStore));
     block_done(word);
     return;
@@ -343,8 +344,8 @@ __global__ __launch_bounds__(kMegaThreads) __attribute__((
     if (b < kOutBlocks) {
       static_assert(R == 1, "gdp_out of one row");
       OutGemvStriped<kOutGroups>(
-          b * kMegaWaves * kOutGroups + wave, lane, A.out_w.qs, A.out_w.d,
-          A.out_w.ldq, A.out, A.y, [&](int st) {
+          b * kMegaWaves * kOutGroups + wave, lane, A.out_w.q6, A.out_w.d6,
+          A.out_w.ldq6, A.out, A.y, [&](int st) {
             MegaBlockWait(sync + kSyncNorm + st, kMegaWaves, waits);
           });
       block_done(sync + kSyncOut);
@@ -383,14 +384,16 @@ GdpMegaRan GdpLayerMega(hipStream_t s, const GdpMegaArgs& a) {
   const int rows = a.rows;
   if (rows < 1 || rows > kMaxRows || a.sync == nullptr ||
       a.waits.gave_up == nullptr || a.proj_w.n != kGdpProjRows ||
-      a.proj_w.k != kEmbd || !a.proj_w.tail)
+      a.proj_w.k != kEmbd || a.proj_w.q6 == nullptr ||
+      a.proj_w.d6 == nullptr || a.proj_w.ldq6 < a.proj_w.k / 2)
     return GdpMegaRan::kNo;
   // gdp_out and the HC write in the launch: one row (with more, holding
   // the gdp_out rows' weights costs the projection occupancy, and the tail
   // gains nothing over its own launches).
-  const bool tail = rows == 1 && a.out_w.qs != nullptr &&
-                    a.streams != nullptr && a.out_w.n == kEmbd &&
-                    a.out_w.k == kGdpOutK;
+  const bool tail = rows == 1 && a.out_w.q6 != nullptr &&
+                    a.out_w.d6 != nullptr && a.streams != nullptr &&
+                    a.out_w.n == kEmbd && a.out_w.k == kGdpOutK &&
+                    a.out_w.ldq6 >= a.out_w.k / 2;
   const unsigned blocks = static_cast<unsigned>(
       kAbBlocks + 1 + kGdpPairs * kPairBlocks + kGateBlocks + kNormBlocks +
       (tail ? kOutBlocks + rows : 0));

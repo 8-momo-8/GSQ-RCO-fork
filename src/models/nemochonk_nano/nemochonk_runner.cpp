@@ -555,9 +555,11 @@ public:
   [[nodiscard]] std::string ToolDialectId() const override {
     return std::string(dialect::kId);
   }
-  /// [THINK] and [/THINK] are single control tokens (ids 34, 35).
+  /// [THINK] and [/THINK] are single control tokens (ids 34, 35); a tool
+  /// call also ends reasoning early, as on Qwen4.
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
-    return {dialect::kThinkOpen, dialect::kThinkClose, {dialect::kThinkClose}};
+    return {dialect::kThinkOpen, dialect::kThinkClose,
+            {dialect::kThinkClose, nt::control::kCalls}};
   }
   /// The model may think again after text (the template renders assistant
   /// content as alternating [THINK] blocks and text).

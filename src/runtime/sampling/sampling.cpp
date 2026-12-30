@@ -745,10 +745,11 @@ void SamplerState::OpenReasoning() {
 /// Exact repeating-cycle detection on the reasoning token tail (ported
 /// from qwen4_fast's thinking-loop guard): true when the tail ends with at
 /// least max(4, ceil(96/p)) consecutive copies of a p-token block, for some
-/// period p in [6, 128]. The 2-point prefilter keeps the amortized cost
-/// near O(max period) per token.
+/// period p in [1, 128]. Periods 1-5 catch single-token and short alternating
+/// loops; the 96-token minimum keeps ordinary prose unaffected. The 2-point
+/// prefilter keeps the amortized cost near O(max period) per token.
 bool ReasoningLoopAtTail(std::span<const TokenId> tail) {
-  constexpr std::size_t kMinPeriod = 6;
+  constexpr std::size_t kMinPeriod = 1;
   constexpr std::size_t kMaxPeriod = 128;
   constexpr std::size_t kMinRepeats = 4;
   constexpr std::size_t kMinTotal = 96;

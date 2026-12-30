@@ -62,6 +62,21 @@ __global__ __launch_bounds__(kWaves* kWave) void GemvQ8Kernel(
       ldy, rows, ep);
 }
 
+template<int kTokens, int kRows = kGemvRowsPerWave, int kWaves = kGemvWaves,
+         bool kExact = false, int kK = 0, int kAhead = kK / 512>
+__global__ __launch_bounds__(kWaves* kWave) void GemvQ6Kernel(
+    const std::uint8_t* __restrict__ q6, const __half* __restrict__ d6, int n,
+    int k, int ldq6, const float* __restrict__ x, int ldx,
+    float* __restrict__ y, int ldy, int rows, int ep) {
+  __shared__ float4 sx[kTokens >= 3 ? kTokens : 1][4][kWave];
+  GemvQ6Rows<kTokens, kRows, kWaves, kExact, kK, kAhead>(
+      static_cast<int>(blockIdx.y) * kWaves * kRows,
+      static_cast<int>(blockIdx.x) * kTokens,
+      static_cast<int>(threadIdx.x) % kWave,
+      static_cast<int>(threadIdx.x) / kWave, sx, q6, d6, n, k, ldq6, x, ldx, y,
+      ldy, rows, ep);
+}
+
 /// grid (blocks, regions): region blockIdx.y, float4s strided by the grid.
 __global__ __launch_bounds__(256) void CopyRegionsKernel(CopyList list) {
   const int r = blockIdx.y;
@@ -445,15 +460,43 @@ __global__ __launch_bounds__(kWave) void GdpDecodeFusedKernel(
 constexpr int kHeads = 16, kHeadDim = 256, kIdxHeads = 4, kIdxDim = 128;
 constexpr int kMaxKeys = 2048;
 
-__global__ __launch_bounds__(256) void StoreF16Kernel(
-    const float* __restrict__ x, int ldx, __half* __restrict__ cache, int dim,
-    int pos0, int total) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= total)
+__global__ __launch_bounds__(256) void StoreKvRowsKernel(
+    const float* __restrict__ x, int ldx, std::uint8_t* __restrict__ cache,
+    KvSideCache side, bool native, bool is_key, int pos0, int rows) {
+  __shared__ float smem[288];
+  const int t = blockIdx.x;
+  if (t >= rows)
     return;
-  const int t = idx / dim, i = idx % dim;
-  cache[static_cast<std::size_t>(pos0 + t) * dim + i] =
-      __float2half_rn(x[static_cast<std::size_t>(t) * ldx + i]);
+  const int tid = threadIdx.x;
+  const int pos = pos0 + t;
+  const float val = x[static_cast<std::size_t>(t) * ldx + tid];
+  int slot = -1;
+  const bool store_side = side.WriteSlot(pos, &slot);
+  __half* side_row = nullptr;
+  if (store_side)
+    side_row = (is_key ? side.k : side.v) +
+               static_cast<std::size_t>(slot) * kKvCacheDim;
+  StoreKvRow256(val, smem, cache + static_cast<std::size_t>(pos) * kKv2RowBytes,
+                side_row, store_side, native, smem + 256,
+                reinterpret_cast<std::uint16_t*>(smem + 272));
+  if (store_side && is_key && tid == 0)
+    side.tags[slot] = static_cast<std::uint32_t>(pos);
+}
+
+__global__ __launch_bounds__(256) void StoreIdxRowsKernel(
+    const float* __restrict__ x, int ldx, std::uint8_t* __restrict__ cache,
+    int pos0, int rows) {
+  __shared__ float red[8];
+  const int t = blockIdx.x;
+  if (t >= rows)
+    return;
+  const int tid = threadIdx.x;
+  const bool valid = tid < kIdxCacheDim;
+  const float val =
+      valid ? x[static_cast<std::size_t>(t) * ldx + tid] : 0.0f;
+  StoreIdxRow128(val, valid,
+                 cache + static_cast<std::size_t>(pos0 + t) * kIdx8RowBytes,
+                 red);
 }
 
 using v16h = _Float16 __attribute__((ext_vector_type(16)));
@@ -469,7 +512,7 @@ constexpr int kIdxQStride = kIdxHeads * kIdxDim + 8;  // halves (bank-free)
 /// Block (bx, by) of IndexerScoreDecodeMmaKernel.
 __device__ __forceinline__ void IndexerScoreDecodeBlock(
     int bx, int by, const float* __restrict__ q, const float* __restrict__ w,
-    float w_scale, const __half* __restrict__ keys, int n_kv, int pos0,
+    float w_scale, const std::uint8_t* __restrict__ keys, int n_kv, int pos0,
     int rows, float* __restrict__ score, int ld, int tree_mode) {
   __shared__ __attribute__((aligned(16))) _Float16 qs[8][kIdxQStride];
   __shared__ float ws[8][kIdxHeads];
@@ -502,12 +545,14 @@ __device__ __forceinline__ void IndexerScoreDecodeBlock(
     const int k0 = by * kIdxTileKeys + (wave * 4 + tile) * 16;
     if (k0 >= n_kv || k0 > last_key)
       break;
-    const __half* kr =
-        keys + static_cast<std::size_t>(min(k0 + ln, n_kv - 1)) * kIdxDim;
+    const int kr_row = min(k0 + ln, n_kv - 1);
     v16h b[kIdxDim / 16];
 #pragma unroll
-    for (int st = 0; st < kIdxDim / 16; ++st)
-      b[st] = *reinterpret_cast<const v16h*>(kr + st * 16);
+    for (int st = 0; st < kIdxDim / 16; ++st) {
+      _Float16 kv[16];
+      Idx8Load16Half(keys, kr_row, st * 16, kv);
+      b[st] = *reinterpret_cast<const v16h*>(kv);
+    }
     float total[4] = {};
 #pragma nounroll
     for (int h = 0; h < kIdxHeads; ++h) {
@@ -542,7 +587,7 @@ __device__ __forceinline__ void IndexerScoreDecodeBlock(
 
 __global__ __launch_bounds__(256, 4) void IndexerScoreDecodeMmaKernel(
     const float* __restrict__ q, const float* __restrict__ w, float w_scale,
-    const __half* __restrict__ keys, int n_kv, int pos0, int rows,
+    const std::uint8_t* __restrict__ keys, int n_kv, int pos0, int rows,
     float* __restrict__ score, int ld, int tree_mode) {
   IndexerScoreDecodeBlock(static_cast<int>(blockIdx.x),
                           static_cast<int>(blockIdx.y), q, w, w_scale, keys,
@@ -564,7 +609,7 @@ __global__ __launch_bounds__(256, 4) void IndexerScoreLanesKernel(
 /// is token 2e + l / 16, key l % 16 (coalesced 16-float stores per half-wave).
 __global__ __launch_bounds__(256, 3) void IndexerScoreMmaKernel(
     const float* __restrict__ q, const float* __restrict__ w, float w_scale,
-    const __half* __restrict__ keys, int n_kv, int pos0, int rows,
+    const std::uint8_t* __restrict__ keys, int n_kv, int pos0, int rows,
     float* __restrict__ score, int ld) {
   __shared__
       __attribute__((aligned(16))) _Float16 qs[kIdxTileTokens][kIdxQStride];
@@ -600,12 +645,14 @@ __global__ __launch_bounds__(256, 3) void IndexerScoreMmaKernel(
     // < pos0 + t + 1): tiles wholly past it are skipped.
     if (k0 >= n_kv || k0 > last_key)
       break;
-    const __half* kr =
-        keys + static_cast<std::size_t>(min(k0 + ln, n_kv - 1)) * kIdxDim;
+    const int kr_row = min(k0 + ln, n_kv - 1);
     v16h b[kIdxDim / 16];
 #pragma unroll
-    for (int st = 0; st < kIdxDim / 16; ++st)
-      b[st] = *reinterpret_cast<const v16h*>(kr + st * 16);
+    for (int st = 0; st < kIdxDim / 16; ++st) {
+      _Float16 kv[16];
+      Idx8Load16Half(keys, kr_row, st * 16, kv);
+      b[st] = *reinterpret_cast<const v16h*>(kv);
+    }
     float total0[8] = {}, total1[8] = {};
 #pragma nounroll
     for (int h = 0; h < kIdxHeads; ++h) {
@@ -1356,7 +1403,7 @@ __global__ __launch_bounds__(kTopKThreads) void TopKSplitFinishKernel(
 /// local tiles, and uniformly spaced middle tiles) into score[t][0..S).
 __global__ __launch_bounds__(256, 3) void IndexerScoreMmaSampleKernel(
     const float* __restrict__ q, const float* __restrict__ w, float w_scale,
-    const __half* __restrict__ keys, int p0_tiles, int n_sample_tiles, int rows,
+    const std::uint8_t* __restrict__ keys, int p0_tiles, int n_sample_tiles, int rows,
     float* __restrict__ score, int ld_sample) {
   __shared__
       __attribute__((aligned(16))) _Float16 qs[kIdxTileTokens][kIdxQStride];
@@ -1399,11 +1446,14 @@ __global__ __launch_bounds__(256, 3) void IndexerScoreMmaSampleKernel(
           256 + static_cast<int>(
                     (static_cast<std::int64_t>(g - 256) * mid_src) / mid_dst);
     const int k0 = key_tile * 16;
-    const __half* kr = keys + static_cast<std::size_t>(k0 + ln) * kIdxDim;
+    const int kr_row = k0 + ln;
     v16h b[kIdxDim / 16];
 #pragma unroll
-    for (int st = 0; st < kIdxDim / 16; ++st)
-      b[st] = *reinterpret_cast<const v16h*>(kr + st * 16);
+    for (int st = 0; st < kIdxDim / 16; ++st) {
+      _Float16 kv[16];
+      Idx8Load16Half(keys, kr_row, st * 16, kv);
+      b[st] = *reinterpret_cast<const v16h*>(kv);
+    }
     float total0[8] = {}, total1[8] = {};
 #pragma nounroll
     for (int h = 0; h < kIdxHeads; ++h) {
@@ -1563,7 +1613,7 @@ constexpr int kDecodeFilterSplits = 64;
 /// per-block LDS counters.
 __global__ __launch_bounds__(256, 3) void IndexerScoreMmaFilterKernel(
     const float* __restrict__ q, const float* __restrict__ w, float w_scale,
-    const __half* __restrict__ keys, int n_kv, int pos0, int rows,
+    const std::uint8_t* __restrict__ keys, int n_kv, int pos0, int rows,
     const std::uint32_t* __restrict__ lb, uint2* __restrict__ cand,
     int per_split, std::uint32_t* __restrict__ split_count,
     std::uint32_t* __restrict__ overflow) {
@@ -1607,14 +1657,15 @@ __global__ __launch_bounds__(256, 3) void IndexerScoreMmaFilterKernel(
   const int n_tiles_per_wave = kIdxTileKeys / 16 / 8;  // 4
   const auto load_b2 = [&](int k0a, v16h(&b0)[kIdxDim / 16],
                            v16h(&b1)[kIdxDim / 16]) {
-    const __half* kra =
-        keys + static_cast<std::size_t>(min(k0a + ln, n_kv - 1)) * kIdxDim;
-    const __half* krb =
-        keys + static_cast<std::size_t>(min(k0a + 16 + ln, n_kv - 1)) * kIdxDim;
+    const int kra_row = min(k0a + ln, n_kv - 1);
+    const int krb_row = min(k0a + 16 + ln, n_kv - 1);
 #pragma unroll
     for (int st = 0; st < kIdxDim / 16; ++st) {
-      b0[st] = *reinterpret_cast<const v16h*>(kra + st * 16);
-      b1[st] = *reinterpret_cast<const v16h*>(krb + st * 16);
+      _Float16 kv[16];
+      Idx8Load16Half(keys, kra_row, st * 16, kv);
+      b0[st] = *reinterpret_cast<const v16h*>(kv);
+      Idx8Load16Half(keys, krb_row, st * 16, kv);
+      b1[st] = *reinterpret_cast<const v16h*>(kv);
     }
   };
   if (split < n_kblocks) {
@@ -1731,7 +1782,7 @@ __global__ __launch_bounds__(256, 3) void IndexerScoreMmaFilterKernel(
 /// the exact same F16 WMMA arithmetic as IndexerScoreDecodeMmaKernel.
 __global__ __launch_bounds__(256, 4) void IndexerScoreDecodeSampleKernel(
     const float* __restrict__ q, const float* __restrict__ w, float w_scale,
-    const __half* __restrict__ keys, int p0_tiles, int n_sample_tiles, int rows,
+    const std::uint8_t* __restrict__ keys, int p0_tiles, int n_sample_tiles, int rows,
     float* __restrict__ score, int ld_sample) {
   __shared__ __attribute__((aligned(16))) _Float16 qs[8][kIdxQStride];
   __shared__ float ws[8][kIdxHeads];
@@ -1770,11 +1821,14 @@ __global__ __launch_bounds__(256, 4) void IndexerScoreDecodeSampleKernel(
           256 + static_cast<int>(
                     (static_cast<std::int64_t>(g - 256) * mid_src) / mid_dst);
     const int k0 = key_tile * 16;
-    const __half* kr = keys + static_cast<std::size_t>(k0 + ln) * kIdxDim;
+    const int kr_row = k0 + ln;
     v16h b[kIdxDim / 16];
 #pragma unroll
-    for (int st = 0; st < kIdxDim / 16; ++st)
-      b[st] = *reinterpret_cast<const v16h*>(kr + st * 16);
+    for (int st = 0; st < kIdxDim / 16; ++st) {
+      _Float16 kv[16];
+      Idx8Load16Half(keys, kr_row, st * 16, kv);
+      b[st] = *reinterpret_cast<const v16h*>(kv);
+    }
     float total[4] = {};
 #pragma nounroll
     for (int h = 0; h < kIdxHeads; ++h) {
@@ -1805,7 +1859,7 @@ __global__ __launch_bounds__(256, 4) void IndexerScoreDecodeSampleKernel(
 /// rows <= 8 across kDecodeFilterSplits blocks, emitting only keys >= lb[t].
 __global__ __launch_bounds__(256, 4) void IndexerScoreDecodeMmaFilterKernel(
     const float* __restrict__ q, const float* __restrict__ w, float w_scale,
-    const __half* __restrict__ keys, int n_kv, int pos0, int rows,
+    const std::uint8_t* __restrict__ keys, int n_kv, int pos0, int rows,
     const std::uint32_t* __restrict__ lb, uint2* __restrict__ cand,
     int per_split, std::uint32_t* __restrict__ split_count,
     std::uint32_t* __restrict__ overflow, int tree_mode) {
@@ -1845,11 +1899,13 @@ __global__ __launch_bounds__(256, 4) void IndexerScoreDecodeMmaFilterKernel(
       (min(n_kv, last_key + 1) + kIdxTileKeys - 1) / kIdxTileKeys;
   const int n_tiles_per_wave = kIdxTileKeys / 16 / 8;  // 4
   const auto load_b = [&](int k0, v16h(&b)[kIdxDim / 16]) {
-    const __half* kr =
-        keys + static_cast<std::size_t>(min(k0 + ln, n_kv - 1)) * kIdxDim;
+    const int kr_row = min(k0 + ln, n_kv - 1);
 #pragma unroll
-    for (int st = 0; st < kIdxDim / 16; ++st)
-      b[st] = *reinterpret_cast<const v16h*>(kr + st * 16);
+    for (int st = 0; st < kIdxDim / 16; ++st) {
+      _Float16 kv[16];
+      Idx8Load16Half(keys, kr_row, st * 16, kv);
+      b[st] = *reinterpret_cast<const v16h*>(kv);
+    }
   };
   if (split < n_kblocks) {
     int k0 = split * kIdxTileKeys + wave * 4 * 16;
@@ -2020,9 +2076,9 @@ __global__ __launch_bounds__(kTopKThreads) void TopKCandKernel(
 /// grid (heads, rows), 256 threads: scores of the token's keys in LDS, a
 /// softmax, then thread d sums p_j v_j[d] over the keys in order.
 __global__ __launch_bounds__(256) void AttentionKernel(
-    const float* __restrict__ q, int ldq, const __half* __restrict__ kc,
-    const __half* __restrict__ vc, int pos0,
-    const std::int32_t* __restrict__ sel,
+    const float* __restrict__ q, int ldq, const std::uint8_t* __restrict__ kc,
+    const std::uint8_t* __restrict__ vc, KvSideCache side, bool native,
+    int pos0, const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, float* __restrict__ out,
     int ldo) {
   __shared__ float p[kMaxKeys];
@@ -2037,24 +2093,33 @@ __global__ __launch_bounds__(256) void AttentionKernel(
 #pragma unroll
   for (int i = 0; i < 8; ++i)
     qv[i] = qr[lane * 8 + i];
+  if (!native)
+    Hadamard128Lane8(qv, lane);
+  float qsq = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    qsq = fmaf(qv[i], qv[i], qsq);
+  const float penalty_coeff = 0.5f * I2BmdGamma() * (1.0f / 16.0f);
   // Each key's dot as one in-order chain; kQkKeys keys per wave in flight.
   constexpr int kQkKeys = 4;
   for (int j0 = wave; j0 < n; j0 += 8 * kQkKeys) {
-    uint4 kv[kQkKeys];
+    uint4 kr[kQkKeys];
+    float ksig[kQkKeys];
 #pragma unroll
     for (int u = 0; u < kQkKeys; ++u) {
       const int j = min(j0 + 8 * u, n - 1);
       const int key = ids != nullptr ? ids[j] : j;
-      kv[u] = *reinterpret_cast<const uint4*>(
-          kc + static_cast<std::size_t>(key) * kHeadDim + lane * 8);
+      KvLoad8Half(kc, side, native, true, key, lane * 8, &kr[u], &ksig[u]);
     }
 #pragma unroll
     for (int u = 0; u < kQkKeys; ++u) {
-      const __half* kr = reinterpret_cast<const __half*>(&kv[u]);
+      const __half* kh = reinterpret_cast<const __half*>(&kr[u]);
       float dot = 0.0f;
 #pragma unroll
       for (int i = 0; i < 8; ++i)
-        dot = fmaf(qv[i], __half2float(kr[i]), dot);
+        dot = fmaf(qv[i], __half2float(kh[i]), dot);
+      if (!native && ksig[u] != 0.0f)
+        dot = fmaf(-penalty_coeff * ksig[u], qsq, dot);
       dot = WaveSum(dot);
       const int j = j0 + 8 * u;
       if (lane == 0 && j < n)
@@ -2090,21 +2155,19 @@ __global__ __launch_bounds__(256) void AttentionKernel(
   float acc = 0.0f;
   int j = 0;
   for (; j + kPvKeys <= n; j += kPvKeys) {
-    __half v[kPvKeys];
+    float v[kPvKeys];
 #pragma unroll
     for (int u = 0; u < kPvKeys; ++u) {
       const int key = ids != nullptr ? ids[j + u] : j + u;
-      v[u] = vc[static_cast<std::size_t>(key) * kHeadDim + dd];
+      v[u] = KvLoad1(vc, side, native, false, key, dd);
     }
 #pragma unroll
     for (int u = 0; u < kPvKeys; ++u)
-      acc = fmaf(p[j + u], __half2float(v[u]), acc);
+      acc = fmaf(p[j + u], v[u], acc);
   }
   for (; j < n; ++j) {
     const int key = ids != nullptr ? ids[j] : j;
-    acc = fmaf(p[j],
-               __half2float(vc[static_cast<std::size_t>(key) * kHeadDim + dd]),
-               acc);
+    acc = fmaf(p[j], KvLoad1(vc, side, native, false, key, dd), acc);
   }
   out[static_cast<std::size_t>(t) * ldo + h * kHeadDim + dd] = acc * inv;
 }
@@ -3112,6 +3175,59 @@ __global__ void RepackQ8Kernel(const std::uint8_t* __restrict__ raw,
     qs[row * ldq + col + i] = static_cast<std::int8_t>(src[2 + i]);
 }
 
+/// Quantizes each 32-value Q8 block of a row to signed 6-bit values with a
+/// half block scale: d6 = d * max|q8| / 31, q6 = round(q8 * 31 / max|q8|).
+/// The 32 values pack into 24 bytes, value i at bit 6 i, little endian.
+__global__ __launch_bounds__(256) void RepackQ6Kernel(
+    const std::int8_t* __restrict__ qs, const __half* __restrict__ d, int n,
+    int k, int ldq, std::uint8_t* __restrict__ q6, __half* __restrict__ d6,
+    int ldq6) {
+  const int lane = threadIdx.x % kWave;
+  const int warp = threadIdx.x / kWave;
+  const std::size_t kb = static_cast<std::size_t>(k / 32);
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * 8 + warp;
+  if (b >= static_cast<std::size_t>(n) * kb)
+    return;
+  const std::size_t row = b / kb;
+  const int block = static_cast<int>(b % kb);
+  const int v = static_cast<int>(qs[row * ldq + block * 32 + lane]);
+  const int av = v < 0 ? -v : v;
+  int m = av;
+#pragma unroll
+  for (int o = 8; o > 0; o >>= 1)
+    m = max(m, __shfl_xor(m, o, kWave));
+  const int half = lane / 16;
+  int q = 0;
+  float scale = 0.0f;
+  if (m > 0) {
+    q = static_cast<int>(
+        roundf(static_cast<float>(v) * 31.0f / static_cast<float>(m)));
+    q = max(-32, min(31, q));
+    scale = __half2float(d[row * kb + block]) *
+            (static_cast<float>(m) / 31.0f);
+  }
+  const std::uint32_t u = static_cast<std::uint32_t>(q) & 63u;
+  const std::uint32_t lo = u & 15u;
+  const std::uint32_t other_lo = __shfl_xor(lo, 1, kWave);
+  if ((lane & 1) == 0) {
+    q6[row * ldq6 + block * 16 + lane / 2] =
+        static_cast<std::uint8_t>(lo | (other_lo << 4));
+  }
+  const std::uint32_t hi = u >> 4;
+  const std::uint32_t pair = hi | (__shfl_xor(hi, 1, kWave) << 2);
+  const std::uint32_t quad = pair | (__shfl_xor(pair, 2, kWave) << 4);
+  if ((lane & 3) == 0) {
+    const std::size_t ld_low = static_cast<std::size_t>(Q6LowStride(k));
+    q6[row * ldq6 + ld_low + block * 8 + lane / 4] =
+        static_cast<std::uint8_t>(quad);
+  }
+  if ((lane & 15) == 0) {
+    const std::size_t kb16 = static_cast<std::size_t>(k / 16);
+    d6[row * kb16 + static_cast<std::size_t>(block) * 2 + half] =
+        m > 0 ? __float2half(scale) : __ushort_as_half(0);
+  }
+}
+
 /// PackQ8Tails: a wave a row, three of its scales a lane.
 __global__ __launch_bounds__(256) void PackQ8TailsKernel(
     std::int8_t* __restrict__ qs, const __half* __restrict__ d, int n, int ldq,
@@ -3337,6 +3453,81 @@ void GemvQ8(hipStream_t s, const Q8Matrix& w, const float* x, int ldx, float* y,
       break;
     default:
       wide.template operator()<0, false>();
+      break;
+  }
+}
+
+void GemvQ6(hipStream_t s, const Q8Matrix& w, const float* x, int ldx,
+            float* y, int ldy, int rows, Epilogue ep) {
+  if (rows <= 0)
+    return;
+  if (w.q6 == nullptr || w.d6 == nullptr)
+    throw std::logic_error("nemochonk: GemvQ6 without a low-bit copy");
+  const auto launch = [&](auto kernel, int block_rows, int tokens) {
+    const dim3 grid(Blocks(rows, tokens), Blocks(w.n, block_rows));
+    kernel<<<grid, kGemvWaves * kWave, 0, s>>>(
+        w.q6, w.d6, w.n, w.k, w.ldq6, x, ldx, y, ldy, rows,
+        static_cast<int>(ep));
+  };
+  const auto wide = [&]<int kK>() {
+    if (rows == 9 || rows == 10)
+      launch(GemvQ6Kernel<10, 2, kGemvWaves, false, kK>,
+             kGemvWaves * 2, 10);
+    else if (rows == 11 || rows == 12)
+      launch(GemvQ6Kernel<12, 2, kGemvWaves, false, kK>,
+             kGemvWaves * 2, 12);
+    else
+      launch(GemvQ6Kernel<8, 2, kGemvWaves, false, kK>, kGemvWaves * 2, 8);
+  };
+  const auto run =
+      [&]<int kTokens, int kRows, int kWaves, bool kExact, int kK = 0>() {
+        launch(GemvQ6Kernel<kTokens, kRows, kWaves, kExact, kK>,
+               kWaves * kRows, kTokens);
+      };
+  const bool one_row =
+      (w.n >= 3072 && w.n <= 4736) && (rows == 1 || w.k <= 4096);
+  const auto dispatch_small = [&]<int kTokens, bool kExact>() {
+    if constexpr (kTokens <= 2) {
+      if (w.k == 3072) {
+        run.template operator()<kTokens, 1, 8, kExact, 3072>();
+        return;
+      }
+    }
+    if (one_row)
+      run.template operator()<kTokens, 1, 8, kExact>();
+    else
+      run.template operator()<kTokens, 2, 8, kExact>();
+  };
+  switch (rows) {
+    case 1:
+      dispatch_small.template operator()<1, true>();
+      break;
+    case 2:
+      dispatch_small.template operator()<2, true>();
+      break;
+    case 3:
+      if (one_row)
+        run.template operator()<3, 1, 8, true>();
+      else
+        run.template operator()<4, 2, 8, false>();
+      break;
+    case 4:
+      dispatch_small.template operator()<4, true>();
+      break;
+    case 5:
+      run.template operator()<5, 2, 8, true>();
+      break;
+    case 6:
+      run.template operator()<6, 2, 8, true>();
+      break;
+    case 7:
+      run.template operator()<7, 2, 8, true>();
+      break;
+    case 8:
+      run.template operator()<8, 2, 8, true>();
+      break;
+    default:
+      wide.template operator()<0>();
       break;
   }
 }
@@ -3567,16 +3758,85 @@ void GdpGateNorm(hipStream_t s, float* o, const float* gate, int ld_gate,
         o, ldo, gate, ld_gate, norm, eps, out16);
 }
 
-void StoreF16Rows(hipStream_t s, const float* x, int ldx, __half* cache,
-                  int dim, int pos0, int rows) {
-  const int total = rows * dim;
-  if (total > 0)
-    StoreF16Kernel<<<Blocks(total, 256), 256, 0, s>>>(x, ldx, cache, dim, pos0,
-                                                      total);
+void StoreKvRows(hipStream_t s, const float* x, int ldx, std::uint8_t* cache,
+                 const KvSideCache& side, bool native, bool is_key, int pos0,
+                 int rows) {
+  if (rows <= 0)
+    return;
+  StoreKvRowsKernel<<<rows, 256, 0, s>>>(x, ldx, cache, side, native, is_key,
+                                         pos0, rows);
+}
+
+void StoreIdxRows(hipStream_t s, const float* x, int ldx, std::uint8_t* cache,
+                  int pos0, int rows) {
+  if (rows <= 0)
+    return;
+  StoreIdxRowsKernel<<<rows, 256, 0, s>>>(x, ldx, cache, pos0, rows);
+}
+
+__global__ __launch_bounds__(256) void RotateSideCacheKvKernel(
+    __half* __restrict__ data, int rows) {
+  const int warp = static_cast<int>(blockIdx.x) * 8 + threadIdx.x / 32;
+  const int lane = threadIdx.x & 31;
+  const int total = rows * 2;
+  if (warp >= total)
+    return;
+  const int r = warp >> 1;
+  const int block = warp & 1;
+  __half* base = data + static_cast<std::size_t>(r) * kKvCacheDim +
+                 block * 128;
+  float x[4];
+#pragma unroll
+  for (int c = 0; c < 4; ++c)
+    x[c] = __half2float(base[c * 32 + lane]);
+  Hadamard128Reg4(x, lane);
+#pragma unroll
+  for (int c = 0; c < 4; ++c)
+    base[c * 32 + lane] = __float2half_rn(x[c]);
+}
+
+void RotateSideCacheKv(hipStream_t s, __half* data, int rows) {
+  if (rows <= 0 || data == nullptr)
+    return;
+  const int warps = rows * 2;
+  RotateSideCacheKvKernel<<<(warps + 7) / 8, 256, 0, s>>>(data, rows);
+}
+
+__global__ __launch_bounds__(256) void UnrotateMqaOutKernel(
+    float* __restrict__ out, int ldo, int rows, int use_mask, unsigned mask) {
+  const int warp = static_cast<int>(blockIdx.x) * 8 + threadIdx.x / 32;
+  const int lane = threadIdx.x & 31;
+  const int total = rows * 32;  // 16 heads x two 128-blocks
+  if (warp >= total)
+    return;
+  const int r = warp >> 5;
+  if (use_mask != 0 && ((mask >> r) & 1u) == 0u)
+    return;
+  const int v = warp & 31;
+  const int head = v >> 1, block = v & 1;
+  float* base = out + static_cast<std::size_t>(r) * ldo +
+                head * kHeadDim + block * 128;
+  float x[4];
+#pragma unroll
+  for (int c = 0; c < 4; ++c)
+    x[c] = base[c * 32 + lane];
+  Hadamard128Reg4(x, lane);
+#pragma unroll
+  for (int c = 0; c < 4; ++c)
+    base[c * 32 + lane] = x[c];
+}
+
+void UnrotateMqaOutRows(hipStream_t s, float* out, int ldo, int rows, bool all,
+                        unsigned mask) {
+  if (rows <= 0 || out == nullptr)
+    return;
+  const int total = rows * 32;
+  UnrotateMqaOutKernel<<<(total + 7) / 8, 256, 0, s>>>(out, ldo, rows,
+                                                       all ? 0 : 1, mask);
 }
 
 void IndexerScores(hipStream_t s, const float* q, const float* w, float w_scale,
-                   const __half* keys, int n_kv, int pos0, int rows,
+                   const std::uint8_t* keys, int n_kv, int pos0, int rows,
                    float* score, int ld, int tree_mode) {
   if (rows <= 0 || n_kv <= 0)
     return;
@@ -3598,7 +3858,7 @@ void IndexerScoresLanes(hipStream_t s, const IdxScoreLanes& lanes,
 }
 
 void IndexerScoresMma(hipStream_t s, const float* q, const float* w,
-                      float w_scale, const __half* keys, int n_kv, int pos0,
+                      float w_scale, const std::uint8_t* keys, int n_kv, int pos0,
                       int rows, float* score, int ld) {
   if (rows > 0 && n_kv > 0)
     IndexerScoreMmaKernel<<<dim3(Blocks(rows, kIdxTileTokens),
@@ -3632,7 +3892,7 @@ std::size_t TopKScratchBytes(int rows, int) {
 }
 
 bool IndexerTopKFiltered(hipStream_t s, const float* q, const float* w,
-                         float w_scale, const __half* keys, int n_kv, int pos0,
+                         float w_scale, const std::uint8_t* keys, int n_kv, int pos0,
                          int rows, int k, float* scratch,
                          std::size_t scratch_floats, std::int32_t* sel,
                          std::int32_t* count) {
@@ -3692,7 +3952,7 @@ bool IndexerTopKFiltered(hipStream_t s, const float* q, const float* w,
 }
 
 bool IndexerTopKDecodeFiltered(hipStream_t s, const float* q, const float* w,
-                               float w_scale, const __half* keys, int n_kv,
+                               float w_scale, const std::uint8_t* keys, int n_kv,
                                int pos0, int rows, int k, float* scratch,
                                std::size_t scratch_floats, std::int32_t* sel,
                                std::int32_t* count, int tree_mode) {
@@ -3756,8 +4016,9 @@ bool IndexerTopKDecodeFiltered(hipStream_t s, const float* q, const float* w,
   return h_ov == 0u;
 }
 
-void Attention(hipStream_t s, const float* q, int ldq, const __half* k_cache,
-               const __half* v_cache, int pos0, int rows,
+void Attention(hipStream_t s, const float* q, int ldq,
+               const std::uint8_t* k_cache, const std::uint8_t* v_cache,
+               const KvSideCache& side, bool native, int pos0, int rows,
                const std::int32_t* sel, const std::int32_t* count, int sel_ld,
                float* out, int ldo, float* scratch, int tree_mode,
                const WaitBound& waits) {
@@ -3765,13 +4026,18 @@ void Attention(hipStream_t s, const float* q, int ldq, const __half* k_cache,
     return;
   // One kernel at every decode position: a row's bits must not depend on the
   // rows it runs with, so nothing here may choose by pos0 + rows.
-  if (AttentionSplitCombine(s, q, ldq, k_cache, v_cache, pos0, rows, sel, count,
-                            sel_ld, out, ldo, scratch, tree_mode, waits))
-    return;
-  if (tree_mode != 0)
-    throw std::logic_error("nemochonk: tree rows outside the split attention");
-  AttentionKernel<<<dim3(kHeads, rows), 256, 0, s>>>(
-      q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+  const bool done = AttentionSplitCombine(
+      s, q, ldq, k_cache, v_cache, side, native, pos0, rows, sel, count, sel_ld,
+      out, ldo, scratch, tree_mode, waits);
+  if (!done) {
+    if (tree_mode != 0)
+      throw std::logic_error("nemochonk: tree rows outside the split attention");
+    AttentionKernel<<<dim3(kHeads, rows), 256, 0, s>>>(
+        q, ldq, k_cache, v_cache, side, native, pos0, sel, count, sel_ld, out,
+        ldo);
+  }
+  if (!native)
+    UnrotateMqaOutRows(s, out, ldo, rows, true);
 }
 
 void RouterSelect(hipStream_t s, const float* logits, const float* bias,
@@ -3928,6 +4194,17 @@ void RepackQ8(hipStream_t s, const void* raw, std::int8_t* qs, __half* d,
   if (blocks > 0)
     RepackQ8Kernel<<<Blocks(blocks, 256), 256, 0, s>>>(
         static_cast<const std::uint8_t*>(raw), qs, d, blocks, k, ldq);
+}
+
+void RepackQ6(hipStream_t s, const Q8Matrix& w) {
+  if (w.q6 == nullptr || w.d6 == nullptr || w.qs == nullptr || w.d == nullptr)
+    throw std::logic_error("nemochonk: RepackQ6 needs q8 and q6 copies");
+  const std::size_t blocks =
+      static_cast<std::size_t>(w.n) * static_cast<std::size_t>(w.k / 32);
+  if (blocks > 0)
+    RepackQ6Kernel<<<Blocks(blocks, 8), 256, 0, s>>>(
+        w.qs, w.d, w.n, w.k, w.ldq, const_cast<std::uint8_t*>(w.q6),
+        const_cast<__half*>(w.d6), w.ldq6);
 }
 
 bool PackQ8Tails(hipStream_t s, const Q8Matrix& w) {

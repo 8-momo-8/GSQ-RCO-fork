@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -238,6 +239,63 @@ void TestImageTokens(const nt::Tokenizer& tok) {
   // Every image needs its grid, once.
   CHECK(!nt::Tokenize(tok, rendered, std::vector<nt::ImageTokens>{{1, 1}}, &pt,
                       &error));
+}
+
+/// Long-text memo, special-token scanning and the reasoning loop-guard note
+/// tokenize exactly as the runner expects.
+void TestTokenizerLongTextAndControls(const nt::Tokenizer& tok) {
+  const std::string para =
+      "The quick brown fox jumps over the lazy dog 0123456789.\n";
+  std::string text;
+  for (int i = 0; i < 40; ++i)
+    text += para;
+  CHECK(text.size() >= 1024);
+  const auto whole = tok.Encode(text, false);
+  const auto one = tok.Encode(para, false);
+  std::vector<nt::TokenId> parts;
+  for (int i = 0; i < 40; ++i)
+    parts.insert(parts.end(), one.begin(), one.end());
+  CHECK(whole == parts);
+
+  const auto id = [&](std::string_view s) { return *tok.FindSpecial(s); };
+  std::string plain;
+  for (int i = 0; i < 20; ++i)
+    plain += "alpha beta gamma delta epsilon ";
+  const std::string mixed = plain + "[THINK]" + plain + "[/THINK]" + plain +
+                            "[TOOL_CALLS]" + plain + "[/INST]" + plain;
+  const auto ordinary = tok.Encode(plain, false);
+  std::vector<nt::TokenId> expected;
+  const auto add_plain = [&] {
+    expected.insert(expected.end(), ordinary.begin(), ordinary.end());
+  };
+  add_plain();
+  expected.push_back(id("[THINK]"));
+  add_plain();
+  expected.push_back(id("[/THINK]"));
+  add_plain();
+  expected.push_back(id("[TOOL_CALLS]"));
+  add_plain();
+  expected.push_back(id("[/INST]"));
+  add_plain();
+  CHECK(tok.Encode(mixed, true) == expected);
+
+  // Control-token spellings are single special tokens.
+  for (const std::string_view tag : {"[THINK]", "[/THINK]", "[TOOL_CALLS]"}) {
+    const auto tokens = tok.Encode(tag, true);
+    CHECK(tokens.size() == 1 && tokens[0] == id(tag) && tok.IsSpecial(tokens[0]));
+  }
+  // The loop guard's stop note is ordinary text, not control tokens.
+  const std::string note =
+      "\n\nI am repeating myself; let me stop thinking and give a direct "
+      "answer now.";
+  const auto note_ids = tok.Encode(note, false);
+  CHECK(!note_ids.empty());
+  CHECK(tok.Decode(std::span<const nt::TokenId>(note_ids.data(),
+                                                note_ids.size())) == note);
+  bool note_special = false;
+  for (const auto token : note_ids)
+    note_special = note_special || tok.IsSpecial(token);
+  CHECK(!note_special);
 }
 
 void TestAdapter() {
@@ -535,8 +593,10 @@ int main(int argc, char** argv) {
     TestRender(tok.get(), std::string(NEMOCHONK_TEXT_GOLDENS_DIR) +
                               "/nemochonk_render_cases.json");
     TestAdapter();
-    if (tok)
+    if (tok) {
       TestImageTokens(*tok);
+      TestTokenizerLongTextAndControls(*tok);
+    }
     TestDialect();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());

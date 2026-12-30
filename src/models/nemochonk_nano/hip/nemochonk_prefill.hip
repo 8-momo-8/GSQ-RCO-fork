@@ -2429,9 +2429,9 @@ __device__ __forceinline__ float ExpNonPositive(float x) {
 /// out = (O_hi + O_lo / 2048) / l.
 template<bool Split>
 __global__ __launch_bounds__(256) void AttentionPrefillKernel(
-    const float* __restrict__ q, int ldq, const __half* __restrict__ kc,
-    const __half* __restrict__ vc, int pos0,
-    const std::int32_t* __restrict__ sel,
+    const float* __restrict__ q, int ldq, const std::uint8_t* __restrict__ kc,
+    const std::uint8_t* __restrict__ vc, KvSideCache side, bool native,
+    int pos0, const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, float* __restrict__ out,
     int ldo) {
   __shared__ __attribute__((aligned(16))) AttnLds<Split> L;
@@ -2443,14 +2443,25 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
   const UniformBase ids(sel + static_cast<std::size_t>(t) * sel_ld);
   using i4 = int __attribute__((ext_vector_type(4)));
 
-  {  // Q hi / lo
+  {  // Q hi / lo (rotated into the packed basis unless native)
     const float* qr = q + static_cast<std::size_t>(t) * ldq;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int f = tid + i * 256;  // float4 index
       const int h = f / (kHeadDim / 4), d = (f % (kHeadDim / 4)) * 4;
       const float4 v = *reinterpret_cast<const float4*>(qr + h * kHeadDim + d);
-      const float a[4] = {v.x, v.y, v.z, v.w};
+      float a[4] = {v.x, v.y, v.z, v.w};
+      if (!native)
+        Hadamard128Contig4(a, lane);
+      float qn = 0.0f;
+#pragma unroll
+      for (int c = 0; c < 4; ++c)
+        qn = fmaf(a[c], a[c], qn);
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1)
+        qn += __shfl_xor(qn, off);
+      if (lane == 0)
+        reinterpret_cast<float*>(&L.qh[h][kHeadDim])[d >> 7] = qn;
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
         const _Float16 x = static_cast<_Float16>(a[c]);
@@ -2485,8 +2496,6 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
   // (Split has no registers for that: each block at its start).
   // Padding keys have weight 0 but are the last key's row: the matrix cores'
   // rounding depends on a product's value even when its weight is zero.
-  const UniformBase kr(kc + dh * 128), vr(vc);
-  constexpr unsigned kRowBytes = kHeadDim * sizeof(_Float16);
   const int last = sel != nullptr ? sel[static_cast<std::size_t>(t) * sel_ld +
                                         n - 1]
                                   : n - 1;
@@ -2515,17 +2524,23 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
   };
   v16h kb[8];
   u4 va[8];
+  float k_sigma2 = 0.0f;
   const auto load_k = [&]() __attribute__((always_inline)) {
-    unsigned o = kn * kRowBytes;
 #pragma unroll
-    for (int st = 0; st < 8; ++st)
-      kb[st] = kr.Load<v16h_a16>(o, st * sizeof(v16h));
+    for (int st = 0; st < 8; ++st) {
+      _Float16 kv[16];
+      KvLoad16Half(kc, side, native, true, kn, dh * 128 + st * 16, kv,
+                   st == 0 ? &k_sigma2 : nullptr);
+      kb[st] = *reinterpret_cast<const v16h*>(kv);
+    }
   };
   const auto load_v = [&]() __attribute__((always_inline)) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      unsigned o = vn[i / 4][i % 4] * kRowBytes + vd * sizeof(_Float16);
-      va[i] = vr.Load<u4>(o);
+      uint4 vout;
+      KvLoad8Half(vc, side, native, false, vn[i / 4][i % 4], vd, &vout,
+                  nullptr);
+      *reinterpret_cast<uint4*>(&va[i]) = vout;
     }
   };
   const auto load_block = [&](int b) __attribute__((always_inline)) {
@@ -2557,10 +2572,19 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
           accl = Wmma(al, kb[st], accl);
         }
       }
+      const float pen_scale =
+          -0.5f * I2BmdGamma() * (1.0f / 16.0f) * k_sigma2;
 #pragma unroll
-      for (int e = 0; e < 8; ++e)
-        L.u.s[dh][2 * e + hi][kt * 16 + ln] =
-            Split ? acc[e] + accl[e] * (1.0f / 2048.0f) : acc[e];
+      for (int e = 0; e < 8; ++e) {
+        const int h = 2 * e + hi;
+        float v = Split ? acc[e] + accl[e] * (1.0f / 2048.0f) : acc[e];
+        if (!native && k_sigma2 != 0.0f) {
+          const float qn =
+              reinterpret_cast<const float*>(&L.qh[h][kHeadDim])[dh];
+          v = fmaf(pen_scale, qn, v);
+        }
+        L.u.s[dh][h][kt * 16 + ln] = v;
+      }
     }
     if constexpr (!Split) {
       load_k();
@@ -3209,18 +3233,24 @@ void MoeCombine(hipStream_t s, const float* yslot, const float* weights,
 }
 
 void AttentionPrefill(hipStream_t s, const float* q, int ldq,
-                      const __half* k_cache, const __half* v_cache, int pos0,
-                      int rows, const std::int32_t* sel,
+                      const std::uint8_t* k_cache,
+                      const std::uint8_t* v_cache, const KvSideCache& side,
+                      bool native, int pos0, int rows,
+                      const std::int32_t* sel,
                       const std::int32_t* count, int sel_ld, float* out,
                       ActPrecision p, int ldo) {
   if (rows <= 0)
     return;
   if (p == ActPrecision::kF16x2)
     AttentionPrefillKernel<true><<<rows, 256, 0, s>>>(
-        q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+        q, ldq, k_cache, v_cache, side, native, pos0, sel, count, sel_ld, out,
+        ldo);
   else
     AttentionPrefillKernel<false><<<rows, 256, 0, s>>>(
-        q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+        q, ldq, k_cache, v_cache, side, native, pos0, sel, count, sel_ld, out,
+        ldo);
+  if (!native)
+    UnrotateMqaOutRows(s, out, ldo, rows, true);
 }
 
 }  // namespace gufo::models::nemochonk::hipk

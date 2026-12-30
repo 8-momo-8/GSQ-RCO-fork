@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "src/models/nemochonk_nano/hip/nemochonk_cache.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_mega_misc.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_waits.hpp"
 
@@ -281,21 +282,39 @@ constexpr int kEmbd = 3072, kIdxDim = 128, kMqaHeadDim = 256;
 /// the block input.
 __device__ __forceinline__ void MqaEpilogueTask(
     int task, int t, std::size_t p, const float* __restrict__ pr, int k_off,
-    int v_off, int idx_off, __half* __restrict__ k_cache,
-    __half* __restrict__ v_cache, __half* __restrict__ idx_cache,
+    int v_off, int idx_off, std::uint8_t* __restrict__ k_cache,
+    std::uint8_t* __restrict__ v_cache,
+    std::uint8_t* __restrict__ idx_cache, KvSideCache side, bool native,
     const float* __restrict__ kn_w, const float* __restrict__ kn_b,
     const float* __restrict__ xa, int ldxa, const float* __restrict__ qn_w,
     const float* __restrict__ qn_b, float* __restrict__ xq, float eps,
-    float* red) {
+    float* work) {
+  float* const red = work;
+  float* const buf = work + 32;
   if (task < 2) {
     const int i = threadIdx.x;
-    __half* c = task == 0 ? k_cache : v_cache;
-    c[p * kMqaHeadDim + i] =
-        __float2half_rn(pr[(task == 0 ? k_off : v_off) + i]);
+    const float v = __half2float(
+        __float2half_rn(pr[(task == 0 ? k_off : v_off) + i]));
+    int slot = -1;
+    const bool store_side = side.WriteSlot(static_cast<int>(p), &slot);
+    __half* side_row = nullptr;
+    if (store_side)
+      side_row = (task == 0 ? side.k : side.v) +
+                 static_cast<std::size_t>(slot) * kKvCacheDim;
+    std::uint8_t* dst = (task == 0 ? k_cache : v_cache) +
+                        p * static_cast<std::size_t>(kKv2RowBytes);
+    StoreKvRow256(v, work, dst, side_row, store_side, native, work + 256,
+                  reinterpret_cast<std::uint16_t*>(work + 272));
+    if (store_side && task == 0 && i == 0)
+      side.tags[slot] = static_cast<std::uint32_t>(p);
   } else if (task == 2) {
-    __half* c = idx_cache + p * kIdxDim;
     LayerNormRow<kIdxDim>(pr + idx_off, kn_w, kn_b, eps, red,
-                          [&](int i, float v) { c[i] = __float2half_rn(v); });
+                          [&](int i, float v) { buf[i] = v; });
+    __syncthreads();
+    const int i = threadIdx.x;
+    StoreIdxRow128(i < kIdxDim ? buf[i] : 0.0f, i < kIdxDim,
+                   idx_cache + p * static_cast<std::size_t>(kIdx8RowBytes),
+                   red);
   } else {
     float* o = xq + static_cast<std::size_t>(t) * kEmbd;
     LayerNormRow<kEmbd>(xa + static_cast<std::size_t>(t) * ldxa, qn_w, qn_b,
@@ -306,17 +325,18 @@ __device__ __forceinline__ void MqaEpilogueTask(
 /// grid (3 or 4, rows): MqaEpilogueTask (blockIdx.x, blockIdx.y).
 __global__ __launch_bounds__(256) void MqaProjEpilogueKernel(
     const float* __restrict__ proj, int ld_proj, int k_off, int v_off,
-    int idx_off, __half* __restrict__ k_cache, __half* __restrict__ v_cache,
-    __half* __restrict__ idx_cache, int pos0, const float* __restrict__ kn_w,
-    const float* __restrict__ kn_b, const float* __restrict__ xa, int ldxa,
-    const float* __restrict__ qn_w, const float* __restrict__ qn_b,
-    float* __restrict__ xq, float eps) {
-  __shared__ float red[32];
+    int idx_off, std::uint8_t* __restrict__ k_cache,
+    std::uint8_t* __restrict__ v_cache,
+    std::uint8_t* __restrict__ idx_cache, KvSideCache side, bool native,
+    int pos0, const float* __restrict__ kn_w, const float* __restrict__ kn_b,
+    const float* __restrict__ xa, int ldxa, const float* __restrict__ qn_w,
+    const float* __restrict__ qn_b, float* __restrict__ xq, float eps) {
+  __shared__ float work[288];
   const int task = blockIdx.x, t = blockIdx.y;
   MqaEpilogueTask(task, t, static_cast<std::size_t>(pos0 + t),
                   proj + static_cast<std::size_t>(t) * ld_proj, k_off, v_off,
-                  idx_off, k_cache, v_cache, idx_cache, kn_w, kn_b, xa, ldxa,
-                  qn_w, qn_b, xq, eps, red);
+                  idx_off, k_cache, v_cache, idx_cache, side, native, kn_w,
+                  kn_b, xa, ldxa, qn_w, qn_b, xq, eps, work);
 }
 
 /// MqaProjEpilogueKernel over lanes: batch row blockIdx.y writes to its
@@ -327,7 +347,7 @@ __global__ __launch_bounds__(256) void MqaProjEpilogueLanesKernel(
     const float* __restrict__ kn_b, const float* __restrict__ xa, int ldxa,
     const float* __restrict__ qn_w, const float* __restrict__ qn_b,
     float* __restrict__ xq, float eps) {
-  __shared__ float red[32];
+  __shared__ float work[288];
   const int task = blockIdx.x, t = blockIdx.y;
   int l = 0;
   while (l + 1 < lanes.n && lanes.lane[l + 1].row0 <= t)
@@ -335,8 +355,8 @@ __global__ __launch_bounds__(256) void MqaProjEpilogueLanesKernel(
   const MqaCacheLane& L = lanes.lane[l];
   MqaEpilogueTask(task, t, static_cast<std::size_t>(L.pos0 + t - L.row0),
                   proj + static_cast<std::size_t>(t) * ld_proj, k_off, v_off,
-                  idx_off, L.k_cache, L.v_cache, L.idx_cache, kn_w, kn_b, xa,
-                  ldxa, qn_w, qn_b, xq, eps, red);
+                  idx_off, L.k_cache, L.v_cache, L.idx_cache, L.side,
+                  L.native, kn_w, kn_b, xa, ldxa, qn_w, qn_b, xq, eps, work);
 }
 
 // ---- indexer top-k ---------------------------------------------------------
@@ -672,6 +692,7 @@ KeysOf(int t, int pos0, const std::int32_t* __restrict__ sel,
 struct AttnLds {
   __attribute__((aligned(16))) __half ks[kSplitKeys][kHeadDim + 8];
   __attribute__((aligned(16))) float scores[kHeads][kSplitKeys + 4];
+  float ksig[kSplitKeys][2];
   int key_s[kSplitKeys];
   float tmax[kTiles][kHeads];
   float m_run[kTiles][kHeads];
@@ -684,10 +705,11 @@ template<bool kFull>
 __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
                                            int j_begin,
                                            const float* __restrict__ q, int ldq,
-                                           const __half* __restrict__ kc,
-                                           const __half* __restrict__ vc,
-                                           const RowKeys& keys, int rows,
-                                           float* __restrict__ part) {
+                                           const std::uint8_t* __restrict__ kc,
+                                           const std::uint8_t* __restrict__ vc,
+                                           const KvSideCache& side,
+                                           bool native, const RowKeys& keys,
+                                           int rows, float* __restrict__ part) {
   auto& ks = L.ks;
   auto& scores = L.scores;
   auto& key_s = L.key_s;
@@ -707,40 +729,49 @@ __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
   const int hp = wave % 8, kg = wave / 8;
   const float* qr = q + static_cast<std::size_t>(t) * ldq;
   float qv[2][8];
+  float qsq[2] = {0.0f, 0.0f};
 #pragma unroll
   for (int hi = 0; hi < 2; ++hi) {
     const float* qh = qr + (2 * hp + hi) * kHeadDim + lane * 8;
 #pragma unroll
     for (int i = 0; i < 8; ++i)
       qv[hi][i] = qh[i];
+    if (!native)
+      Hadamard128Lane8(qv[hi], lane);
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      qsq[hi] = fmaf(qv[hi][i], qv[hi][i], qsq[hi]);
   }
   __syncthreads();
   const int row_k = tid / 32, col_d = (tid % 32) * 8;
-  // 32-bit byte offsets from the caches' (uniform) bases.
-  const auto at = [](const __half* base, int key, int col) {
-    const std::uint32_t off = (static_cast<std::uint32_t>(key) * kHeadDim +
-                               static_cast<std::uint32_t>(col)) *
-                              static_cast<std::uint32_t>(sizeof(__half));
-    return reinterpret_cast<const __half*>(reinterpret_cast<const char*>(base) +
-                                           off);
+  // Packed int2 rows or F16 side rows: each lane loads 8 consecutive values.
+  const auto pack8 = [&](const std::uint8_t* base, int key, bool is_key,
+                         float* sigma2) {
+    uint4 out;
+    KvLoad8Half(base, side, native, is_key, key, col_d, &out, sigma2);
+    return out;
   };
   uint4 kreg[kKeyPasses];
+  float ksigv[kKeyPasses];
 #pragma unroll
-  for (int r = 0; r < kKeyPasses; ++r)
-    kreg[r] = *reinterpret_cast<const uint4*>(
-        at(kc, key_s[row_k + r * (kAttnThreads / 32)], col_d));
+  for (int r = 0; r < kKeyPasses; ++r) {
+    const int slot = row_k + r * (kAttnThreads / 32);
+    kreg[r] = pack8(kc, key_s[slot], true, &ksigv[r]);
+    if (!native && (lane == 0 || lane == 16))
+      L.ksig[slot][lane >> 4] = ksigv[r];
+  }
   // Values the same way: to LDS (over the keys) once the dots are done.
   uint4 vreg[kKeyPasses];
 #pragma unroll
   for (int r = 0; r < kKeyPasses; ++r)
-    vreg[r] = *reinterpret_cast<const uint4*>(
-        at(vc, key_s[row_k + r * (kAttnThreads / 32)], col_d));
+    vreg[r] = pack8(vc, key_s[row_k + r * (kAttnThreads / 32)], false, nullptr);
 #pragma unroll
   for (int r = 0; r < kKeyPasses; ++r)
     *reinterpret_cast<uint4*>(&ks[row_k + r * (kAttnThreads / 32)][col_d]) =
         kreg[r];
   __syncthreads();
 
+  const float penalty_coeff = 0.5f * I2BmdGamma() * (1.0f / 16.0f);
 #pragma unroll 8
   for (int i = 0; i < kWaveKeys; ++i) {
     const int u = kg * kWaveKeys + i;
@@ -752,6 +783,13 @@ __device__ __forceinline__ void SplitBlock(AttnLds& L, int sp, int t, int cnt,
       const float kf = __half2float(kh[e]);
       d0 = fmaf(qv[0][e], kf, d0);
       d1 = fmaf(qv[1][e], kf, d1);
+    }
+    if (!native) {
+      const float sig = L.ksig[u][lane >> 4];
+      if (sig != 0.0f) {
+        d0 = fmaf(-penalty_coeff * sig, qsq[0], d0);
+        d1 = fmaf(-penalty_coeff * sig, qsq[1], d1);
+      }
     }
     d0 = WaveSum(d0);
     d1 = WaveSum(d1);
@@ -904,7 +942,8 @@ __device__ __forceinline__ void CombineBlock(int c, int t,
 /// token resets its counters.
 __device__ __forceinline__ void AttnBlock(
     AttnLds& lds, int b, int t, const float* __restrict__ q, int ldq,
-    const __half* __restrict__ kc, const __half* __restrict__ vc, int pos0,
+    const std::uint8_t* __restrict__ kc, const std::uint8_t* __restrict__ vc,
+    const KvSideCache& side, bool native, int pos0,
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, int rows,
     float* __restrict__ part, float* __restrict__ out, int ldo, int tree_mode,
@@ -927,11 +966,11 @@ __device__ __forceinline__ void AttnBlock(
       for (int i = 0; i < kHeadsPerThread; ++i)
         out_base[(hg * kHeadsPerThread + i) * kStride + 2 + d] = 0.0f;
     } else if (cnt == kSplitKeys) {
-      SplitBlock<true>(lds, b, t, cnt, j_begin, q, ldq, kc, vc, keys, rows,
-                       part);
+      SplitBlock<true>(lds, b, t, cnt, j_begin, q, ldq, kc, vc, side, native,
+                       keys, rows, part);
     } else {
-      SplitBlock<false>(lds, b, t, cnt, j_begin, q, ldq, kc, vc, keys, rows,
-                        part);
+      SplitBlock<false>(lds, b, t, cnt, j_begin, q, ldq, kc, vc, side, native,
+                        keys, rows, part);
     }
     __threadfence();
     __syncthreads();
@@ -952,9 +991,9 @@ __device__ __forceinline__ void AttnBlock(
 }
 
 __global__ __launch_bounds__(kAttnThreads) void AttentionSplitCombineKernel(
-    const float* __restrict__ q, int ldq, const __half* __restrict__ kc,
-    const __half* __restrict__ vc, int pos0,
-    const std::int32_t* __restrict__ sel,
+    const float* __restrict__ q, int ldq, const std::uint8_t* __restrict__ kc,
+    const std::uint8_t* __restrict__ vc, KvSideCache side, bool native,
+    int pos0, const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, int rows,
     float* __restrict__ part, float* __restrict__ out, int ldo, int tree_mode,
     WaitBound waits) {
@@ -966,8 +1005,8 @@ __global__ __launch_bounds__(kAttnThreads) void AttentionSplitCombineKernel(
   const int t = b < nsplit ? b / kSplits : (b - nsplit) / kCombineBlocks;
   const int ab =
       b < nsplit ? b % kSplits : kSplits + (b - nsplit) % kCombineBlocks;
-  AttnBlock(lds, ab, t, q, ldq, kc, vc, pos0, sel, count, sel_ld, rows, part,
-            out, ldo, tree_mode, g_attn_sync[t], waits);
+  AttnBlock(lds, ab, t, q, ldq, kc, vc, side, native, pos0, sel, count, sel_ld,
+            rows, part, out, ldo, tree_mode, g_attn_sync[t], waits);
 }
 
 /// AttentionSplitCombineKernel over lanes: blocks [0, 32 rows) are the
@@ -991,7 +1030,7 @@ __global__ __launch_bounds__(kAttnThreads) void AttentionLanesKernel(
   const AttnLane& L = lanes.lane[l];
   const std::size_t r0 = static_cast<std::size_t>(L.row0);
   AttnBlock(lds, ab, t - L.row0, q + r0 * ldq, ldq, L.k_cache, L.v_cache,
-            L.pos0, L.sparse ? sel + r0 * sel_ld : nullptr,
+            L.side, L.native, L.pos0, L.sparse ? sel + r0 * sel_ld : nullptr,
             L.sparse ? count + r0 : nullptr, sel_ld, L.rows,
             part + r0 * kSplits * kHeads * kStride, out + r0 * ldo, ldo, 0,
             g_attn_sync[t], waits);
@@ -1129,21 +1168,24 @@ bool TopKSmall(hipStream_t s, const float* score, int ld, int pos0, int rows,
 }
 
 void MqaProjEpilogue(hipStream_t s, const float* proj, int ld_proj, int k_off,
-                     int v_off, int idx_off, __half* k_cache, __half* v_cache,
-                     __half* idx_cache, int pos0, int rows, const float* k_norm,
-                     const float* k_norm_b, const float* xa, int ldxa,
-                     const float* q_norm, const float* q_norm_b, float* xq,
-                     float eps) {
+                     int v_off, int idx_off, std::uint8_t* k_cache,
+                     std::uint8_t* v_cache, std::uint8_t* idx_cache,
+                     const KvSideCache& side, bool native, int pos0, int rows,
+                     const float* k_norm, const float* k_norm_b,
+                     const float* xa, int ldxa, const float* q_norm,
+                     const float* q_norm_b, float* xq, float eps) {
   if (rows <= 0)
     return;
   MqaProjEpilogueKernel<<<dim3(xq != nullptr ? 4 : 3, rows), 256, 0, s>>>(
-      proj, ld_proj, k_off, v_off, idx_off, k_cache, v_cache, idx_cache, pos0,
-      k_norm, k_norm_b, xa, ldxa, q_norm, q_norm_b, xq, eps);
+      proj, ld_proj, k_off, v_off, idx_off, k_cache, v_cache, idx_cache, side,
+      native, pos0, k_norm, k_norm_b, xa, ldxa, q_norm, q_norm_b, xq, eps);
 }
 
 bool AttentionSplitCombine(hipStream_t s, const float* q, int ldq,
-                           const __half* k_cache, const __half* v_cache,
-                           int pos0, int rows, const std::int32_t* sel,
+                           const std::uint8_t* k_cache,
+                           const std::uint8_t* v_cache, const KvSideCache& side,
+                           bool native, int pos0, int rows,
+                           const std::int32_t* sel,
                            const std::int32_t* count, int sel_ld, float* out,
                            int ldo, float* part, int tree_mode,
                            const WaitBound& waits) {
@@ -1155,9 +1197,9 @@ bool AttentionSplitCombine(hipStream_t s, const float* q, int ldq,
   if (sel == nullptr && pos0 + rows > kSplits * kSplitKeys)
     return false;
   AttentionSplitCombineKernel<<<(kSplits + kCombineBlocks) * rows, kAttnThreads,
-                                0, s>>>(q, ldq, k_cache, v_cache, pos0, sel,
-                                        count, sel_ld, rows, part, out, ldo,
-                                        tree_mode, waits);
+                                0, s>>>(q, ldq, k_cache, v_cache, side, native,
+                                        pos0, sel, count, sel_ld, rows, part,
+                                        out, ldo, tree_mode, waits);
   return true;
 }
 

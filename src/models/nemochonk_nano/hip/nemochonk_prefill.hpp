@@ -177,8 +177,10 @@ void MoeCombine(hipStream_t s, const float* yslot, const float* weights,
 /// whatever rows share the launch (not bit-equal to Attention()). q rows of
 /// stride ldq (16-byte aligned), out [rows][16 * 256].
 void AttentionPrefill(hipStream_t s, const float* q, int ldq,
-                      const __half* k_cache, const __half* v_cache, int pos0,
-                      int rows, const std::int32_t* sel,
+                      const std::uint8_t* k_cache,
+                      const std::uint8_t* v_cache, const KvSideCache& side,
+                      bool native, int pos0, int rows,
+                      const std::int32_t* sel,
                       const std::int32_t* count, int sel_ld, float* out,
                       ActPrecision p = ActPrecision::kF16x2, int ldo = 4096);
 

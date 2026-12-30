@@ -14,23 +14,25 @@
 namespace gufo::models::nemochonk::hipk {
 
 /// The MQA projection's decode epilogue in one launch: the key and value rows
-/// (proj columns k_off, v_off) to their caches as F16 (StoreF16Rows), the
-/// LayerNorm of the indexer key (columns idx_off) to the index cache
-/// (LayerNorm + StoreF16Rows), and, when xq is not null, the indexer query's
-/// LayerNorm of xa to xq (LayerNorm), each in the separate kernels'
-/// arithmetic.
+/// (proj columns k_off, v_off) to their packed int2 caches and F16 side cache
+/// (native or rotated basis by `native`), the LayerNorm of the indexer key
+/// (columns idx_off) to the packed int8 index cache, and, when xq is not
+/// null, the indexer query's LayerNorm of xa to xq.
 void MqaProjEpilogue(hipStream_t s, const float* proj, int ld_proj, int k_off,
-                     int v_off, int idx_off, __half* k_cache, __half* v_cache,
-                     __half* idx_cache, int pos0, int rows, const float* k_norm,
-                     const float* k_norm_b, const float* xa, int ldxa,
-                     const float* q_norm, const float* q_norm_b, float* xq,
-                     float eps);
+                     int v_off, int idx_off, std::uint8_t* k_cache,
+                     std::uint8_t* v_cache, std::uint8_t* idx_cache,
+                     const KvSideCache& side, bool native, int pos0, int rows,
+                     const float* k_norm, const float* k_norm_b,
+                     const float* xa, int ldxa, const float* q_norm,
+                     const float* q_norm_b, float* xq, float eps);
 
 /// One session's rows [row0, ...) of an MqaProjEpilogueLanes launch.
 struct MqaCacheLane {
-  __half* k_cache{};
-  __half* v_cache{};
-  __half* idx_cache{};
+  std::uint8_t* k_cache{};
+  std::uint8_t* v_cache{};
+  std::uint8_t* idx_cache{};
+  KvSideCache side{};
+  bool native{false};
   int pos0{0};
   int row0{0};
 };
@@ -130,17 +132,22 @@ unsigned TopKSmallLanes(hipStream_t s, const TopKLanes& lanes, int k,
 /// scratch ([32][rows][16][258]). Returns false (launching nothing) outside
 /// that range.
 bool AttentionSplitCombine(hipStream_t s, const float* q, int ldq,
-                           const __half* k_cache, const __half* v_cache,
-                           int pos0, int rows, const std::int32_t* sel,
+                           const std::uint8_t* k_cache,
+                           const std::uint8_t* v_cache, const KvSideCache& side,
+                           bool native, int pos0, int rows,
+                           const std::int32_t* sel,
                            const std::int32_t* count, int sel_ld, float* out,
                            int ldo, float* part, int tree_mode,
                            const WaitBound& waits);
 
 /// One session's rows [row0, row0 + rows) of an AttentionLanes launch: its
-/// caches, position and (sparse) selections at the batch rows' sel/count.
+/// caches, side cache, native/rotated mode, position and (sparse) selections
+/// at the batch rows' sel/count.
 struct AttnLane {
-  const __half* k_cache{};
-  const __half* v_cache{};
+  const std::uint8_t* k_cache{};
+  const std::uint8_t* v_cache{};
+  KvSideCache side{};
+  bool native{false};
   int pos0{0};
   int row0{0};
   int rows{0};

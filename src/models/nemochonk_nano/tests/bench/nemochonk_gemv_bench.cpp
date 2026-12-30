@@ -33,9 +33,12 @@ void Check(hipError_t e) {
 int main(int argc, char** argv) {
   std::vector<int> rows_list;
   int pad = -1;  // -1: the engine's Q8RowStride
+  bool q6 = false;
   for (int i = 1; i < argc; ++i) {
     if (std::string(argv[i]) == "--pad" && i + 1 < argc)
       pad = std::atoi(argv[++i]);
+    else if (std::string(argv[i]) == "--q6")
+      q6 = true;
     else
       rows_list.push_back(std::atoi(argv[i]));
   }
@@ -74,6 +77,20 @@ int main(int argc, char** argv) {
       Check(hipMemset(qs, 1, qbytes));
       Check(hipMemset(d, 0, dbytes));
       w = {qs, d, sh.n, sh.k, ldq};
+      if (q6) {
+        const int ldq6 = hipk::Q6RowStride(sh.k);
+        std::uint8_t* q6p = nullptr;
+        __half* d6p = nullptr;
+        Check(hipMalloc(&q6p, static_cast<std::size_t>(sh.n) * ldq6));
+        const std::size_t d6bytes =
+            static_cast<std::size_t>(sh.n) * sh.k / 16 * 2;
+        Check(hipMalloc(&d6p, d6bytes));
+        Check(hipMemset(q6p, 0x11, static_cast<std::size_t>(sh.n) * ldq6));
+        Check(hipMemset(d6p, 0, d6bytes));
+        w.q6 = q6p;
+        w.d6 = d6p;
+        w.ldq6 = ldq6;
+      }
     }
     for (int rows : rows_list) {
       const int iters = std::max(copies * 4, 20);
@@ -91,10 +108,32 @@ int main(int argc, char** argv) {
       const double us = 1e3 * ms / iters;
       std::printf("%-12s n=%6d k=%5d rows=%2d %8.1f us %6.1f GB/s\n", sh.name,
                   sh.n, sh.k, rows, us, bytes / us / 1e3);
+      if (q6) {
+        const std::size_t bytes6 =
+            static_cast<std::size_t>(sh.n) * sh.k * 3 / 4 +
+            static_cast<std::size_t>(sh.n) * sh.k / 16 * 2;
+        for (int i = 0; i < copies; ++i)
+          hipk::GemvQ6(nullptr, m[i], x, sh.k, y, sh.n, rows,
+                       hipk::Epilogue::kStore);
+        Check(hipEventRecord(a, nullptr));
+        for (int i = 0; i < iters; ++i)
+          hipk::GemvQ6(nullptr, m[i % copies], x, sh.k, y, sh.n, rows,
+                       hipk::Epilogue::kStore);
+        Check(hipEventRecord(b, nullptr));
+        Check(hipEventSynchronize(b));
+        Check(hipEventElapsedTime(&ms, a, b));
+        const double us6 = 1e3 * ms / iters;
+        std::printf("%-12s n=%6d k=%5d rows=%2d %8.1f us %6.1f GB/s  q6\n",
+                    sh.name, sh.n, sh.k, rows, us6, bytes6 / us6 / 1e3);
+      }
     }
     for (auto& w : m) {
       (void)hipFree(const_cast<std::int8_t*>(w.qs));
       (void)hipFree(const_cast<__half*>(w.d));
+      if (w.q6 != nullptr)
+        (void)hipFree(const_cast<std::uint8_t*>(w.q6));
+      if (w.d6 != nullptr)
+        (void)hipFree(const_cast<__half*>(w.d6));
     }
   }
   return 0;

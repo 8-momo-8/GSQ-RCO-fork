@@ -182,10 +182,11 @@ __global__ __launch_bounds__(kBThreads) __attribute__((
   }
   if (pb >= 0) {
     // Block-uniform: keep the GEMV's addressing in scalar registers.
-    GemvQ8Rows<kPT, kPR, kBWaves, kExact, 0, kTail, 0, kPR == 4>(
+    (void)0;
+    GemvQ6Rows<kPT, kPR, kBWaves, kExact, 0, 0>(
         __builtin_amdgcn_readfirstlane(row_base),
         __builtin_amdgcn_readfirstlane((pb % nch) * kPT), lane, wave, sx,
-        A.proj_w.qs, A.proj_w.d, A.proj_w.n, A.proj_w.k, A.proj_w.ldq, A.x,
+        A.proj_w.q6, A.proj_w.d6, A.proj_w.n, A.proj_w.k, A.proj_w.ldq6, A.x,
         A.ldx, A.proj, A.ld_proj, R, static_cast<int>(Epilogue::kStore));
     __threadfence();
     __syncthreads();
@@ -272,7 +273,8 @@ bool GdpBatchMega(hipStream_t s, const GdpBatchArgs& a) {
   if (rows < (log ? 1 : 2) || rows > kBMaxRows || a.nlanes < 1 ||
       a.nlanes > kBatchMaxLanes || a.sync == nullptr ||
       a.waits.gave_up == nullptr || a.proj_w.n != kBProjRows ||
-      a.proj_w.k % 512 != 0)
+      a.proj_w.k % 512 != 0 || a.proj_w.q6 == nullptr ||
+      a.proj_w.d6 == nullptr || a.proj_w.ldq6 < a.proj_w.k / 2)
     return false;
   bool one = true;
   int next = 0;
