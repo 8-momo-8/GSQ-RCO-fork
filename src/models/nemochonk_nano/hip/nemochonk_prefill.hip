@@ -2526,12 +2526,54 @@ __global__ __launch_bounds__(256) void AttentionPrefillKernel(
   u4 va[8];
   float k_sigma2 = 0.0f;
   const auto load_k = [&]() __attribute__((always_inline)) {
+    int slot = 0;
+    const bool hit = native ? side.Enabled() : side.Lookup(kn, &slot);
+    if (hit) {
+      const int at = native ? kn : slot;
+      const __half* src = side.k +
+                          static_cast<std::size_t>(at) * kKvCacheDim +
+                          dh * 128;
+#pragma unroll
+      for (int st = 0; st < 8; ++st) {
+        const uint4 a = *reinterpret_cast<const uint4*>(src + st * 16);
+        const uint4 b = *reinterpret_cast<const uint4*>(src + st * 16 + 8);
+        std::uint32_t* dst = reinterpret_cast<std::uint32_t*>(&kb[st]);
+        dst[0] = a.x;
+        dst[1] = a.y;
+        dst[2] = a.z;
+        dst[3] = a.w;
+        dst[4] = b.x;
+        dst[5] = b.y;
+        dst[6] = b.z;
+        dst[7] = b.w;
+      }
+      k_sigma2 = 0.0f;
+      return;
+    }
+    const std::uint8_t* p =
+        kc + static_cast<std::size_t>(kn) * kKv2RowBytes;
+    const std::uint16_t header = *reinterpret_cast<const std::uint16_t*>(
+        p + kKv2DataBytes + 2 * dh);
+    const float sigma = I2HeaderSigma(header);
+    k_sigma2 = sigma * sigma;
+    const I2HalfTable t = I2MakeHalfTable(I2HeaderMean(header), sigma);
+    const std::uint8_t* q = p + dh * 32;
 #pragma unroll
     for (int st = 0; st < 8; ++st) {
-      _Float16 kv[16];
-      KvLoad16Half(kc, side, native, true, kn, dh * 128 + st * 16, kv,
-                   st == 0 ? &k_sigma2 : nullptr);
-      kb[st] = *reinterpret_cast<const v16h*>(kv);
+      const std::uint32_t packed =
+          *reinterpret_cast<const std::uint32_t*>(q + st * 4);
+      const uint4 lo =
+          I2Half8(static_cast<std::uint16_t>(packed & 0xFFFFu), t);
+      const uint4 hi = I2Half8(static_cast<std::uint16_t>(packed >> 16), t);
+      std::uint32_t* dst = reinterpret_cast<std::uint32_t*>(&kb[st]);
+      dst[0] = lo.x;
+      dst[1] = lo.y;
+      dst[2] = lo.z;
+      dst[3] = lo.w;
+      dst[4] = hi.x;
+      dst[5] = hi.y;
+      dst[6] = hi.z;
+      dst[7] = hi.w;
     }
   };
   const auto load_v = [&]() __attribute__((always_inline)) {

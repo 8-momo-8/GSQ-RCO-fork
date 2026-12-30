@@ -263,20 +263,56 @@ __device__ __forceinline__ std::uint8_t I2Quant(float v,
                                                    : 3u);
 }
 
+/// Four code values of one header as two packed half2 words: codes 0,1 in
+/// `lo` and 2,3 in `hi`. The arithmetic is I2ToHalf8's per-value expression.
+struct I2HalfTable {
+  std::uint32_t lo;
+  std::uint32_t hi;
+};
+
+__device__ __forceinline__ float I2Value(float mean, float sigma,
+                                         std::uint32_t code) {
+  return mean + sigma * I2Level(code);
+}
+
+__device__ __forceinline__ I2HalfTable I2MakeHalfTable(float mean,
+                                                      float sigma) {
+  const std::uint32_t lo = __builtin_bit_cast(
+      std::uint32_t,
+      __floats2half2_rn(I2Value(mean, sigma, 0u), I2Value(mean, sigma, 1u)));
+  const std::uint32_t hi = __builtin_bit_cast(
+      std::uint32_t,
+      __floats2half2_rn(I2Value(mean, sigma, 2u), I2Value(mean, sigma, 3u)));
+  return {lo, hi};
+}
+
+/// Selects the two halves of the two 2-bit codes in `q`'s low nibble from the
+/// four-entry half table. The permute table is eight bytes: table.lo's bytes
+/// at indices 0..3 and table.hi's at 4..7.
+__device__ __forceinline__ std::uint32_t I2Lookup2(std::uint32_t q,
+                                                   const I2HalfTable& t) {
+  const std::uint32_t ab = ((q & 3u) << 1) | ((q & 12u) << 15);
+  const std::uint32_t sel = (ab * 0x0101u) | 0x01000100u;
+  return __builtin_amdgcn_perm(t.hi, t.lo, sel);
+}
+
+/// Eight values from a packed uint16 using a prebuilt table (same half bits
+/// as I2ToHalf8).
+__device__ __forceinline__ uint4 I2Half8(std::uint16_t packed,
+                                          const I2HalfTable& t) {
+  uint4 out;
+  out.x = I2Lookup2(packed & 0xFu, t);
+  out.y = I2Lookup2((packed >> 4) & 0xFu, t);
+  out.z = I2Lookup2((packed >> 8) & 0xFu, t);
+  out.w = I2Lookup2((packed >> 12) & 0xFu, t);
+  return out;
+}
+
 __device__ __forceinline__ uint4 I2ToHalf8(std::uint16_t packed,
                                            std::uint16_t header) {
   const float mean = I2HeaderMean(header);
   const float sigma = I2HeaderSigma(header);
-  float f[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i)
-    f[i] = mean + sigma * I2Level((packed >> (2 * i)) & 3u);
-  uint4 out;
-  out.x = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(f[0], f[1]));
-  out.y = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(f[2], f[3]));
-  out.z = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(f[4], f[5]));
-  out.w = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(f[6], f[7]));
-  return out;
+  return I2Half8(packed, I2MakeHalfTable(mean, sigma));
 }
 
 __device__ __forceinline__ void I2Unpack8(std::uint16_t packed,

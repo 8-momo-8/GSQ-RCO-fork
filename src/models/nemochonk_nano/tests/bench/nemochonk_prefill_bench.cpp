@@ -1496,12 +1496,16 @@ int main(int argc, char** argv) {
       std::vector<float> kv(nkv);
       for (auto& v : kv)
         v = r.Normal();
-      hipk::StoreKvRows(nullptr, kv.data(), kHeadDim, b.k,
+      float* kv_dev = DevAlloc<float>(nkv);
+      Up(kv_dev, kv);
+      hipk::StoreKvRows(nullptr, kv_dev, kHeadDim, b.k,
                         hipk::KvSideCache{}, false, true, 0, kAttnCtx);
       for (auto& v : kv)
         v = r.Normal();
-      hipk::StoreKvRows(nullptr, kv.data(), kHeadDim, b.v,
+      Up(kv_dev, kv);
+      hipk::StoreKvRows(nullptr, kv_dev, kHeadDim, b.v,
                         hipk::KvSideCache{}, false, false, 0, kAttnCtx);
+      HIPC(hipFree(kv_dev));
     }
     if (check)
       CheckAttention(b);
