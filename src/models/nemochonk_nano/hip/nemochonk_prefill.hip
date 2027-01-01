@@ -1639,8 +1639,9 @@ __global__ __launch_bounds__(NW* kWave) __attribute__((amdgpu_waves_per_eu(
   };
   const auto unit_of = [&](int u, int td) {
     u = min(u, units - 1);
-    return Unit{lane_of(td, 1), lane_of(td, 2),
-                static_cast<unsigned>(lane_of(td, 0)), (u % parts) * kUnitRows};
+    return Unit{first(lane_of(td, 1)), first(lane_of(td, 2)),
+                static_cast<unsigned>(first(lane_of(td, 0))),
+                (u % parts) * kUnitRows};
   };
   const unsigned lrow = tid;  // the row a lane decodes, within a unit
   // Raw: dword d of block b's 4-block group in the lane's row (the expert from
@@ -1746,9 +1747,10 @@ __global__ __launch_bounds__(NW* kWave) __attribute__((amdgpu_waves_per_eu(
   using Elem = El __attribute__((ext_vector_type(kEl)));
   using Half = _Float16 __attribute__((ext_vector_type(kEl)));
   // Wave w stages tile rows w + NW p, a lane kEl values of each: x's row for
-  // each p is one scalar.
+  // each p is one scalar. Both modes hold the row's byte offset in x (Down:
+  // from the bucket's start), computed once a unit instead of per chunk.
   struct Rows {
-    int v[Up ? kPf : 1];  // down: contiguous, from the unit (bucket_row)
+    unsigned v[kPf];
   };
   const int wave0 = first(wave);
   const auto bucket_row = [&](const Unit& un, int p) {
@@ -1756,18 +1758,12 @@ __global__ __launch_bounds__(NW* kWave) __attribute__((amdgpu_waves_per_eu(
   };
   Elem av[kPf];
   unsigned a_off = lane * sizeof(Elem);
-  const auto load_a = [&](const Unit& un, const Rows& rows, int c) {
-    const auto* x =
-        reinterpret_cast<const std::uint8_t*>(g.x) + c * kKc * sizeof(El);
-    if constexpr (!Up)
-      x += static_cast<std::size_t>(un.start) * g.ldx * sizeof(El);
-    const UniformBase b(x);
+  const auto load_a = [&](const Rows& rows, int c) {
+    const UniformBase b(reinterpret_cast<const std::uint8_t*>(g.x) +
+                        c * kKc * sizeof(El));
 #pragma unroll
-    for (int p = 0; p < kPf; ++p) {
-      const unsigned row = Up ? rows.v[p] : min(wave0 + p * NW, un.count - 1);
-      av[p] = b.At(static_cast<std::size_t>(row) * g.ldx * sizeof(El))
-                  .template Load<Elem>(a_off);
-    }
+    for (int p = 0; p < kPf; ++p)
+      av[p] = b.At(rows.v[p]).template Load<Elem>(a_off);
   };
   const auto store_a = [&](int buf) {
 #pragma unroll
@@ -1817,7 +1813,7 @@ __global__ __launch_bounds__(NW* kWave) __attribute__((amdgpu_waves_per_eu(
 #pragma unroll
       for (int m = 0; m < NA; ++m) {
         if (Mixed && m >= nf)
-          break;
+          continue;
         asm volatile("" : "+v"(aofs));  // one fragment's loads at a time
         Acc t;
         t.v = WmmaFromZero(act(buf, m, aofs).v, b0.v);
@@ -1846,7 +1842,7 @@ __global__ __launch_bounds__(NW* kWave) __attribute__((amdgpu_waves_per_eu(
 #pragma unroll
       for (int m = 0; m < NA; ++m) {
         if (Mixed && m >= nf)
-          break;
+          continue;
         const Frag a = act(buf, m, aofs);
         acc[m][0].v = Wmma(a.v, own.v, acc[m][0].v);
         acc[m][1].v = Wmma(a.v, other.v, acc[m][1].v);
@@ -1883,23 +1879,37 @@ __global__ __launch_bounds__(NW* kWave) __attribute__((amdgpu_waves_per_eu(
   }
   Unit cur = unit_of(u, tile_at(u)), nxt = cur;
   Rows rows, nrows;
-  // Up reads the rows of its bucket's tokens: entry p in lane p.
+  // Up reads the rows of its bucket's tokens: entry p in lane p. Both store
+  // the byte offset of the row in x, 32 bits (the largest x is the down
+  // input, rows * kUsed * 4,096 * 2 bytes).
   const auto bucket_at = [&](const Unit& un) {
     return g.bucket[bucket_row(un, min(lane, kPf - 1))];
+  };
+  const auto row_off = [&](unsigned row) {
+    return row * static_cast<unsigned>(g.ldx) *
+           static_cast<unsigned>(sizeof(El));
   };
   const auto set_rows = [&](Rows& r, int entries) {
     if constexpr (Up)
 #pragma unroll
       for (int p = 0; p < kPf; ++p)
-        r.v[p] = lane_of(entries, p) / kUsed;
+        r.v[p] = row_off(static_cast<unsigned>(lane_of(entries, p) / kUsed));
+  };
+  const auto set_down_rows = [&](Rows& r, const Unit& un) {
+    if constexpr (!Up)
+#pragma unroll
+      for (int p = 0; p < kPf; ++p)
+        r.v[p] = row_off(static_cast<unsigned>(
+            un.start + min(wave0 + p * NW, un.count - 1)));
   };
   set_rows(rows, Up ? bucket_at(cur) : 0);
+  set_down_rows(rows, cur);
   Slot sl;
 #pragma unroll
   for (int i = 0; i < kCb; ++i)
     sl.q[i] = q_at(cur, 0, i);
   sl.e = ex_at(cur, 0);
-  load_a(cur, rows, 0);
+  load_a(rows, 0);
   store_a(0);
   LdsBarrier();
   // Units follow each other without a gap: a unit's last chunk already loads
@@ -1922,6 +1932,7 @@ __global__ __launch_bounds__(NW* kWave) __attribute__((amdgpu_waves_per_eu(
         entries = bucket_at(nxt);
     } else if (c == 2) {
       set_rows(nrows, entries);
+      set_down_rows(nrows, nxt);
     } else if (c == nc - 1) {
       nn = first(s_claim[0]);  // (rewritten after this chunk's barrier)
     }
@@ -1933,7 +1944,7 @@ __global__ __launch_bounds__(NW* kWave) __attribute__((amdgpu_waves_per_eu(
       for (int j = 0; j < 2; ++j)
         acc[m][j].v = v8f{0, 0, 0, 0, 0, 0, 0, 0};
     if constexpr (Mixed)
-      nf = (cur.count + 15) / 16;
+      nf = first((cur.count + 15) / 16);
     if constexpr (Fold) {  // the row's bias from its first chunk (in the slot)
       const unsigned e01 = chunk_exps(sl.e, 0);
       fb = FoldRowBias(e01 & 0xFFu, (e01 >> 8) & 0xFFu);
@@ -1942,9 +1953,9 @@ __global__ __launch_bounds__(NW* kWave) __attribute__((amdgpu_waves_per_eu(
     for (int c = 0; c < nc; ++c) {
       advance(c);
       const bool last = c + 1 == nc;
-      const Unit& nu = last ? nxt : cur;
       const int nch = last ? 0 : c + 1;
-      load_a(nu, last ? nrows : rows, nch);
+      load_a(last ? nrows : rows, nch);
+      const Unit& nu = last ? nxt : cur;
       const unsigned ex = chunk_exps(sl.e, c);
       if (!E2 || last)
         sl.e = ex_at(nu, nch);
@@ -1961,22 +1972,49 @@ __global__ __launch_bounds__(NW* kWave) __attribute__((amdgpu_waves_per_eu(
       LdsBarrier();
     }
     // Store the tile: rows 16 m + 2 e + hi of its bucket. Fold: undo the
-    // 2^(fb - 128) of the weights (exact).
+    // 2^(fb - 128) of the weights (exact). One scalar base per unit and one
+    // 32-bit lane offset per store; complete fragments store unconditionally.
     float unscale[2] = {1.0f, 1.0f};
     if constexpr (Fold) {
       unscale[0] = FoldUnscale(fb);
       unscale[1] = SwapHalves(unscale[0]);
     }
+    const UniformBase ybase = [&] {
+      if constexpr (Up)
+        return UniformBase(reinterpret_cast<const std::uint8_t*>(g.y) +
+                           (static_cast<std::size_t>(cur.start) * g.ldy +
+                            cur.row0) *
+                               sizeof(_Float16));
+      else
+        return UniformBase(g.y + cur.row0);
+    }();
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(g.ldy) * sizeof(_Float16);
 #pragma unroll
     for (int m = 0; m < NA; ++m) {
       if (m * 16 >= cur.count)
         break;
-      unsigned row[8];  // down: the values' rows
-      if constexpr (!Up)
+      const bool full = m * 16 + 16 <= cur.count;
+      unsigned row4[8];  // down: the values' row byte offsets
+      if constexpr (!Up) {
+        if (full) {
 #pragma unroll
-        for (int e = 0; e < 8; ++e)
-          row[e] =
-              g.bucket[cur.start + min(m * 16 + 2 * e + hi, cur.count - 1)];
+          for (int e = 0; e < 8; ++e)
+            row4[e] = static_cast<unsigned>(
+                          g.bucket[cur.start + m * 16 + 2 * e + hi]) *
+                      (static_cast<unsigned>(g.ldy) * sizeof(float));
+        } else {
+#pragma unroll
+          for (int e = 0; e < 8; ++e)
+            row4[e] = static_cast<unsigned>(g.bucket[cur.start +
+                                                     min(m * 16 + 2 * e + hi,
+                                                         cur.count - 1)]) *
+                      (static_cast<unsigned>(g.ldy) * sizeof(float));
+        }
+      }
+      UniformBase yrow = ybase;
+      if constexpr (Up)
+        yrow = ybase.At(static_cast<std::size_t>(m * 16) * row_bytes);
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         const unsigned col = lrow ^ (16 * j);
@@ -1994,30 +2032,44 @@ __global__ __launch_bounds__(NW* kWave) __attribute__((amdgpu_waves_per_eu(
             for (int e = 0; e < 8; ++e)
               h[e] = static_cast<_Float16>(a[e]);
         }
-        unsigned y_off = (hi * g.ldy + col) * sizeof(_Float16);  // up
-        // (a test per row: with FragmentRows these kernels take 9 to 40 more
-        // registers)
+        if constexpr (Up) {
+          unsigned y_off =
+              static_cast<unsigned>((hi * g.ldy + col) * sizeof(_Float16));
+          UniformBase be = yrow;
+          if (full) {
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-          const int r0 = m * 16 + 2 * e;  // rows r0 (low half-wave), r0 + 1
-          if (r0 >= cur.count)
-            break;
-          const auto put = [&] {
-            if constexpr (Up) {
-              UniformBase(reinterpret_cast<const std::uint8_t*>(g.y) +
-                          (static_cast<std::size_t>(cur.start + r0) * g.ldy +
-                           cur.row0) *
-                              sizeof(_Float16))
-                  .Store(y_off, h[e]);
-            } else {
-              unsigned to = (row[e] * g.ldy + col) * sizeof(float);
-              UniformBase(g.y + cur.row0).Store(to, a[e]);
+            for (int e = 0; e < 8; ++e) {
+              be.Store(y_off, h[e]);
+              be = be.At(2 * row_bytes);
             }
-          };
-          if (r0 + 1 < cur.count)
-            put();
-          else if (hi == 0)
-            put();
+          } else {
+            const int rem = cur.count - m * 16;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+              if (2 * e + 1 < rem || (2 * e < rem && hi == 0))
+                be.Store(y_off, h[e]);
+              be = be.At(2 * row_bytes);
+            }
+          }
+        } else {
+          const unsigned col4 =
+              static_cast<unsigned>(col) * sizeof(float);
+          if (full) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+              unsigned to = row4[e] + col4;
+              ybase.Store(to, a[e]);
+            }
+          } else {
+            const int rem = cur.count - m * 16;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+              if (2 * e + 1 < rem || (2 * e < rem && hi == 0)) {
+                unsigned to = row4[e] + col4;
+                ybase.Store(to, a[e]);
+              }
+            }
+          }
         }
       }
     }

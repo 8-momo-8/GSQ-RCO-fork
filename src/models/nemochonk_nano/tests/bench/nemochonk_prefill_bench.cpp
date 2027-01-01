@@ -580,8 +580,11 @@ void DecodeMoe(const DevFp4& up, const DevFp4& down, MoeBufs& b, int tokens) {
   }
 }
 
+// --check-tokens N: CheckMoe's token count (default kMoeTokens).
+int g_check_tokens = 0;
+
 void CheckMoe(const DevFp4& up, const DevFp4& down, MoeBufs& b, bool skewed) {
-  const int tokens = kMoeTokens;
+  const int tokens = g_check_tokens > 0 ? g_check_tokens : kMoeTokens;
   const std::vector<std::int32_t> ids = Routing(tokens, skewed, 5);
   Up(b.ids, ids);
   Up(b.wts, RouteWeights(tokens, 6));
@@ -634,6 +637,8 @@ void CheckMoe(const DevFp4& up, const DevFp4& down, MoeBufs& b, bool skewed) {
     }
     bool inv_up = true, inv_down = true;
     for (int bt : kMoeBatches) {
+      if (bt > tokens)
+        continue;
       HIPC(hipMemset(b.h, 0xFF, nh * sizeof(float)));
       HIPC(hipMemset(b.out, 0xFF, no * sizeof(float)));
       // Each down call follows the up call of its rows (MoeDownGemm reuses
@@ -1413,6 +1418,8 @@ int main(int argc, char** argv) {
       g_sustain = true;
     else if (a == "--quick")
       g_quick = true;
+    else if (a == "--check-tokens" && i + 1 < argc)
+      g_check_tokens = std::stoi(argv[++i]);
     else if (a == "--attn")
       dense = moe = false;
     else if (a == "--conv") {

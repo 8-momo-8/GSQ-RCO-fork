@@ -1,6 +1,6 @@
 # NemoChonk-Nano-95B-A7B experiments
 
-As of December 28, 2026. Engine prefill rates are `nemochonk_nano_spec_check`
+As of January 1, 2027. Engine prefill rates are `nemochonk_nano_spec_check`
 on gfx1151; every retained change keeps the chunk-invariance dump identical.
 
 | Change | Outcome |
@@ -298,6 +298,9 @@ on gfx1151; every retained change keeps the chunk-invariance dump identical.
 | A copy resumed where it left off after an edit | Rejected in replay: at most +0.4% on edits, 0% on chat |
 | One-session planner with re-measured costs, a refit, more shapes, or n-gram and running-average signals | Rejected in replay: ±0.4%, at most +0.6% on held-out text |
 | Sign sketches of the routed experts' up projections, 1 to 3 bits; a router sketch | Rejected offline: at most 35% of the rows ruled out while 10 to 28% are live; the router's saves at most 1.3% of a pass's reads and adds a dependent stage |
+| Prefill MoE `MoeRegWKernel`: wave-uniform output base, full-fragment fast paths, activation-row byte offsets (Up and Down) staged once a unit, partial-store loop rewrite and `continue` in mixed loops | **Retained.** Same per-output arithmetic; `nemochonk_nano_prefill_bench --check-only --moe --check-tokens 512` ALL CHECKS PASS. `gufo bench` AR pp4096 3,033 → 3,072–3,102 tok/s across runs (+1.3 to +2.3%), MTP pp4096 2,963 → 3,047 (+2.8%); tg128 unchanged (52.5–52.8 tok/s). |
+| `Relu2x8`: values ≥ 10 inline `tanhf`'s own exp path instead of calling `Relu2` | **Retained.** Exhaustive `nemochonk_nano_activations_test`: 0 of 2^32 inputs differ for `relu2` and `silu`. |
+| Rejected prefill/MoE experiments: `MoeCombineKernel` float4, router `kSplitWaves` 8, router 128-token/32-K retile, GDP recurrence `kStage` 4, GDP `kBlockValues` 16 (static LDS assert), switch-based fragment dispatch (92–220 B spills), removing the mixed `m ≥ nf` guard (~8% regression), down 2-way class split (AR pp4096 3,087/3,073; VGPRs 240/217 with no occupancy gain), `GdpRecurPrefill` full-head 64-value blocks (AR pp4096 3,079/3,078; ~25% wave imbalance) | Rejected: no gain or regression as listed; reverted. |
 
 ## Verify-4 gap
 

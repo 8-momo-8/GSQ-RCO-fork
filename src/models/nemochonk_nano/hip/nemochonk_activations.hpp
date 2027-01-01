@@ -100,8 +100,32 @@ __device__ __forceinline__ void Relu2x8(const float (&a)[8], _Float16 (&r)[8],
     top = fmaxf(top, x[e]);
   if (top >= 10.0f)
     each([&](int e) {
-      if (x[e] >= 10.0f)
-        v[e] = Relu2(a[e]);
+      if (x[e] >= 10.0f) {
+        // Relu2(a[e]) for a[e] >= 10: tanhf's own exp path (a[e] / 16 >=
+        // 0.625), the same operations in the same order.
+        constexpr float kLog2e = __builtin_bit_cast(float, 0x3fb8aa3bu);
+        constexpr float kLog2eLo = __builtin_bit_cast(float, 0x32a5705fu);
+        const float z = a[e] * (1.0f / 16.0f);
+        const float az = fabsf(z);
+        const float two = az + az;
+        const float t = two * kLog2e;
+        const float r = __builtin_rintf(t);
+        float f = __builtin_fmaf(two, kLog2e, -t);
+        f = __builtin_fmaf(two, kLog2eLo, f);
+        f = (t - r) + f;
+        float e2 =
+            __builtin_ldexpf(__builtin_amdgcn_exp2f(f), static_cast<int>(r));
+        if (two <= __builtin_bit_cast(float, 0xc2ce8ed0u))
+          e2 = 0.0f;
+        if (two > __builtin_bit_cast(float, 0x42b17218u))
+          e2 = __builtin_bit_cast(float, 0x7f800000u);
+        const float d = 1.0f + e2;
+        const float rcp = __builtin_amdgcn_rcpf(d);
+        const float th = __builtin_fmaf(rcp, -2.0f, 1.0f);
+        const float tv = 16.0f * th;
+        const float cv = fmaxf(tv, 0.0f);
+        v[e] = cv * cv;
+      }
     });
   each([&](int e) {
     // Two roundings (F32, then F16), as Relu2's callers compile: clang would
