@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "src/models/nemochonk_nano/hip/nemochonk_cache.hpp"
+#include "src/models/nemochonk_nano/hip/nemochonk_load_once.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_mega_misc.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_waits.hpp"
 

@@ -623,8 +623,9 @@ class StoreTest(unittest.TestCase):
             from gufo.model_bench.render import render_document
 
             rendered = render_document(config, markdown)[0]
-            self.assertTrue("| 0 | 4,000.00 | 1,282 | +212.0% | 61.00 | 42.5 |" in rendered)
-            self.assertFalse("<br>Depth" in rendered)
+            table_text = rendered.partition("<!-- bench:single-ar-q4 -->")[2].partition("<!-- /bench -->")[0]
+            self.assertTrue("| 0 | 4,000.00 | 1,282 | +212.0% | 61.00 | 42.5 |" in table_text)
+            self.assertFalse("<br>Depth" in table_text)
 
     def test_a_new_drafter_does_not_relabel_measured_results(self):
         config = load_config(ROOT, "qwen3.8-flash-next")  # single-drafter-mtp holds measured MTP results
@@ -1704,6 +1705,70 @@ def _check_benchmarks():
 class CompanionRunnerTest(unittest.TestCase):
     """CPU-only parts of the companion and studio runner and its samples check."""
 
+    def test_background_cpu_accounting(self):
+        from gufo.model_bench import cpu_load
+
+        # Seven system CPU seconds minus two server seconds over two wall seconds.
+        start = (10., 50., 8.)
+        self.assertEqual(cpu_load.other_cpus(start, (12., 57., 10.)), 2.5)
+        self.assertEqual(cpu_load.other_cpus(start, (11., 51., 9.01)), 0.)
+        self.assertIsNone(cpu_load.other_cpus(start, None))
+        self.assertIsNone(cpu_load.other_cpus(start, start))
+        self.assertIsNone(cpu_load.other_cpus(start, (11., 49., 9.)))
+        self.assertIsNone(cpu_load.sample(None))
+        with mock.patch.object(cpu_load.sys, "platform", "linux"), mock.patch.object(
+                cpu_load, "_linux_seconds", side_effect=PermissionError):
+            self.assertIsNone(cpu_load.sample(42))
+
+    def test_background_cpu_linux_counters(self):
+        from gufo.model_bench import cpu_load
+
+        stat = b"cpu 100 20 30 400 50 6 7 8 9 10"
+        process = b"42 (worker ) thread) S " + b"0 " * 10 + b"23 7 1 1"
+        with mock.patch.object(os, "sysconf", return_value=100, create=True), \
+                mock.patch.object(Path, "open", mock.mock_open(read_data=stat)), \
+                mock.patch.object(Path, "read_bytes", return_value=process):
+            self.assertEqual(cpu_load._linux_seconds(42), (1.63, 0.3))
+
+    def asr_single_load(self, samples):
+        """Notes of a run with one warm-up and two measured pairs, and the order of its calls."""
+        from gufo.model_bench import companion
+
+        calls, values = [], iter(samples)
+
+        def request(_url, _wav, *, stream):
+            calls.append("stream" if stream else "json")
+            return reply
+
+        def sample(_pid):
+            calls.append("sample")
+            return next(values)
+
+        session, table, reply = mock.MagicMock(), mock.Mock(), mock.Mock()
+        session.samples = False
+        session.warmups.return_value, session.reps.return_value = 1, 2
+        table.id, table.spec = "single", {"title": "ASR", "axes": [], "metrics": []}
+        reply.wall_s, reply.first_s, reply.headers = 0.5, 0.1, {}
+        reply.json.return_value = {"text": "test"}
+        with mock.patch.object(companion, "asr_clip", return_value=(bytes(32000), 16000)), \
+                mock.patch.object(companion, "wav_bytes", return_value=b"wave"), \
+                mock.patch.object(companion, "wait_process_exit"), \
+                mock.patch.object(companion, "asr_request", side_effect=request), \
+                mock.patch.object(companion.cpu_load, "sample", side_effect=sample):
+            companion.run_asr_single(session, table)
+        return session.record.call_args.args[-1], calls
+
+    def test_asr_load_note_excludes_warmup_and_stream(self):
+        notes, calls = self.asr_single_load([(1., 10., 3.), (2., 14., 4.), None, None])
+        # Only the measured JSON requests lie between two samples.
+        self.assertEqual(calls, ["stream", "json", *["stream", "sample", "json", "sample"] * 2])
+        self.assertIn("median 3.00", notes[-1])
+        self.assertIn("1/2 samples", notes[-1])
+
+    def test_asr_load_note_needs_a_sample(self):
+        notes, _ = self.asr_single_load([None] * 4)
+        self.assertFalse([note for note in notes if "CPUs busy" in note])
+
     def test_server_timing_and_image_stages(self):
         from gufo.model_bench import companion
 
@@ -1760,7 +1825,8 @@ class CompanionRunnerTest(unittest.TestCase):
         target.write_bytes(source.read_bytes()[:16])
 
     def _decision_run(self, directory: Path, *, ignores_pictures: bool = False, examples: list | None = None,
-                      audio_status: int = 400, max_words: int = 4096, edit=lambda tables: None) -> dict:
+                      audio_status: int = 400, max_words: int = 4096, own_format: bool = False,
+                      answers_examples: bool = False, edit=lambda tables: None) -> dict:
         """`model-bench run` of an extension's decision model without audio, against a stub server."""
         from gufo.model_bench import companion
 
@@ -1768,6 +1834,8 @@ class CompanionRunnerTest(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 status = audio_status if "files" in body else 400 if len(body["state"].split()) > max_words else 200
+                if own_format and not (answers_examples and "Ticket" not in body["state"]):
+                    status = 400
                 if status != 200:
                     self.send_response(status)
                     self.send_header("Content-Length", "0")
@@ -1891,6 +1959,36 @@ class CompanionRunnerTest(unittest.TestCase):
                 lambda s, _: (s["refund"].pop("answers"), s["refund"].update(unsupported="Fails."))))
             self.assertIn("a file name in samples/", problems(lambda s, _: s["card"].update(image="../card.webp")))
         self.assertEqual(bench.samples_problems(directory, None, REGISTRY), [])  # a model without examples yet
+
+    @staticmethod
+    def _decline_all(tables) -> None:
+        for table in ("requests", "memory"):
+            for point in tables[table]["points"]:
+                point["unsupported"] = "Takes token lists, not questions."
+
+    def test_a_model_with_its_own_request_format_declines_the_text_examples(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            document = self._decision_run(directory, examples=[], own_format=True, edit=self._decline_all)
+            self.assertEqual(bench.samples_problems(directory, document, REGISTRY), [])
+            manifest = json.loads((directory / "samples/samples.json").read_text(encoding="utf-8"))
+            self.assertEqual({s["id"] for s in manifest["samples"]},
+                             set(REGISTRY["profiles"]["decision"]["examples"]))
+            for sample in manifest["samples"]:
+                self.assertEqual(sample["unsupported"], "Takes token lists, not questions.")
+                self.assertNotIn("answers", sample)
+            # A model that answers a text request cannot decline the text examples.
+            requests = next(s for s in document["suites"] if s["id"] == "requests")
+            requests["results"][0]["status"] = "measured"
+            for suite in ({"id": "requests"}, {"id": "requests-q4", "variant": "q4"}):
+                requests.update(suite)
+                self.assertIn("that answers no text request", "\n".join(
+                    bench.samples_problems(directory, document, REGISTRY)))
+
+    def test_a_declined_text_example_must_be_refused(self):
+        with tempfile.TemporaryDirectory() as scratch, self.assertRaisesRegex(SystemExit, "the model answers example"):
+            self._decision_run(Path(scratch), examples=[], own_format=True, answers_examples=True,
+                               edit=self._decline_all)
 
     def test_custom_examples_have_limits(self):
         cases = {"inside the benchmark directory": {"image": "../card.png"},

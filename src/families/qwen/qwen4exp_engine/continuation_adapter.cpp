@@ -15,6 +15,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
+#include "src/runtime/distributed/tp_communicator.hpp"
 
 namespace gufo::models::qwen4exp {
 namespace {
@@ -91,6 +92,8 @@ public:
     TransferResult Wait() noexcept {
       const std::lock_guard lock(mutex);
       if (!result) {
+        const gufo::distributed::GpuWait wait(
+            owner->adapter.model_->TpCommunicator().get());
         result = completion->Wait();
         completion.reset();
         if (load && *result == TransferResult::kFailed)
@@ -169,11 +172,12 @@ public:
     GuardAll();
   }
   void AfterReset() override {
-    // Native Reset queues zero fills. Settle them before releasing pages.
-    Check(hipStreamSynchronize(adapter.model_->executor_->stream()));
-    // Invalidation preserved borrowers in BeforeRelease(); an explicit reset
-    // preserved them in BeforeReset(). Release mapped state before the slot
-    // becomes valid again.
+    // Native Reset queues zero fills. Settle them before exposing an empty
+    // slot to captures on independent streams, and release mapped state
+    // before the slot becomes valid again. Invalidation preserved borrowers
+    // in BeforeRelease(); an explicit reset preserved them in BeforeReset().
+    const auto& e = *adapter.model_->executor_;
+    Check(e.Synchronize(e.stream()));
     session->session_->ReleaseMappedPages();
   }
   void BeforeRestore() override {
@@ -540,7 +544,7 @@ std::vector<cache::RestoredRows> ContinuationAdapter::BeginSharedRestore(
   state.session->tokens_.reserve(target);
   std::vector<Coverage> coverage(descriptors_.size());
   state.GuardAll();
-  Check(hipStreamSynchronize(model_->executor_->stream()));
+  Check(model_->executor_->Synchronize(model_->executor_->stream()));
   state.session->session_->PreserveSnapshots(0, 0);
   // Pages the checkpoint's rows already live in are mapped into the session
   // as they are; pages others share that the restore rewrites are released.
@@ -1143,7 +1147,7 @@ bool ContinuationAdapter::Validate(
       native.ConfigureVision(nullptr, nullptr, model_->executor_->stream());
       session.image_prompt_.reset();
     }
-    Check(hipStreamSynchronize(model_->executor_->stream()));
+    Check(model_->executor_->Synchronize(model_->executor_->stream()));
   } catch (...) {
     return refuse();
   }

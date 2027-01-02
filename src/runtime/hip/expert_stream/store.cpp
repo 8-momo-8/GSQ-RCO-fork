@@ -33,6 +33,7 @@
 #include "src/platform/os/mapped_file.hpp"
 #include "src/platform/os/os_info.hpp"
 #include "src/platform/os/pages.hpp"
+#include "src/runtime/distributed/tp_communicator.hpp"
 #include "src/runtime/hip/address_space.hpp"
 #include "src/runtime/hip/admission_query.hpp"
 #include "src/runtime/hip/expert_stream/file_reads.hpp"
@@ -673,6 +674,14 @@ struct Store::Impl {
     return bytes;
   }
 
+  void count_map(uint64_t bytes, std::chrono::steady_clock::time_point start) {
+    stats.map_bytes += bytes;
+    stats.map_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count());
+  }
+
   bool grow(uint32_t size_class) {
     const uint64_t free_bytes = available_memory();
     const uint64_t floor = live_floor();
@@ -711,13 +720,8 @@ struct Store::Impl {
         return false;
       const auto map_start = std::chrono::steady_clock::now();
       const MapResult mapped = MapClassPages(device, range, bytes, chunk);
-      if (mapped == MapResult::kMapped) {
-        stats.map_bytes += bytes;
-        stats.map_ns += static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - map_start)
-                .count());
-      }
+      if (mapped == MapResult::kMapped)
+        count_map(bytes, map_start);
       if (mapped == MapResult::kUnsettled) {
         // Not the heap: a later growth tries again, after a back-off.
         settle_backoff =
@@ -755,9 +759,12 @@ struct Store::Impl {
           (void)hipGetLastError();
           return false;
         }
-      } else if (gufo::hip::AllocateUncountedManaged(&allocation, bytes) !=
-                 hipSuccess) {
-        return false;
+      } else {
+        const auto map_start = std::chrono::steady_clock::now();
+        if (gufo::hip::AllocateUncountedManaged(&allocation, bytes) !=
+            hipSuccess)
+          return false;
+        count_map(bytes, map_start);
       }
       chunk.base = static_cast<uint8_t*>(allocation);
       chunk.bytes = bytes;
@@ -2050,6 +2057,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   }
   const size_t n_read = static_cast<size_t>(n_tokens) * width;
   std::vector<int32_t> ids(n_read);
+  std::optional<distributed::GpuWait> wait(std::in_place, policy.communicator);
   if (landing) {
     if (!await_landing(*landing))
       return false;
@@ -2110,6 +2118,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
                        hipMemcpyDeviceToHost) != hipSuccess) {
     return false;
   }
+  wait.reset();  // the reads that follow are not the GPU's work
   store->stats.route_wait_ns +=
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now() - start)

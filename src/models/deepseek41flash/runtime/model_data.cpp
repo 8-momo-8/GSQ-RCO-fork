@@ -1057,7 +1057,8 @@ static bool pack_q8_matrices(const ds41_model* m, ds41_weights* w) {
       if (!t || t->type != DS41_TENSOR_Q8_0) continue;
       const uint64_t k = t->dim[0], rows = t->elements / k;
       if (rows == 0) continue;  // a TP2 rank may take none of the shared expert
-      /* The shapes that only ds41_v41_gemv and ds41_v41_dense_f16 compute. */
+      /* The shapes that ds41_v41_gemv and ds41_v41_dense_f16 compute at every
+       * row count: no other kernel takes the packed blocks. */
       if (k % 256 != 0 || rows % (ds41_tensor_is_slice(t) ? 128 : 256) != 0) continue;
       auto* p = const_cast<void*>(ds41_gpu_model_ptr(m, t->abs_offset, t->bytes));
       uint64_t bytes = 0;
@@ -1930,6 +1931,8 @@ static void engram_open(ds41_engram_tables* e, const ds41_weights* w,
                         const ds41_model* backbone, const std::string& path,
                         uint32_t engram_index) {
   model_open(&e->file, {path});
+  e->path = static_cast<char*>(ds41_xcalloc(path.size() + 1, 1));
+  memcpy(e->path, path.data(), path.size());
   const ds41_model* m = &e->file;
   /* The Engram file has no architecture of its own; it belongs to the build
    * through the split bookkeeping and the bucket counts of the hash. */
@@ -2020,6 +2023,7 @@ static void engram_close(ds41_engram_tables* e) {
     return;
   delete e->rows;
   model_close(&e->file);
+  free(e->path);
   free(e);
 }
 
@@ -2529,7 +2533,8 @@ int ds41_engine_open(ds41_engine** out, const ds41_engine_options* opt) {
     if (streaming) {
       const std::string histogram = std::string(opt->model_path) + ".expert-histogram";
       e->expert_store = ds41_expert_store_create(e->model, e->weights, opt->expert_cache_bytes,
-                                                 e->prefill_batch, histogram.c_str());
+                                                 e->prefill_batch, histogram.c_str(),
+                                                 e->tp ? e->tp->communicator.get() : nullptr);
       if (!e->expert_store) {
         fprintf(stderr, "ds41: failed to initialize the streamed expert store\n");
         ds41_engine_close(e);

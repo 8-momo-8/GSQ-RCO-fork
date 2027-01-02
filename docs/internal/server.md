@@ -19,8 +19,10 @@ Reference protocols:
 
 The C++20 runtime serves bounded HTTP/1.1 requests with one connection worker
 per connection and a separate inference scheduler. The CLI keeps HTTP/1.1
-connections open for sequential requests, bounded by 5 seconds of idle time and
-100 requests; HTTP/1.0 requests and `Connection: close` close after the
+connections open for sequential requests, bounded by 20 seconds of idle time and
+100 requests. The idle limit is longer than the clients' own (5 seconds in
+httpx, 15 in aiohttp), so they drop an idle connection before the server closes
+it; HTTP/1.0 requests and `Connection: close` close after the
 response, and embedded callers retain close-per-response by default. A
 connection waiting for its next request does not count toward
 `--max-connections`: at the limit the server closes the one idle longest to
@@ -380,7 +382,8 @@ ceiling on one device, gufo or otherwise.
 
 Each server reads the queues already in use from
 `/sys/class/kfd/kfd/proc/*/queues/*/type`, which is world-readable and so
-includes processes gufo does not own, then exports `GPU_MAX_HW_QUEUES` before
+includes processes gufo does not own. The limit is per GPU, so it leaves out
+queues on a second GPU that the build has no kernels for. It then exports `GPU_MAX_HW_QUEUES` before
 loading a model and logs a `queue_budget` event. That event is INFO-tier and
 follows `--log-level` like the rest of the startup diagnostics; the
 `queue_budget_exceeded` warning below is WARN-tier:
@@ -819,14 +822,44 @@ unchanged. `tool_choice` `none` also applies to a session. The handshake selects
 holds conversations, is a browser client for it. Event-level behavior is
 documented by the model's provider (for example the LFM3-Audio extension).
 
+A [continuous duplex](../server/audio.md#continuous-duplex) provider
+selects `kListening` or `kReplyReady` throughout the connection in
+`VoiceConversation::duplex_state()`. The default `kTurnBased` keeps
+manual commits and ordinary turn detection. The host advertises
+`duplex_unit_samples()` on open. The provider owns and bounds partial
+audio. The 120-second limit applies per append here, subject to the
+smaller WebSocket message limit and any provider limit.
+
+The worker passes validated input to `AppendAudio` and invokes `Respond`
+on `kReplyReady`. Set `Reply::turn` to `kContinues` to keep the current
+response open, `kEnded` to finish normally or `kYielded` to cancel playback
+when the model gives the floor back. Calls returned with a yield are still
+published, and so are calls from a `Respond` that returned before it saw a
+cancel. Only a reply that reports `cancelled`, `incomplete` or an error drops
+its calls. Keep tool call IDs unique throughout the session. Gufo checks only
+pending calls. Cancellation leaves published calls pending.
+`AddToolOutput` receives the original ID and result on
+the worker, including when results arrive out of order.
+
+The reader continues to queue input during inference. Duplex cancellations
+share the queue byte limit and take priority over waiting audio. The worker
+calls `Interrupt` between provider calls, including after an append before
+it streams a reply. Bound work inside `AppendAudio` as it cannot poll
+for cancellation. Clients should flush playback immediately.
+
 `POST /v1/systemone` (`gufo serve decision`) answers one JSON decision
 request with the loaded model; a `model` field, when present, must name it.
-Malformed JSON and requests the model rejects return 400. Requests are
-serialized over the one loaded model. A runner may take several that wait
-together (`DecisionRunner::MaxBatch`), in the order of their arrival; this
-changes no answer. A request whose client disconnects while
-it waits for its turn never reaches the model and is recorded as 499
-`cancelled`; one that already runs finishes.
+Malformed JSON and requests the model rejects return 400; an input that the
+runner reports as longer than its context (`DecisionInputTooLongError`) returns
+400 `context_length_exceeded`, as on the other routes. Requests are serialized
+over the one loaded model. A runner may take several that wait together
+(`DecisionRunner::MaxBatch`), in the order of their arrival; this changes no
+answer. A request whose client disconnects while it waits for its turn never
+reaches the model and is recorded as 499 `cancelled`; a runner whose
+`MaxBatch()` is 1 may also stop a running request through
+`DecisionRunner::DecideCancellable`, recorded the same way. Runners that ignore
+the check, and batches, finish once started. A `DecisionCancelledError` while
+the client is still connected is a failure, 500 `decision_failed`.
 
 The MiniMax H3 subset follows the asynchronous OpenAI-style video resource
 shape and is versioned independently as `gufo.video-api.v1`. Its frozen
@@ -2591,7 +2624,8 @@ Slots and metrics are separate snapshots; requests can advance between polls.
 `GET /props` reports what a text server runs, in llama-server's shape, so
 llama-server tooling can record which model, build and settings answered it.
 `?model=` is accepted and not required. `model_alias` is the served model
-name, `model_path` is `--model`, `build_info`
+name, `model_path` is `--model`, `model_ftype` the tensor type that holds most
+of a GGUF's weights, with ` mixed` after it below an 80% share, `build_info`
 the version and revision `gufo --version` prints, `total_slots` the
 `--sessions` count, `default_generation_settings.n_ctx` the per-session context
 and `default_generation_settings.params` the sampling a request without

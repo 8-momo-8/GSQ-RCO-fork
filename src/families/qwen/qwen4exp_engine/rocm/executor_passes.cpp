@@ -481,6 +481,11 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   } stride_scope{this};
   stride_reuse_ = stride_reuse;
   stride_store_ = stride_eligible && !stride_reuse;
+  const bool reads_step = graph && reads_steps_ && plan == nullptr &&
+                          default_stages_ && n <= kVecBatch;
+  // The reader of a single row hands over often enough to get a stream of its
+  // own in so short a graph (kStepReaderHandovers).
+  bool ple_started = false;
   // Two-bank prefill: split the chunk into token banks and advance them
   // layer by layer so each bank's whole NPU projection overlaps the other
   // bank's GPU layer (see ForwardPair). Eligibility and bank B's buffers were
@@ -493,8 +498,15 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   } else {
     if (first_layer > 0) {
       const auto prefix = [&] {
-        return ForwardBody(session, n, 0, false, speculative, sparse, start_pos,
-                           graph_pool_grid, 0, first_layer, error_msg);
+        if (!ForwardBody(session, n, 0, false, speculative, sparse, start_pos,
+                         graph_pool_grid, 0, first_layer, error_msg))
+          return false;
+        if (step_reader_.active()) {
+          const auto [key_rows, bytes] = executor_detail::DecodeWeights(
+              model_->layers()[first_layer].ple_key, n);
+          step_reader_.Reads(key_rows, std::min(bytes, kPlePrefetchBytes));
+        }
+        return true;
       };
       // A single layer before PLE is cheaper to enqueue directly on Halo.
       // Keep the split and pool grid: the long suffix still replays and
@@ -502,6 +514,11 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       const bool direct_prefix = halo_mtp_ && default_stages_ && !plan &&
                                  session.mtp_enabled_ && speculative &&
                                  first_layer == 1;
+      ple_started = reads_step && n == 1 && !direct_prefix;
+      if (ple_started) {
+        read_step_ = n;
+        read_start_ = speculative ? 0 : kStepPrefetchInputBytes;
+      }
       constexpr std::uint64_t kPrefixKey = std::uint64_t{1} << 35;
       if (!Run(session, key | kPrefixKey, !direct_prefix, prefix, error_msg,
                false, !direct_prefix)) {
@@ -529,9 +546,14 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       if (plan != nullptr)
         submission.emplace(*plan, stream_);
       step_prefetch_ = graph && decode_prefetch_ && !speculative && n == 1;
-      if (graph && reads_steps_ && plan == nullptr && default_stages_ &&
-          n <= kVecBatch)
+      if (reads_step) {
         read_step_ = n;
+        read_start_ = ple_started ? kPlePrefetchBytes : 0;
+      }
+      step_started_ = step_prefetch_ && screen && read_step_ == 1 &&
+                              model_->head_sketch() != nullptr
+                          ? kHeadPrefetchBytes
+                          : 0;
       struct ScreenScope {
         const Executor* executor;
         ~ScreenScope() { executor->screen_selections_ = nullptr; }
@@ -1483,7 +1505,7 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
       }
     }
     if (!Check(hipGetLastError(), "recurrent chain", error_msg) ||
-        !Check(hipStreamSynchronize(stream), "recurrent chain", error_msg))
+        !Check(Synchronize(stream), "recurrent chain", error_msg))
       return false;
   }
   const std::uint32_t keep = session.gdn_pending_.exchange(0);
@@ -1522,7 +1544,7 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
       return false;
   }
   return Check(hipGetLastError(), "state rollback", error_msg) &&
-         Check(hipStreamSynchronize(stream), "state rollback", error_msg);
+         Check(Synchronize(stream), "state rollback", error_msg);
 }
 
 bool Executor::Rollback(Session& session, std::uint32_t keep,
@@ -1692,7 +1714,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
   // Start it only once the remaining operation is the stream drain.
   if (direct && !download(logits))
     return false;
-  if (!Check(hipStreamSynchronize(stream_), "rollback", error_msg)) {
+  if (!Check(Synchronize(stream_), "rollback", error_msg)) {
     return false;
   }
   if (logits != nullptr && !direct) {
@@ -2231,7 +2253,7 @@ bool Executor::RestoreSnapshot(Session& session,
   if (layout.images.empty())
     session.ConfigureVision(nullptr, nullptr, stream_);
   // The session's queued work targets buffers the copies overwrite.
-  if (!Check(hipStreamSynchronize(stream_), "restore drain", error_msg)) {
+  if (!Check(Synchronize(stream_), "restore drain", error_msg)) {
     return false;
   }
   // The snapshot carries packed KV rows, not the int2 side cache. Restored

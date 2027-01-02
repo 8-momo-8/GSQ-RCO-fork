@@ -96,8 +96,10 @@ Toolboxes builds the packages:
 - **Performance:** charts and tables that `tools/release/benchmark_gains.py`
   computes from the `benchmarks.json` files of both releases. The overview shows
   gains of 5% or more and leaves out a benchmark that got slower at another
-  context size; each model's own part shows every result. A model whose weights
-  changed isn't compared.
+  context size; each model's own part shows every result. Results of one model
+  served by two machines (the `-tp2` suites) are named as such, with their
+  weights or drafter when those differ. A model whose weights changed isn't
+  compared.
 
 The charts are commits under `refs/release-charts/<tag>`, not release assets, so
 they don't crowd the downloads and clones don't fetch them. Run the workflow by
@@ -225,7 +227,8 @@ schema statements; comments and whitespace don't trigger it.
 | Build | Selection |
 | --- | --- |
 | `nix build` (`.#default`), CMake presets, Devlab | Discovery: every supported in-tree extension |
-| `.#release`, the release-tag Windows ZIP | `GUFO_EXTENSIONS_FROM_LOCK=ON`: exactly [extensions.lock](../../extensions.lock) |
+| `.#release` | `GUFO_EXTENSIONS_FROM_LOCK=ON`: exactly [extensions.lock](../../extensions.lock) |
+| The release-tag Windows ZIP | The lock without the extensions that don't support Windows (`tools/windows/release_lock.py`) |
 | Toolboxes images | The default package with the release version; `gufo.override { extensionsFromLock = true; }` would select the lock |
 
 The lock is an exact name list, family dependencies included, validated in

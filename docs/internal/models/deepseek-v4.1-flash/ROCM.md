@@ -112,7 +112,8 @@ Every decode goes through the speculative step (`runtime/v41_session.cpp`),
 with or without a drafter:
 
 1. **Prepare.** Look for a prompt-lookup copy (up to 15 tokens of the
-   context), otherwise choose the draft width. Greedy with DSpark drafts at
+   context; with DSpark, a new copy from the current answer needs 24 matching
+   tokens instead of 12), otherwise choose the draft width. Greedy with DSpark drafts at
    full width while the learned saving of a draft exceeds the drafter pass,
    then verifies as many drafts as their confidence and margin support.
    Requests sampled by temperature alone do the same; other sampled requests
@@ -144,7 +145,9 @@ request's sampler, and the first rejected draw becomes the next token.
 stream reads the weights of the coming matvecs into the last level cache
 (`ds41_v41_read_on`), up to 24 MiB ahead, so the memory stays busy while small
 kernels run. A pair does so for up to eight rows, one host for up to two: with
-more, its matvecs leave the memory no time for it. Every matvec adds the bytes it starts to read to a counter, and
+more, its matvecs leave the memory no time for it. A prompt pass of more than
+six rows does not, since its experts run on kernels that the counter below does
+not see. Every matvec adds the bytes it starts to read to a counter, and
 the kernel paces itself by it. `ReadOn` in `v41_decode.cpp` lists those
 matvecs in launch order: a counted matvec that is missing from the list, or out
 of place, puts the kernel off its position for the rest of the layer. The list
@@ -156,7 +159,10 @@ drafter's first stage, the drafter for the verification's first layer.
 **Packed `Q8_0`.** The loader packs a `Q8_0` matrix whose values came from FP8
 weights into 28 bytes per 32 values (`DS41_V41_Q8_LEVELS`,
 `kernels/rocm/ds41_q8_levels.hpp`), after it has checked that every value stays
-the same. The kernels take it wherever they take `Q8_0`.
+the same. The matvecs (`ds41_v41_gemv`) and the matrix-core kernel
+(`ds41_v41_dense_f16`) take it wherever they take `Q8_0`. The Q8_1 kernels,
+which compute `Q8_0` in prompt passes of seven and eight rows, do not: packed
+matrices stay on the matvecs there.
 
 **Packed `MXFP4`.** A resident `MXFP4` expert is packed while it loads
 (`DS41_V41_MXFP4_ROWS`, `kernels/rocm/ds41_mxfp4_rows.hpp`): a row keeps its
@@ -240,10 +246,12 @@ take every token in every call, so their exchanges pair one for one.
 **Split.** Each rank computes 32 of the 64 query heads; half of `o_a`'s rows
 (4,096); `o_b`, the shared and routed down projections 2,560 of 5,120; routed
 and shared gate and up 1,152 of 2,304 rows; the head 64,768 and 64,512 of the
-vocabulary. The rest (embeddings, `q_a`, KV, router, HC mix, Engram) is
-replicated. After each split product the ranks
+vocabulary. Both ranks hold the rest whole (embeddings, `q_a`, KV, router, HC
+mix, Engram). In decode both compute it; in prefill they divide the token rows
+of most of it instead (below). After each split product the ranks
 exchange their column blocks (`GatherColumns`), so both hold the full result
-with the same arithmetic as one host. A decode layer has four exchanges (oa,
+with the same arithmetic as one host; in a prefill pass that divides the mHC
+state, attention outputs and routed sums go only to the rank that keeps the row. A decode layer has four exchanges (oa,
 attention output, shared and routed mid in one region, sd): 161 per token. The
 hyper-connection mix and the [read-ahead](#decode) run while they cross the
 link, and the launch behind one waits for its rows on the device. Each rank
@@ -253,6 +261,18 @@ checkpoints keep to their ends and halves) and overlaps each gather with the
 other half of its rows; the routed mid gather goes in parts of the
 expert-sorted rows, each part's gate/up and down running beside the other
 parts' transfers.
+
+In a prefill pass of 512 rows or more each rank computes the attention inputs
+(`q_a`, KV, compressor, indexer) of about half the token rows and sends the
+results to the other. From 1,024 rows on it also keeps the mHC state of its own rows alone
+through the encoder layers, with their router and Engram projection; the rows
+that the decoder layers replay are shared at the replay boundary. The division
+follows from the pass length only, and each kernel computes a row as it does in
+the undivided pass. Where a kernel depends on the number of rows, as for the
+index scores, the undivided pass's row groups choose it, not the rank's share.
+So the results are one host's. Checkpoints inside a pass are kept
+as on one host: the prefill instruction carries their positions, and each rank
+keeps the window rows it needs for them (42 MB per session on each rank, allocated at the first one).
 
 **Loading.** A rank reads only its own rows. Ranks that both hold all their
 experts read them together (`runtime/tp_load.h`): each has the whole file, so

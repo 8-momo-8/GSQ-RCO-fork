@@ -206,6 +206,13 @@ bool TextModel::load(std::shared_ptr<ext::TextModelRunner> runner,
                                   ? disk_cache_config.capacity_bytes
                                   : 0,
           .decode_rows = hooks->TpDecodeRows(),
+          .lora_count =
+              new_state->registry != nullptr
+                  ? static_cast<std::uint32_t>(new_state->registry->size())
+                  : 0,
+          .lora_identity = new_state->registry != nullptr
+                               ? new_state->registry->StartupIdentity()
+                               : std::array<std::uint8_t, 32>{},
       };
       std::string control_error;
       if (!pair->control->Handshake(control_config, &control_error,
@@ -243,7 +250,7 @@ bool TextModel::load(std::shared_ptr<ext::TextModelRunner> runner,
         new_state->tp_executor = std::make_shared<TpExecutor>(
             std::move(runner), session_count, pair->bulk, std::move(scope),
             std::move(store), std::nullopt, /*peer_budget=*/true,
-            pair->link.load_timeout);
+            pair->link.load_timeout, new_state->registry);
         const std::lock_guard<std::mutex> lock(impl_->state_mutex);
         impl_->Publish(std::move(new_state));
         return true;
@@ -387,6 +394,11 @@ bool TextModel::load(const std::string& model_path, std::string* error,
       !prepare_runner_options(*provider, reader.get(), &options, error)) {
     return false;
   }
+  // Left out for a model directory, which has no GGUF to read it from, and when
+  // the reader cannot name the main type, such as Inkling's NVFP4.
+  std::string ftype = reader ? reader->GetQuantizationLabel() : std::string{};
+  if (ftype == "unknown" || ftype.starts_with("UNKNOWN"))
+    ftype.clear();
   report(0.05, "Loading weights");
   std::shared_ptr<ext::TextModelRunner> runner;
 #if defined(GUFO_HAS_TP2)
@@ -396,10 +408,6 @@ bool TextModel::load(const std::string& model_path, std::string* error,
     if (factory == nullptr) {
       SetError(error, "provider " + provider->id +
                           " cannot run with --tp-world-size 2");
-      return false;
-    }
-    if (!options.lora.files.empty()) {
-      SetError(error, "TP=2 does not serve LoRA adapters yet");
       return false;
     }
     // Either drafter (MTP, or a draft model such as DSpark) bounds the
@@ -421,8 +429,14 @@ bool TextModel::load(const std::string& model_path, std::string* error,
     return false;
   }
   report(0.9, "Preparing sessions and cache");
-  return load(std::move(runner), error, session_count, scheduler_policy,
-              disk_cache_config, ram_cache_config, options.lora);
+  if (!load(std::move(runner), error, session_count, scheduler_policy,
+            disk_cache_config, ram_cache_config, options.lora))
+    return false;
+  const std::lock_guard<std::mutex> lock(impl_->state_mutex);
+  auto updated = std::make_shared<detail::TextModelState>(*impl_->state);
+  updated->model_ftype = std::move(ftype);
+  impl_->Publish(std::move(updated));
+  return true;
 }
 
 #else

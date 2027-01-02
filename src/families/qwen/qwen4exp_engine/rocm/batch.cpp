@@ -579,11 +579,11 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
   try {
     ok = body();
   } catch (...) {
-    (void)hipStreamSynchronize(stream_);
+    (void)Synchronize(stream_);
     UseScratch(base);
     throw;
   }
-  const auto status = hipStreamSynchronize(stream_);
+  const auto status = Synchronize(stream_);
   UseScratch(base);
   if (!ok || !Check(status, error) ||
       (options_.reduce_status && !options_.reduce_status(error)))
@@ -790,11 +790,11 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
   try {
     ok = body();
   } catch (...) {
-    (void)hipStreamSynchronize(stream_);
+    (void)Synchronize(stream_);
     UseScratch(base);
     throw;
   }
-  const auto status = hipStreamSynchronize(stream_);
+  const auto status = Synchronize(stream_);
   UseScratch(base);
   if (!ok || !Check(status, error) ||
       (options_.reduce_status && !options_.reduce_status(error)))
@@ -859,7 +859,7 @@ bool Executor::DenseC12(const DeviceTensor& w, const float* x, float* out,
     n = std::min(group, rows - r0);
     if (!SmallGemmC12(c12, x + static_cast<std::size_t>(r0) * w.cols,
                       out + static_cast<std::size_t>(r0) * w.rows, n, w.rows,
-                      w.cols, stream_))
+                      w.cols, stream_, {}, r0 + n < rows))
       return false;
   }
   return true;
@@ -2177,12 +2177,12 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   } catch (...) {
     // A shared-down launch can throw before MoeBatch records its join.
     if (lora.mixed && side_stream_)
-      (void)hipStreamSynchronize(side_stream_);
-    (void)hipStreamSynchronize(stream_);
+      (void)Synchronize(side_stream_);
+    (void)Synchronize(stream_);
     UseScratch(base);
     throw;
   }
-  const auto status = hipStreamSynchronize(stream_);
+  const auto status = Synchronize(stream_);
   UseScratch(base);
   if (!ok || !Check(status, error) ||
       (options_.reduce_status && !options_.reduce_status(error))) {
@@ -2292,7 +2292,7 @@ bool Executor::FlushDeferredRows(std::string* error) const {
 }
 
 bool Executor::WaitDeferredRows(std::string* error) const {
-  const bool ok = Check(hipStreamSynchronize(stream_), error);
+  const bool ok = Check(Synchronize(stream_), error);
   const std::size_t vocab = config().vocab_size;
   for (std::size_t i = 0; ok && i < deferred_rows_.size(); ++i)
     std::copy_n(logits_host_ + i * vocab, vocab, deferred_rows_[i]);
@@ -2322,7 +2322,7 @@ bool Executor::BatchGreedyPredictions(std::span<ArgmaxCandidate> predictions,
       hipMemcpyAsync(predictions.data(), s_.mtp_argmax,
                      predictions.size_bytes(), hipMemcpyDeviceToHost, stream_),
       error);
-  const bool completed = Check(hipStreamSynchronize(stream_), error);
+  const bool completed = Check(Synchronize(stream_), error);
   return copied && completed;
 }
 

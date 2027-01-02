@@ -1289,8 +1289,8 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // (issue #1107), the prefetch would too.
   e->decode_prefetch_ = e->decode_overlap_;
   // Strix Point has no cache behind L2 to read a step's weights into.
-  e->reads_steps_ = e->decode_prefetch_ && e->halo_wave32_ &&
-                    StepReaderCovers(model, e->options_.reads_stored_steps);
+  e->reads_steps_ =
+      e->decode_prefetch_ && e->halo_wave32_ && StepReaderCovers(model);
   return e;
 }
 
@@ -2147,7 +2147,7 @@ bool Executor::UploadRollbackTable(Session& session,
                               table.size() * sizeof(RollbackRows),
                               hipMemcpyHostToDevice, stream_),
                "rollback table", error_msg) &&
-         Check(hipStreamSynchronize(stream_), "rollback table", error_msg);
+         Check(Synchronize(stream_), "rollback table", error_msg);
 }
 
 std::size_t Executor::WideSegmentFloats() const {
@@ -2638,8 +2638,7 @@ bool Executor::SetYarnFactor(Session& s, float factor, std::string* error_msg) {
                    c.indexer_head_dim, c.rotary_dim, c.compress_ratio,
                    c.rope_theta, mtp_rope, from, to, stream_);
   }
-  if (hipStreamSynchronize(stream_) != hipSuccess ||
-      hipGetLastError() != hipSuccess) {
+  if (Synchronize(stream_) != hipSuccess || hipGetLastError() != hipSuccess) {
     AssignError(error_msg, "dynamic YaRN re-rotation failed");
     return false;
   }

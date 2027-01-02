@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include "src/models/nemochonk_nano/hip/nemochonk_kernels_common.hpp"
+#include "src/models/nemochonk_nano/hip/nemochonk_load_once.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_mega_gdp.hpp"
 #include "src/models/nemochonk_nano/hip/nemochonk_waits.hpp"
 

@@ -354,6 +354,7 @@ std::shared_ptr<Model> Model::Load(
     exec.start_reduce = std::move(reduce.start);
     exec.finish_reduce = std::move(reduce.finish);
     exec.reduce_status = std::move(reduce.status);
+    exec.communicator = options.tp_communicator;
   }
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
@@ -398,7 +399,6 @@ Model::ExecutorSetup Model::SetUpExecutor() const {
     exec.dflash2_mixed = dflash_->feature() == Dflash2::Feature::kMixedRead;
   }
   exec.bf16_prefill_residual = options_.traits->bf16_prefill_residual();
-  exec.reads_stored_steps = options_.traits->reads_stored_steps();
   exec.ops = options_.ops;
   exec.text_lora = SupportsTextLora();
   exec.mixed_lora = exec.text_lora && builtin_traversal_ &&
@@ -2127,10 +2127,11 @@ bool Session::FinishDecode(const DecodeRequest& request,
         return row ? std::optional(walk.Distribution(*row)) : std::nullopt;
       }
       if (gpu_verification && !cpu_rows) {
-        auto compact =
-            walk.TryDistributionFromCandidates(candidates[i], kMtpCandidates);
-        if (compact)
-          return compact;
+        if (!candidates[i].empty()) {
+          if (auto compact = walk.TryDistributionFromCandidates(candidates[i],
+                                                                kMtpCandidates))
+            return compact;
+        }
         verify_logits_.resize(std::max<std::size_t>(exec.max_speculative(), k) *
                               vocab);
         auto row = std::span(verify_logits_).subspan(i * vocab, vocab);

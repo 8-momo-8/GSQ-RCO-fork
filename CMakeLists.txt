@@ -409,6 +409,7 @@ add_subdirectory(src/runtime/mem)
 
 if (ENGINE_ENABLE_HIP)
   add_library(gufo_mem_hip STATIC src/runtime/hip/address_space.cpp
+    src/runtime/hip/device_memory.cpp
     src/runtime/hip/state_page_pool.cpp
     src/runtime/hip/state_lendable_range.cpp src/runtime/hip/state_region.cpp
     src/runtime/hip/state_shared_page.cpp src/runtime/hip/scratch_arena.cpp
@@ -532,6 +533,10 @@ endif()
 target_compile_definitions(gufo_diagnostics PRIVATE
   GUFO_REVISION="${GUFO_REVISION}"
   GUFO_CXX_COMPILER="${GUFO_CXX_COMPILER}")
+# The queue census leaves out GPUs the build has no kernels for.
+string(REPLACE ";" "," gufo_hip_targets "${CMAKE_HIP_ARCHITECTURES}")
+set_property(SOURCE src/runtime/diagnostics/gpu_queues.cpp APPEND PROPERTY
+  COMPILE_DEFINITIONS GUFO_HIP_TARGETS="${gufo_hip_targets}")
 
 if (ENGINE_ENABLE_HIP)
   target_sources(gufo_diagnostics PRIVATE
@@ -888,6 +893,11 @@ endif()
 
 if (WIN32)
   target_sources(gufo PRIVATE src/platform/os/windows.manifest)
+endif()
+
+# Installing gufo installs its shell completions, so building it writes them.
+if (TARGET gufo_completions)
+  add_dependencies(gufo gufo_completions)
 endif()
 
 if (NOT WIN32)
@@ -1581,6 +1591,13 @@ endfunction()
   set_tests_properties(late_cancellation_test PROPERTIES
     LABELS "cpu;server;audio" TIMEOUT 30)
 
+  add_executable(voice_duplex_test
+    tests/serving/audio/voice_duplex_test.cpp)
+  target_link_libraries(voice_duplex_test PRIVATE gufo_test_text)
+  add_test(NAME voice_duplex_test COMMAND voice_duplex_test)
+  set_tests_properties(voice_duplex_test PROPERTIES
+    LABELS "cpu;server;audio" TIMEOUT 30)
+
   add_executable(voice_clear_desync_test
     tests/serving/audio/voice_clear_desync_test.cpp)
   target_link_libraries(voice_clear_desync_test PRIVATE gufo_test_text)
@@ -1869,7 +1886,7 @@ endfunction()
         tests/runtime/distributed/gpu_stop_test.cpp
         PROPERTIES LANGUAGE HIP)
       target_link_libraries(distributed_gpu_stop_test PRIVATE
-        gufo_distributed_hip hip::host ${CMAKE_DL_LIBS})
+        gufo_distributed_hip gufo_expert_stream_hip hip::host ${CMAKE_DL_LIBS})
       add_dependencies(distributed_gpu_stop_test
         platform_rdma_fake_verbs_current)
       add_test(NAME distributed_gpu_stop_test

@@ -189,18 +189,31 @@ bool Executor::ScreenedHead(std::uint32_t rows, float* bounds,
                    copy.rows * stride, hipMemcpyDeviceToDevice, stream_),
                "screened head inputs", error))
       return false;
+  qwen4exp_mmq_progress* const progress =
+      model_->head_sketch() != nullptr ? TrackLaunch() : nullptr;
   const auto launch = [&](auto screen, const auto* x) {
     return screen(model_->target_head().data, model_->head_sketch(), x, bounds,
                   screen_scratch_, static_cast<int>(head.rows), n, k,
-                  screen_selections_, screen_masks_, screen_kept_,
-                  stream_) == 0;
+                  screen_selections_, screen_masks_, screen_kept_, stream_,
+                  progress) == 0;
   };
   if (bf16 ? launch(qwen4exp_mmq_bf16_screen_head, s_.mixed)
            : launch(model_->output_q6k().empty()
                         ? qwen4exp_mmq_q8_0p_screen_head_preq
                         : qwen4exp_mmq_q6_Kp_screen_head_preq,
-                    input))
+                    input)) {
+    // The screen scans the first of the sketch's two codes, and the launches
+    // behind it leave DRAM time for the start of the next step.
+    TrackedReads(
+        progress, model_->head_sketch(),
+        qwen4exp_mmq_head_sketch_bytes(static_cast<int>(head.rows), k) / 2);
+    if (progress != nullptr && step_started_ != 0) {
+      const PrefetchRanges start = StepStart(0, step_started_);
+      for (int i = 0; i < start.count; ++i)
+        step_reader_.Reads(start.data[i], start.bytes[i]);
+    }
     return true;
+  }
   AssignError(error, "screened head failed");
   return false;
 }
@@ -285,7 +298,7 @@ ScreenedRow Executor::ReadAllowedRow(
                          ? qwen4exp_mmq_q8_0p_head_rows_preq
                          : qwen4exp_mmq_q6_Kp_head_rows_preq,
                      input)) != 0 ||
-      hipStreamSynchronize(beside_stream_) != hipSuccess)
+      Synchronize(beside_stream_) != hipSuccess)
     return result;
   for (std::size_t i = 0; i < count; ++i)
     if (const float value = screen_list_host_->logits[i]; std::isfinite(value))
@@ -317,7 +330,7 @@ bool Executor::FullHeadRow(const Session& session, std::uint64_t pass,
                            hipMemcpyDeviceToHost, beside_stream_),
             "full head row download", error_msg);
   const bool done =
-      Check(hipStreamSynchronize(beside_stream_), "full head row", error_msg);
+      Check(Synchronize(beside_stream_), "full head row", error_msg);
   return copied && done;
 }
 

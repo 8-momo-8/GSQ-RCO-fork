@@ -47,6 +47,9 @@
 namespace gufo::models::qwen4exp {
 class Session;
 }  // namespace gufo::models::qwen4exp
+namespace gufo::distributed {
+class TpCommunicator;
+}  // namespace gufo::distributed
 namespace gufo::hip {
 class BufferSink;
 }  // namespace gufo::hip
@@ -506,8 +509,6 @@ public:
     /// Wide prefill passes keep the residual as BF16 between their combines
     /// (ModelTraits::bf16_prefill_residual).
     bool bf16_prefill_residual{false};
-    /// ModelTraits::reads_stored_steps.
-    bool reads_stored_steps{false};
     /// Reserve a rank vector per verification row in adapter-capable slots.
     bool text_lora{false};
     bool mixed_lora{false};
@@ -556,6 +557,8 @@ public:
     /// After the stream has drained: false with the first failure of a
     /// queued exchange.
     std::function<bool(std::string*)> reduce_status;
+    /// Watches the GPU while Synchronize waits for it.
+    std::shared_ptr<gufo::distributed::TpCommunicator> communicator;
   };
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],
@@ -623,6 +626,8 @@ public:
   /// them must not operate on it, nor read it: a pass may be recording a
   /// decode graph on it, or on the side stream it swaps in.
   [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
+  /// hipStreamSynchronize; a TP=2 rank's GPU that stops meanwhile is restarted.
+  [[nodiscard]] hipError_t Synchronize(hipStream_t stream) const;
   Executor(const Executor&) = delete;
   Executor& operator=(const Executor&) = delete;
 
@@ -1079,6 +1084,8 @@ public:
       const sampling::SamplerState& sampler);
   /// Candidate spans remain valid until this executor next verifies a
   /// request. One transfer serves all rows; no full CPU rows are reconstructed.
+  /// A wide copy leaves the rows after the reasoning budget's end empty: read
+  /// those with ReadVerificationRows.
   [[nodiscard]] bool SampledMtpCandidates(
       std::span<std::span<const sampling::LogitCandidate>> rows,
       const sampling::SamplerState& sampler,
@@ -1203,6 +1210,8 @@ public:
   /// the queued work, while the host waits for it and launches the next
   /// target pass. Nothing waits for these reads.
   void PrefetchStep() const;
+  /// Bytes `from` to `to` of what a one-row step reads first.
+  PrefetchRanges StepStart(std::size_t from, std::size_t to) const;
 
 private:
   friend struct ExecutorTestAccess;  // capture failure injection in GPU tests
@@ -1577,10 +1586,9 @@ private:
   void JoinPrefetch() const;
   /// Whether a decode step of `model` runs beside a StepReader instead of
   /// Prefetch: every projection of the trunk has a compact BF16 copy, and
-  /// its experts are Q8_0 (Qwen4 UD-Q8); or, with `stored`
-  /// (Options::reads_stored_steps), its Q8_0 projections run as stored.
-  [[nodiscard]] static bool StepReaderCovers(const DeviceModel& model,
-                                             bool stored);
+  /// its experts are Q8_0 (Qwen4 UD-Q8); or its Q8_0 projections run as
+  /// stored.
+  [[nodiscard]] static bool StepReaderCovers(const DeviceModel& model);
   /// Before the capture of the trunk graph `key`, which forbids allocation,
   /// at its start and after it.
   bool ReserveStepPlan(std::uint64_t key) const;
@@ -1611,12 +1619,12 @@ private:
   /// Whether a two-row MTP catch-up may run only its last row through an
   /// all-Q8_0 routed expert set (one row rounds as two do).
   bool TailExpertsQ8(const DeviceLayer& l) const;
-  /// The shared expert's rows into s_.shexp_out, on stream_.
   /// Whether layer l's shared expert may run on the side stream beside the
   /// routed experts at n_tokens rows: Q8_0 projections, or decode rows of
   /// 12.25-bit copies (every launch then takes stream_).
   [[nodiscard]] bool SharedExpertOverlaps(const DeviceLayer& l,
                                           std::uint32_t n_tokens) const;
+  /// The shared expert's rows into s_.shexp_out, on stream_.
   bool SharedExpertRows(const DeviceLayer& l, const float* x,
                         std::uint32_t n_tokens, std::string* error_msg) const;
   /// The MoE epilogue into `out` (MoeExperts' tail): F16 down rows leave it
@@ -1815,7 +1823,9 @@ private:
   [[nodiscard]] bool AllReduce(float* data, std::uint32_t rows,
                                std::string* error_msg) const;
   struct PinnedInputGuard;
-  /// hipStreamSynchronize, then the failure of any exchange it waited for.
+  /// As Synchronize, for the event `counts_ready_`.
+  [[nodiscard]] hipError_t SynchronizeCounts() const;
+  /// Synchronize, then the failure of any exchange it waited for.
   [[nodiscard]] bool Drained(const char* what, std::string* error_msg) const;
   /// Rank 0 alone adds a shared expert both ranks hold whole: the other
   /// clears its output rows.
@@ -2018,6 +2028,8 @@ private:
   /// The next decode step's first weights, read while the host samples.
   hipEvent_t step_fork_{nullptr};
   mutable bool step_prefetch_{false};
+  /// How many of those bytes the running pass reads at its own end.
+  mutable std::size_t step_started_{0};
   hipEvent_t prefetch_done_{nullptr};
   mutable StepReader step_reader_;
   mutable qwen4exp_mmq_progress launch_progress_{};
@@ -2033,6 +2045,7 @@ private:
   };
   mutable std::unordered_map<std::uint64_t, DevicePlan> step_plans_;
   mutable std::uint32_t read_step_{0};  ///< the next Run's rows, a trunk step
+  mutable std::size_t read_start_{0};   ///< read before it (StepReader::Begin)
   mutable bool prefetch_pending_{false};
   /// MaterializeGdnBeside's stream: work for parked sessions from other
   /// threads, which must never join a decode graph being recorded.

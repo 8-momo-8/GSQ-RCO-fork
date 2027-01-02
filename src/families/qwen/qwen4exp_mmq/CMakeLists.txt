@@ -11,7 +11,8 @@ set(QWEN4EXP_MMQ_SOURCES
   bf16_head_screen.hip.cpp
   mmvq.hip.cpp
   mmvq_moe.hip.cpp
-  moe_fused_q8.hip.cpp
+  dense_fused.hip.cpp
+  moe_fused.hip.cpp
   moe_wave32.hip.cpp
   quantize.hip.cpp)
 

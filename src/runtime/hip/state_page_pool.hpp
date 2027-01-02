@@ -17,7 +17,6 @@
 #include <span>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "src/runtime/mem/ledger.hpp"
@@ -115,8 +114,10 @@ public:
   /// A page from the pool, else a new one created here. False when the
   /// driver has no memory left. `*recycled` is set when the page held
   /// another region's rows: new pages are zero, recycled ones are not.
+  /// Background map-ahead passes `clear_pressure_pause = false` so it does
+  /// not cancel a post-ReleaseFree refill pause.
   [[nodiscard]] bool Acquire(hipMemGenericAllocationHandle_t* handle,
-                             bool* recycled);
+                             bool* recycled, bool clear_pressure_pause = true);
   /// A stream of the pool's own for zeroing recycled pages, created once.
   [[nodiscard]] hipStream_t ZeroStream();
   /// Returns a page no region maps any more. One a scratch alias still maps
@@ -126,11 +127,9 @@ public:
   /// region coalesce; the larger target wins. Nonzero explicit requests resume
   /// map-ahead previously cancelled by a full region trim.
   void MapAhead(const std::shared_ptr<Region>& region, std::size_t rows);
-  /// Stops queued and subsequent map-ahead for a region being trimmed.
-  void CancelMapAhead(const Region* region);
-  /// Allows a new explicit map-ahead request for `region`.
-  void ResumeMapAhead(const Region* region);
-  [[nodiscard]] bool MapAheadCancelled(const Region* region) const;
+  /// Clamps or drops any queued or in-flight MapAhead job for `region` past
+  /// `max_rows`.
+  void CancelMapAhead(const Region* region, std::size_t max_rows);
   /// Creates up to `bytes` more pages ahead of use, while the host stays
   /// above the floor. Called when regions are reserved, so the expected working
   /// set is created at load, before memory fragments.
@@ -305,11 +304,16 @@ public:
   static constexpr std::uint64_t kRefaultMinBytes = std::uint64_t{32} << 20;
   static constexpr std::uint64_t kRefaultCapBytes = std::uint64_t{512} << 20;
   static constexpr std::chrono::seconds kReclaimPause{60};
+  /// After ReleaseFree() returns pages under host pressure, pause idle
+  /// background refill/borrowing so the pool thread does not undo the release
+  /// or shed RAM checkpoints on the next idle tick.
+  static constexpr std::chrono::seconds kPressureRefillPause{5};
 
 private:
   struct Job {
     std::weak_ptr<Region> region;
     std::size_t rows{0};
+    std::uint64_t trim_gen{0};
   };
   struct Fixup {
     std::byte* destination;
@@ -458,6 +462,8 @@ private:
   /// Under fixup_mutex_: the scratch addresses.
   std::array<Alias, kScratchPages> aliases_;
   std::unordered_map<const Region*, Job> jobs_;
+  const Region* active_job_region_{nullptr};
+  std::size_t active_job_max_rows_{0};
   bool exportable_{false};
   /// Lenders, and the lender each lent page belongs to. lender_mutex_ is
   /// never held with mutex_ or during a call into a lender.
@@ -465,8 +471,6 @@ private:
   std::vector<std::weak_ptr<PageLender>> lenders_;
   std::unordered_map<hipMemGenericAllocationHandle_t, std::weak_ptr<PageLender>>
       homes_;
-  mutable std::mutex map_ahead_mutex_;
-  std::unordered_set<const Region*> cancelled_map_ahead_;
   std::size_t lent_{0};
   std::size_t returned_{0};
   std::size_t warm_bytes_{0};
@@ -483,6 +487,7 @@ private:
   Clock::time_point window_start_{};
   Clock::time_point window_checked_{};
   Clock::time_point reclaim_paused_until_{};
+  Clock::time_point pressure_paused_until_{};
   bool refilling_{false};
   bool starved_{false};
   bool busy_{false};

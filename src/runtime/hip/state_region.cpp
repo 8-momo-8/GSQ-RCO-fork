@@ -151,8 +151,6 @@ std::shared_ptr<Region> Region::Create(
 }
 
 Region::~Region() {
-  if (pool_)
-    pool_->ResumeMapAhead(this);
   if (base_ == nullptr)
     return;
   if (!pool_) {
@@ -183,12 +181,11 @@ std::size_t Region::CoveredRows(std::size_t pages_end_bytes,
   return std::min(shape_.rows, (pages_end_bytes - start) / shape_.row_bytes);
 }
 
-bool Region::EnsureAhead(std::size_t rows) {
+bool Region::EnsureAhead(std::size_t rows,
+                         std::optional<std::uint64_t> expected_trim_gen) {
   std::lock_guard lock(mutex_);
-  // A full TrimTo(0) cancels queued work and a pool job between steps.
-  // Checking under the region lock closes the race with a job in MapPages():
-  // that job finishes before TrimTo() can unmap, and the next step stops.
-  if (rows != 0 && pool_ && pool_->MapAheadCancelled(this))
+  if (expected_trim_gen &&
+      trim_gen_.load(std::memory_order_acquire) != *expected_trim_gen)
     return false;
   rows = AheadLimit(rows);
   if (backed_rows() >= rows)
@@ -611,14 +608,9 @@ void Region::TrimTo(std::size_t rows) {
   if (!pool_)
     return;
   rows = std::min(rows, shape_.rows);
-  if (rows == 0) {
-    // A fully trimmed region must not be mapped again by an older map-ahead
-    // job. EnsureAhead() checks this after taking the region lock, so an
-    // active job either finishes before the unmap or stops before its next
-    // step.
-    pool_->CancelMapAhead(this);
-  }
+  pool_->CancelMapAhead(this, rows);
   std::lock_guard lock(mutex_);
+  trim_gen_.fetch_add(1, std::memory_order_acq_rel);
   std::vector<bool> drop(pages_.size(), true);
   for (std::size_t s = 0; s < shape_.segments && rows != 0; ++s) {
     const std::size_t start = s * stride_;
@@ -710,7 +702,7 @@ bool Region::MapPages(std::size_t rows, std::string* error, bool ahead) {
       }
       hipMemGenericAllocationHandle_t handle{};
       bool reused = false;
-      if (!pool_->Acquire(&handle, &reused)) {
+      if (!pool_->Acquire(&handle, &reused, /*clear_pressure_pause=*/!ahead)) {
         if (account_)
           account_->OnUnmap(kPageBytes);
         (void)flush();

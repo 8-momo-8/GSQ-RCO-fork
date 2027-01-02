@@ -325,9 +325,11 @@ __global__ void __launch_bounds__(kWave* kWaves)
     while (atomicAdd(&state->done_a, 0u) < tiles_a) {
     }
   }
-  for (bool stored = false;; stored = true) {
-    if (stored && posted)
-      ds41_ticket_post_group(posted);
+  /* Other workgroups stored y1: a barrier alone leaves the cache that several
+   * workgroup processors share with whatever lines of it were read before. */
+  __syncthreads();
+  __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+  while (true) {
     __syncthreads();
     if (threadIdx.x == 0)
       tile = atomicAdd(&state->claim_b, 1u);
@@ -338,6 +340,10 @@ __global__ void __launch_bounds__(kWave* kWaves)
     ds41_meter_add(meter_b);
     gemv_rows<kType, SB, false, 1>(block, wb, nullptr, 0.0f, y1, 0, y2, 0, mb,
                                    ma, mb, nullptr, nullptr, mb, 1);
+    /* Post in the turn that stored: at the top of the next turn, the compiler
+     * leaves out the post's wait for these stores. */
+    if (posted)
+      ds41_ticket_post_group(posted);
   }
 }
 
@@ -545,9 +551,9 @@ std::atomic<uint64_t> meter_launched{0};
 
 uint64_t* ds41_meter_started() {
   static uint64_t* const started = [] {
-    uint64_t* p = nullptr;
-    if (hipMalloc(&p, sizeof(*p)) != hipSuccess ||
-        hipMemset(p, 0, sizeof(*p)) != hipSuccess ||
+    uint64_t* p = nullptr;  // and ds41_meter_left
+    if (hipMalloc(&p, 2 * sizeof(*p)) != hipSuccess ||
+        hipMemset(p, 0, 2 * sizeof(*p)) != hipSuccess ||
         hipDeviceSynchronize() != hipSuccess) {
       (void)hipGetLastError();
       p = nullptr;
@@ -555,6 +561,10 @@ uint64_t* ds41_meter_started() {
     return p;
   }();
   return started;
+}
+
+uint32_t* ds41_meter_left() {
+  return reinterpret_cast<uint32_t*>(ds41_meter_started() + 1);
 }
 
 uint64_t ds41_meter_launched() {
